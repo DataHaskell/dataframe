@@ -191,7 +191,8 @@ sumMaybe :: (Columnable a, Num a) => TExpr cols (Maybe a) -> TExpr cols a
 sumMaybe (TExpr e) = TExpr (F.sumMaybe e)
 
 -- | Mean of a nullable column, ignoring 'Nothing' (aggregation).
-meanMaybe :: (Columnable a, Real a) => TExpr cols (Maybe a) -> TExpr cols Double
+meanMaybe ::
+    (Columnable a, Real a) => TExpr cols (Maybe a) -> TExpr cols (Maybe Double)
 meanMaybe (TExpr e) = TExpr (F.meanMaybe e)
 
 -- | Variance (aggregation).
@@ -201,7 +202,7 @@ variance (TExpr e) = TExpr (F.variance e)
 
 -- | Median of a nullable column, ignoring 'Nothing' (aggregation).
 medianMaybe ::
-    (Columnable a, Real a) => TExpr cols (Maybe a) -> TExpr cols Double
+    (Columnable a, Real a) => TExpr cols (Maybe a) -> TExpr cols (Maybe Double)
 medianMaybe (TExpr e) = TExpr (F.medianMaybe e)
 
 -- | The @n@-th percentile (aggregation).
@@ -215,7 +216,7 @@ stddev (TExpr e) = TExpr (F.stddev e)
 
 -- | Standard deviation of a nullable column, ignoring 'Nothing' (aggregation).
 stddevMaybe ::
-    (Columnable a, Real a) => TExpr cols (Maybe a) -> TExpr cols Double
+    (Columnable a, Real a) => TExpr cols (Maybe a) -> TExpr cols (Maybe Double)
 stddevMaybe (TExpr e) = TExpr (F.stddevMaybe e)
 
 -- | Z-score (value minus group mean, over standard deviation).

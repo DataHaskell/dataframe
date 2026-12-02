@@ -304,6 +304,7 @@ sum = Agg (FoldAgg (Builtin ASum) Nothing (+))
 {-# SPECIALIZE DataFrame.Functions.sum :: Expr Int64 -> Expr Int64 #-}
 {-# INLINEABLE DataFrame.Functions.sum #-}
 
+-- | Sum of the non-null values; nulls are skipped, so all-null gives 0.
 sumMaybe :: forall a. (Columnable a, Num a) => Expr (Maybe a) -> Expr a
 sumMaybe = Agg (CollectAgg (Builtin ASumMaybe) (P.sum . Maybe.catMaybes . V.toList))
 {-# SPECIALIZE sumMaybe :: Expr (Maybe Double) -> Expr Double #-}
@@ -372,15 +373,25 @@ kExtremes largest k =
         | Just Refl <- testEquality (typeRep @a) (typeRep @Float) = isNaN x
         | otherwise = False
 
-meanMaybe :: forall a. (Columnable a, Real a) => Expr (Maybe a) -> Expr Double
-meanMaybe = Agg (CollectAgg (Builtin AMeanMaybe) (mean' . optionalToDoubleVector))
-{-# SPECIALIZE meanMaybe :: Expr (Maybe Double) -> Expr Double #-}
-{-# SPECIALIZE meanMaybe :: Expr (Maybe Float) -> Expr Double #-}
-{-# SPECIALIZE meanMaybe :: Expr (Maybe Int) -> Expr Double #-}
-{-# SPECIALIZE meanMaybe :: Expr (Maybe Int8) -> Expr Double #-}
-{-# SPECIALIZE meanMaybe :: Expr (Maybe Int16) -> Expr Double #-}
-{-# SPECIALIZE meanMaybe :: Expr (Maybe Int32) -> Expr Double #-}
-{-# SPECIALIZE meanMaybe :: Expr (Maybe Int64) -> Expr Double #-}
+-- | Mean of the non-null values; nulls are skipped, all-null gives 'Nothing'.
+meanMaybe ::
+    forall a. (Columnable a, Real a) => Expr (Maybe a) -> Expr (Maybe Double)
+meanMaybe =
+    Agg
+        ( MergeAgg
+            (Builtin AMeanMaybe)
+            ((0.0, 0) :: (Double, Int))
+            meanMaybeStep
+            (\(!s1, !c1) (!s2, !c2) -> (s1 + s2, c1 + c2))
+            meanMaybeFinal
+        )
+{-# SPECIALIZE meanMaybe :: Expr (Maybe Double) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE meanMaybe :: Expr (Maybe Float) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE meanMaybe :: Expr (Maybe Int) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE meanMaybe :: Expr (Maybe Int8) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE meanMaybe :: Expr (Maybe Int16) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE meanMaybe :: Expr (Maybe Int32) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE meanMaybe :: Expr (Maybe Int64) -> Expr (Maybe Double) #-}
 {-# INLINEABLE meanMaybe #-}
 
 variance :: (Columnable a, Real a, VU.Unbox a) => Expr a -> Expr Double
@@ -405,15 +416,16 @@ median = Agg (CollectAgg (Builtin AMedian) median')
 {-# SPECIALIZE median :: Expr Int64 -> Expr Double #-}
 {-# INLINEABLE median #-}
 
-medianMaybe :: (Columnable a, Real a) => Expr (Maybe a) -> Expr Double
-medianMaybe = Agg (CollectAgg (Builtin AMedianMaybe) (median' . optionalToDoubleVector))
-{-# SPECIALIZE medianMaybe :: Expr (Maybe Double) -> Expr Double #-}
-{-# SPECIALIZE medianMaybe :: Expr (Maybe Float) -> Expr Double #-}
-{-# SPECIALIZE medianMaybe :: Expr (Maybe Int) -> Expr Double #-}
-{-# SPECIALIZE medianMaybe :: Expr (Maybe Int8) -> Expr Double #-}
-{-# SPECIALIZE medianMaybe :: Expr (Maybe Int16) -> Expr Double #-}
-{-# SPECIALIZE medianMaybe :: Expr (Maybe Int32) -> Expr Double #-}
-{-# SPECIALIZE medianMaybe :: Expr (Maybe Int64) -> Expr Double #-}
+-- | Median of the non-null values; nulls are skipped, all-null gives 'Nothing'.
+medianMaybe :: (Columnable a, Real a) => Expr (Maybe a) -> Expr (Maybe Double)
+medianMaybe = Agg (CollectAgg (Builtin AMedianMaybe) medianMaybe')
+{-# SPECIALIZE medianMaybe :: Expr (Maybe Double) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE medianMaybe :: Expr (Maybe Float) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE medianMaybe :: Expr (Maybe Int) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE medianMaybe :: Expr (Maybe Int8) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE medianMaybe :: Expr (Maybe Int16) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE medianMaybe :: Expr (Maybe Int32) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE medianMaybe :: Expr (Maybe Int64) -> Expr (Maybe Double) #-}
 {-# INLINEABLE medianMaybe #-}
 
 percentile :: Int -> Expr Double -> Expr Double
@@ -435,17 +447,17 @@ stddev = Agg (CollectAgg (Builtin AStddev) (sqrt . variance'))
 {-# SPECIALIZE stddev :: Expr Int64 -> Expr Double #-}
 {-# INLINEABLE stddev #-}
 
-stddevMaybe :: forall a. (Columnable a, Real a) => Expr (Maybe a) -> Expr Double
-stddevMaybe =
-    Agg
-        (CollectAgg (Builtin AStddevMaybe) (sqrt . variance' . optionalToDoubleVector))
-{-# SPECIALIZE stddevMaybe :: Expr (Maybe Double) -> Expr Double #-}
-{-# SPECIALIZE stddevMaybe :: Expr (Maybe Float) -> Expr Double #-}
-{-# SPECIALIZE stddevMaybe :: Expr (Maybe Int) -> Expr Double #-}
-{-# SPECIALIZE stddevMaybe :: Expr (Maybe Int8) -> Expr Double #-}
-{-# SPECIALIZE stddevMaybe :: Expr (Maybe Int16) -> Expr Double #-}
-{-# SPECIALIZE stddevMaybe :: Expr (Maybe Int32) -> Expr Double #-}
-{-# SPECIALIZE stddevMaybe :: Expr (Maybe Int64) -> Expr Double #-}
+-- | Standard deviation of the non-null values; all-null gives 'Nothing'.
+stddevMaybe ::
+    forall a. (Columnable a, Real a) => Expr (Maybe a) -> Expr (Maybe Double)
+stddevMaybe = Agg (CollectAgg (Builtin AStddevMaybe) stddevMaybe')
+{-# SPECIALIZE stddevMaybe :: Expr (Maybe Double) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE stddevMaybe :: Expr (Maybe Float) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE stddevMaybe :: Expr (Maybe Int) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE stddevMaybe :: Expr (Maybe Int8) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE stddevMaybe :: Expr (Maybe Int16) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE stddevMaybe :: Expr (Maybe Int32) -> Expr (Maybe Double) #-}
+{-# SPECIALIZE stddevMaybe :: Expr (Maybe Int64) -> Expr (Maybe Double) #-}
 {-# INLINEABLE stddevMaybe #-}
 
 zScore :: Expr Double -> Expr Double

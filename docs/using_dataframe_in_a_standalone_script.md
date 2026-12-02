@@ -143,8 +143,7 @@ main = do
     df <- D.readCsv "./housing.csv"
     let (isExpensive, dfWithExpensive) = D.deriveWithExpr "is_expensive" (median_house_value .>=. 500000) df
         (roomsPerHoushold, dfWithRoomsPerHousehold) = D.deriveWithExpr "rooms_per_household" (total_rooms / households) dfWithExpensive
-        meanBedrooms = D.meanMaybe total_bedrooms dfWithRoomsPerHousehold
-        dfWithTotalBedroomsImputed = D.impute total_bedrooms meanBedrooms dfWithRoomsPerHousehold
+        dfWithTotalBedroomsImputed = D.imputeWith F.mean total_bedrooms dfWithRoomsPerHousehold
 
     print $ dfWithTotalBedroomsImputed |> D.filter (isExpensive .&&. roomsPerHousehold .>=. 7 .&&. (F.double "total_bedrooms") .>=. 200)
 ```
@@ -157,6 +156,7 @@ Our code is now inundated with different dataframe variables and a bunch of pipe
 
 module Main where
 
+import Data.Maybe (fromMaybe)
 import qualified DataFrame as D
 
 import DataFrame.Expression.Operators
@@ -171,7 +171,7 @@ main = do
   let df' = execFrameM df $ do
               isExpensive   <- deriveM "is_expensive" (median_house_value .>=. 500000)
               roomsPerHousehold <- deriveM "rooms_per_household" (total_rooms / households)
-              meanBedrooms   <- inspectM (D.meanMaybe total_bedrooms)
+              meanBedrooms   <- fromMaybe 0 <$> inspectM (D.meanMaybe total_bedrooms)
               totalBedrooms  <- imputeM total_bedrooms meanBedrooms
               filterM (isExpensive .&&. roomsPerHousehold .>=. 7 .&&.totalBedrooms .>=. 200)
   print df'
@@ -201,7 +201,7 @@ main = do
   let ((is_expensive, totalBedrooms), df') =
         runFrameM df $ do
           is_expensive  <- deriveM "is_expensive" (median_house_value .>=. 500000)
-          meanBedrooms  <- inspectM (D.meanMaybe total_bedrooms)
+          meanBedrooms  <- fromMaybe 0 <$> inspectM (D.meanMaybe total_bedrooms)
           totalBedrooms <- imputeM total_bedrooms meanBedrooms
           -- Return the Exprs we want to reuse outside the monad:
           pure (is_expensive, totalBedrooms)
@@ -317,6 +317,7 @@ Once your dataframe is safely frozen, you can perform transformations with compl
 {-# LANGUAGE TemplateHaskell #-}
 {-# LANGUAGE TypeApplication #-}
 
+import Data.Maybe (fromMaybe)
 import qualified DataFrame as D
 import qualified DataFrame.Typed as DT
 import qualified DataFrame.Typed.Functions as DTF
@@ -333,7 +334,7 @@ main = do
     let total_bedrooms = F.maybeDouble "total_bedrooms"
     print $ tdf
           |> DT.derive @"rooms_per_household" (DT.col @"total_rooms" / DT.col @"households")
-          |> DT.impute @"total_bedrooms" (D.meanMaybe total_bedrooms df)
+          |> DT.impute @"total_bedrooms" (fromMaybe 0 (D.meanMaybe total_bedrooms df))
           |> DT.derive @"bedrooms_per_household" (DT.col @"total_bedrooms" / DT.col @"households")
           |> DT.derive @"population_per_household" (DT.col @"population" / DT.col @"households")
 ```
@@ -348,6 +349,7 @@ This strict tracking is incredibly useful during complex operations like groupin
 {-# LANGUAGE TemplateHaskell #-}
 {-# LANGUAGE TypeApplications #-}
 
+import Data.Maybe (fromMaybe)
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Typed as DT
@@ -365,7 +367,7 @@ main = do
     let tdf = either (error . show) id (DT.freezeWithError @Housing df)
     print $ tdf
           |> DT.derive @"rooms_per_household" (DT.col @"total_rooms" / DT.col @"households")
-          |> DT.impute @"total_bedrooms" (D.meanMaybe total_bedrooms df)
+          |> DT.impute @"total_bedrooms" (fromMaybe 0 (D.meanMaybe total_bedrooms df))
           |> DT.derive @"bedrooms_per_household" (DT.col @"total_bedrooms" / DT.col @"households")
           |> DT.derive @"population_per_household" (DT.col @"population" / DT.col @"households")
 

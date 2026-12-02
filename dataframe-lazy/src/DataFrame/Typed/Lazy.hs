@@ -825,7 +825,7 @@ mean (TExpr e) (TLD ldf) = LC.mean e ldf
 
 meanMaybe ::
     (C.Columnable a, Real a) =>
-    TExpr cols (Maybe a) -> TypedLazyDataFrame cols -> IO Double
+    TExpr cols (Maybe a) -> TypedLazyDataFrame cols -> IO (Maybe Double)
 meanMaybe (TExpr e) (TLD ldf) = LC.meanMaybe e ldf
 
 median ::
@@ -835,7 +835,7 @@ median (TExpr e) (TLD ldf) = LC.median e ldf
 
 medianMaybe ::
     (C.Columnable a, Real a) =>
-    TExpr cols (Maybe a) -> TypedLazyDataFrame cols -> IO Double
+    TExpr cols (Maybe a) -> TypedLazyDataFrame cols -> IO (Maybe Double)
 medianMaybe (TExpr e) (TLD ldf) = LC.medianMaybe e ldf
 
 percentile ::

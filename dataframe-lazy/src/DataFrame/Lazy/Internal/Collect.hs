@@ -109,7 +109,8 @@ mean ::
 mean e ldf = Stats.mean e <$> runFor e ldf
 
 meanMaybe ::
-    (C.Columnable a, Real a) => E.Expr (Maybe a) -> LazyDataFrame -> IO Double
+    (C.Columnable a, Real a) =>
+    E.Expr (Maybe a) -> LazyDataFrame -> IO (Maybe Double)
 meanMaybe e ldf = Stats.meanMaybe e <$> runFor e ldf
 
 median ::
@@ -117,7 +118,8 @@ median ::
 median e ldf = Stats.median e <$> runFor e ldf
 
 medianMaybe ::
-    (C.Columnable a, Real a) => E.Expr (Maybe a) -> LazyDataFrame -> IO Double
+    (C.Columnable a, Real a) =>
+    E.Expr (Maybe a) -> LazyDataFrame -> IO (Maybe Double)
 medianMaybe e ldf = Stats.medianMaybe e <$> runFor e ldf
 
 percentile ::

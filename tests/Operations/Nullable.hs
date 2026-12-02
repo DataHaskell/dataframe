@@ -5,6 +5,7 @@
 
 module Operations.Nullable where
 
+import Control.Exception (SomeException, evaluate, try)
 import Data.Function ((&))
 import qualified Data.Text as T
 import qualified Data.Vector as V
@@ -765,10 +766,173 @@ sumMaybeWithNullsInEveryGroup =
             (sumGroupedNullable nullsInBothGroups)
         )
 
+-- | One nullable aggregate per group of @k@, as a frame sorted by key.
+groupedNullableStat ::
+    (Expr (Maybe Double) -> Expr (Maybe Double)) -> D.DataFrame -> D.DataFrame
+groupedNullableStat stat df =
+    df
+        & D.groupBy ["k"]
+        & D.aggregate [stat (F.maybeDouble "v") `as` "s"]
+        & D.sortBy [D.Asc (F.text "k")]
+
+expectedGroupStats :: [Maybe Double] -> D.DataFrame
+expectedGroupStats stats =
+    D.fromColumns
+        [ ("k", DI.fromList (["a", "b"] :: [T.Text]))
+        , ("s", DI.fromList stats)
+        ]
+
+groupedStatCase ::
+    String ->
+    (Expr (Maybe Double) -> Expr (Maybe Double)) ->
+    D.DataFrame ->
+    [Maybe Double] ->
+    Test
+groupedStatCase label stat df expected =
+    TestCase
+        (assertEqual label (expectedGroupStats expected) (groupedNullableStat stat df))
+
+meanMaybeSkipsNullsPerGroup :: Test
+meanMaybeSkipsNullsPerGroup =
+    groupedStatCase
+        "meanMaybe divides by each group's non-null count"
+        F.meanMaybe
+        nullsInBothGroups
+        [Just (7 / 3), Just 20]
+
+meanMaybeAllNullGroup :: Test
+meanMaybeAllNullGroup =
+    groupedStatCase
+        "meanMaybe of an all-null group is Nothing"
+        F.meanMaybe
+        nullsInOneGroup
+        [Just 2.5, Nothing]
+
+-- | A compound argument takes the per-group fold, not the bare-column one.
+meanMaybeOfCompoundExpr :: Test
+meanMaybeOfCompoundExpr =
+    groupedStatCase
+        "meanMaybe of a compound nullable expression"
+        (\v -> F.meanMaybe (v .+ v))
+        nullsInBothGroups
+        [Just (14 / 3), Just 40]
+
+medianMaybeSkipsNullsPerGroup :: Test
+medianMaybeSkipsNullsPerGroup =
+    groupedStatCase
+        "medianMaybe takes the median of each group's non-null values"
+        F.medianMaybe
+        nullsInBothGroups
+        [Just 2, Just 20]
+
+medianMaybeAllNullGroup :: Test
+medianMaybeAllNullGroup =
+    groupedStatCase
+        "medianMaybe of an all-null group is Nothing"
+        F.medianMaybe
+        nullsInOneGroup
+        [Just 2.5, Nothing]
+
+-- | Group @a@ holds 1 and 3 around a null; group @b@ is entirely null.
+stddevFrame :: D.DataFrame
+stddevFrame =
+    D.fromColumns
+        [ ("k", DI.fromList (["a", "a", "a", "b"] :: [T.Text]))
+        ,
+            ( "v"
+            , DI.fromVector
+                (V.fromList [Just 1, Nothing, Just 3, Nothing :: Maybe Double])
+            )
+        ]
+
+stddevMaybeSkipsNulls :: Test
+stddevMaybeSkipsNulls =
+    groupedStatCase
+        "stddevMaybe skips nulls; an all-null group is Nothing"
+        F.stddevMaybe
+        stddevFrame
+        [Just (sqrt 2), Nothing]
+
+nullableDoubles :: [Maybe Double] -> D.DataFrame
+nullableDoubles xs = D.fromColumns [("v", DI.fromVector (V.fromList xs))]
+
+standaloneMeanMaybe :: Test
+standaloneMeanMaybe =
+    TestList
+        [ TestCase
+            ( assertEqual
+                "meanMaybe divides by the non-null count"
+                (Just 9.4)
+                (D.meanMaybe (F.maybeDouble "v") nullsInBothGroups)
+            )
+        , TestCase
+            ( assertEqual
+                "meanMaybe of an all-null column is Nothing"
+                Nothing
+                (D.meanMaybe (F.maybeDouble "v") (nullableDoubles [Nothing, Nothing]))
+            )
+        , TestCase
+            ( assertEqual
+                "meanMaybe of a nullable column without nulls"
+                (Just 2)
+                (D.meanMaybe (F.maybeDouble "v") (nullableDoubles [Just 1, Just 3]))
+            )
+        , TestCase
+            ( assertEqual
+                "meanMaybe of a nullable Int column"
+                (Just 2.5)
+                ( D.meanMaybe
+                    (F.maybeInt "n")
+                    ( D.fromColumns
+                        [("n", DI.fromVector (V.fromList [Just 1, Nothing, Just (4 :: Int)]))]
+                    )
+                )
+            )
+        ]
+
+standaloneMedianMaybe :: Test
+standaloneMedianMaybe =
+    TestList
+        [ TestCase
+            ( assertEqual
+                "medianMaybe takes the median of the non-null values"
+                (Just 4)
+                (D.medianMaybe (F.maybeDouble "v") nullsInBothGroups)
+            )
+        , TestCase
+            ( assertEqual
+                "medianMaybe of an all-null column is Nothing"
+                Nothing
+                (D.medianMaybe (F.maybeDouble "v") (nullableDoubles [Nothing, Nothing]))
+            )
+        ]
+
+-- | A missing column is reported, not swallowed into a 'Nothing'.
+maybeStatsReportMissingColumn :: Test
+maybeStatsReportMissingColumn =
+    TestCase $ do
+        let df = nullableDoubles [Just 1]
+        mean <- try (evaluate (D.meanMaybe (F.maybeDouble "nope") df))
+        median <- try (evaluate (D.medianMaybe (F.maybeDouble "nope") df))
+        assertBool "meanMaybe throws on a missing column" (threw mean)
+        assertBool "medianMaybe throws on a missing column" (threw median)
+  where
+    threw :: Either SomeException (Maybe Double) -> Bool
+    threw = either (const True) (const False)
+
 tests :: [Test]
 tests =
     [ TestLabel "sumMaybeOverInterleavedGroups" sumMaybeOverInterleavedGroups
     , TestLabel "sumMaybeWithNullsInEveryGroup" sumMaybeWithNullsInEveryGroup
+    , TestLabel "meanMaybeSkipsNullsPerGroup" meanMaybeSkipsNullsPerGroup
+    , TestLabel "meanMaybeAllNullGroup" meanMaybeAllNullGroup
+    , TestLabel "meanMaybeOfCompoundExpr" meanMaybeOfCompoundExpr
+    , TestLabel "medianMaybeSkipsNullsPerGroup" medianMaybeSkipsNullsPerGroup
+    , TestLabel "medianMaybeAllNullGroup" medianMaybeAllNullGroup
+    , TestLabel "stddevMaybeSkipsNulls" stddevMaybeSkipsNulls
+    , TestLabel "standaloneMeanMaybe" standaloneMeanMaybe
+    , TestLabel "standaloneMedianMaybe" standaloneMedianMaybe
+    , TestLabel "maybeStatsReportMissingColumn" maybeStatsReportMissingColumn
     , TestLabel "addIntMaybeInt" addIntMaybeInt
     , TestLabel "addMaybeIntInt" addMaybeIntInt
     , TestLabel "addIntInt" addIntInt

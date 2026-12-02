@@ -34,10 +34,9 @@ run = do
     -- Feature ingestion and engineering
     df <- D.readCsv "../data/housing.csv"
 
-    let meanTotalBedrooms = df |> D.meanMaybe total_bedrooms
     let cleaned =
             df
-                |> D.impute total_bedrooms meanTotalBedrooms
+                |> D.imputeWith F.mean total_bedrooms
                 |> D.deriveMany
                     [ "ocean_proximity" .= F.lift oceanProximity ocean_proximity
                     , "rooms_per_household" .= total_rooms / households

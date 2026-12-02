@@ -14,9 +14,40 @@ import Control.Exception (throw)
 import Control.Monad.ST (runST)
 import DataFrame.Errors (DataFrameException (..))
 
--- | The present values of a nullable vector, as doubles, in reverse order.
-optionalToDoubleVector :: (Real a) => V.Vector (Maybe a) -> VU.Vector Double
-optionalToDoubleVector = VU.fromList . V.foldl' (\acc e -> maybe acc ((: acc) . realToFrac) e) []
+-- | The non-null values as doubles, in order; nulls are dropped.
+presentValues :: (Real a) => V.Vector (Maybe a) -> VU.Vector Double
+presentValues = VU.convert . V.mapMaybe (fmap rtf)
+{-# INLINE presentValues #-}
+
+-- | Running (sum, count) of the non-null values; a null changes nothing.
+meanMaybeStep :: (Real a) => (Double, Int) -> Maybe a -> (Double, Int)
+meanMaybeStep acc Nothing = acc
+meanMaybeStep (!s, !c) (Just x) = (s + rtf x, c + 1)
+{-# INLINE meanMaybeStep #-}
+
+-- | The mean of a (sum, count); 'Nothing' when no value was counted.
+meanMaybeFinal :: (Double, Int) -> Maybe Double
+meanMaybeFinal (_, 0) = Nothing
+meanMaybeFinal (s, c) = Just (s / fromIntegral c)
+{-# INLINE meanMaybeFinal #-}
+
+-- | Median of the non-null values; 'Nothing' when there are none.
+medianMaybe' :: (Real a) => V.Vector (Maybe a) -> Maybe Double
+medianMaybe' xs
+    | VU.null present = Nothing
+    | otherwise = Just (median' present)
+  where
+    present = presentValues xs
+{-# INLINE medianMaybe' #-}
+
+-- | Standard deviation of the non-null values; 'Nothing' when there are none.
+stddevMaybe' :: (Real a) => V.Vector (Maybe a) -> Maybe Double
+stddevMaybe' xs = case V.foldl' step (VarAcc 0 0 0) xs of
+    VarAcc 0 _ _ -> Nothing
+    acc -> Just (sqrt (computeVariance acc))
+  where
+    step acc = maybe acc (varianceStep acc . rtf)
+{-# INLINE stddevMaybe' #-}
 
 mean' :: (Real a, VU.Unbox a) => VU.Vector a -> Double
 mean' samp

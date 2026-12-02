@@ -50,7 +50,7 @@ mean (TExpr e) (TDF df) = Stats.mean e df
 -- | Mean of a nullable column, ignoring 'Nothing'.
 meanMaybe ::
     (Columnable a, Real a) =>
-    TExpr cols (Maybe a) -> TypedDataFrame cols -> Double
+    TExpr cols (Maybe a) -> TypedDataFrame cols -> Maybe Double
 meanMaybe (TExpr e) (TDF df) = Stats.meanMaybe e df
 
 -- | Median of a column.
@@ -62,7 +62,7 @@ median (TExpr e) (TDF df) = Stats.median e df
 -- | Median of a nullable column, ignoring 'Nothing'.
 medianMaybe ::
     (Columnable a, Real a) =>
-    TExpr cols (Maybe a) -> TypedDataFrame cols -> Double
+    TExpr cols (Maybe a) -> TypedDataFrame cols -> Maybe Double
 medianMaybe (TExpr e) (TDF df) = Stats.medianMaybe e df
 
 -- | The @n@-th percentile of a column.

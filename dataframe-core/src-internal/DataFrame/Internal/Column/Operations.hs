@@ -716,7 +716,17 @@ foldlColumn f acc = \case
         Just Refl -> pure $ case nullsIn (VG.length vec) bm of
             Nothing -> VG.foldl' f acc vec
             Just nulls -> VG.ifoldl' (\r i x -> if bitmapTestBit nulls i then f r x else r) acc vec
-        Nothing ->
+        Nothing -> case testEquality (typeRep @a) (typeRep @(Maybe c)) of
+            Just Refl -> pure $ case nullsIn (VG.length vec) bm of
+                Nothing -> VG.foldl' (\r x -> f r (Just x)) acc vec
+                Just nulls ->
+                    VG.ifoldl'
+                        (\r i x -> f r (if bitmapTestBit nulls i then Just x else Nothing))
+                        acc
+                        vec
+            Nothing -> typeMismatch
+      where
+        typeMismatch =
             Left $
                 TypeMismatchException
                     MkTypeErrorContext
@@ -870,7 +880,22 @@ foldLinearGroups f seed col rowToGroup nGroups
                                     cur <- readAt k
                                     writeAt k $! f cur x
                             )
-        Nothing ->
+        Nothing -> case testEquality (typeRep @b) (typeRep @(Maybe c)) of
+            Just Refl ->
+                let nulls = nullsIn (VG.length vec) bm
+                 in Right $
+                        unsafePerformIO $
+                            runWith
+                                ( \readAt writeAt ->
+                                    VG.iforM_ vec $ \row x -> do
+                                        let !k = VG.unsafeIndex rowToGroup row
+                                        cur <- readAt k
+                                        writeAt k $!
+                                            f cur (if validAt nulls row then Just x else Nothing)
+                                )
+            Nothing -> typeMismatch
+      where
+        typeMismatch =
             Left $
                 TypeMismatchException
                     MkTypeErrorContext

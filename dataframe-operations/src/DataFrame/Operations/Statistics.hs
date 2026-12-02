@@ -104,16 +104,13 @@ mean expr df = case interpret df expr of
         Left e -> throw e
         Right xs -> mean' xs
 
+-- | The mean of the non-null values; 'Nothing' when there are none.
 meanMaybe ::
-    forall a. (Columnable a, Real a) => Expr (Maybe a) -> DataFrame -> Double
-meanMaybe (Col name) df =
-    (mean' . optionalToDoubleVector)
-        (either throw id (columnAsVector (Col @(Maybe a) name) df))
+    forall a. (Columnable a, Real a) => Expr (Maybe a) -> DataFrame -> Maybe Double
 meanMaybe expr df = case interpret @(Maybe a) df expr of
     Left e -> throw e
-    Right (TColumn col) -> case toVector @(Maybe a) col of
-        Left e -> throw e
-        Right xs -> (mean' . optionalToDoubleVector) xs
+    Right (TColumn col) ->
+        either throw meanMaybeFinal (foldlColumn @(Maybe a) meanMaybeStep (0, 0) col)
 
 -- | Calculates the median of a given column as a standalone value.
 median ::
@@ -127,17 +124,12 @@ median expr df = case interpret df expr of
         Left e -> throw e
         Right xs -> median' xs
 
--- | The median of a column of optional values, as a standalone value.
+-- | The median of the non-null values; 'Nothing' when there are none.
 medianMaybe ::
-    forall a. (Columnable a, Real a) => Expr (Maybe a) -> DataFrame -> Double
-medianMaybe (Col name) df =
-    (median' . optionalToDoubleVector)
-        (either throw id (columnAsVector (Col @(Maybe a) name) df))
+    forall a. (Columnable a, Real a) => Expr (Maybe a) -> DataFrame -> Maybe Double
 medianMaybe expr df = case interpret @(Maybe a) df expr of
     Left e -> throw e
-    Right (TColumn col) -> case toVector @(Maybe a) col of
-        Left e -> throw e
-        Right xs -> (median' . optionalToDoubleVector) xs
+    Right (TColumn col) -> either throw medianMaybe' (toVector @(Maybe a) col)
 
 -- | Calculates the nth percentile of a given column as a standalone value.
 percentile ::
