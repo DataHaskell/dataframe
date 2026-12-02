@@ -55,7 +55,7 @@ showTable ::
     T.Text
 showTable fmt header types columns =
     let isMarkdown = fmt == Markdown
-        esc = if isMarkdown then escapeMarkdownCell else id
+        esc = if isMarkdown then escapeMarkdownCell else escapePlainCell
         hdr = map esc header
         tys = map esc types
         cols = map (V.map esc) columns
@@ -102,3 +102,8 @@ showTable fmt header types columns =
 -- | Escape a value for a GitHub-flavoured Markdown table cell.
 escapeMarkdownCell :: T.Text -> T.Text
 escapeMarkdownCell = T.replace "\n" "<br>" . T.replace "|" "\\|"
+
+-- | Keep a plain-text table cell on one line so newlines do not break layout.
+escapePlainCell :: T.Text -> T.Text
+escapePlainCell =
+    T.replace "\r" "\\r" . T.replace "\n" "\\n" . T.replace "\r\n" "\\n"

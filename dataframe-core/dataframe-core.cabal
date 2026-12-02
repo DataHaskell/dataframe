@@ -40,6 +40,7 @@ library
                         DataFrame.Typed.Schema
                         DataFrame.Typed.Types
                         DataFrame.Typed.Util
+                        DataFrame.Display.Format
                         DataFrame.Display.Terminal.Colours
                         DataFrame.Display.Terminal.PrettyPrint
                         -- Concurrency

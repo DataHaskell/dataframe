@@ -25,11 +25,11 @@ genDataFrame = do
     numRows <- choose (100, 1000)
     numCols <- choose (1, 10)
     colNames <- V.fromList <$> vectorOf numCols genUniqueColName
-    cols <- V.fromList <$> vectorOf numCols (genColumn numRows)
+    colVec <- V.fromList <$> vectorOf numCols (genColumn numRows)
     let indices = M.fromList $ zip (V.toList colNames) [0 ..]
     pure $
         DataFrame
-            { columns = cols
+            { columns = colVec
             , columnIndices = indices
             , dataframeDimensions = (numRows, numCols)
             , derivingExpressions = M.empty

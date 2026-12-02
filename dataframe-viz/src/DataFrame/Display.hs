@@ -1,27 +1,89 @@
-{-# OPTIONS_GHC -Wno-unrecognised-pragmas #-}
+module DataFrame.Display (
+    -- * Display options and format types
+    D.DisplayOptions (..),
+    D.DisplayOption,
+    D.FloatFormat (..),
+    D.IntFormat (..),
+    D.NestedFormat (..),
+    D.defaultDisplayOptions,
+    D.applyDisplayOptions,
 
-{-# HLINT ignore "Use newtype instead of data" #-}
-module DataFrame.Display where
+    -- * Truncation & expansion options
+    D.rows,
+    D.allRows,
+    D.cols,
+    D.allCols,
+    D.cellWidth,
+    D.allWidth,
+    D.noTruncate,
+
+    -- * Value formatting options
+    D.withFloatFormat,
+    D.fixed,
+    D.scientific,
+    D.significant,
+    D.percent,
+    D.fraction,
+    D.mixedFraction,
+    D.thousands,
+    D.withIntFormat,
+    D.withNestedFormat,
+    D.nestedSchema,
+    D.withNullText,
+    D.withFooter,
+    D.noFooter,
+    D.formatType,
+    D.formatCol,
+    D.formatColFloat,
+    D.formatColInt,
+
+    -- * Pure renderers
+    D.toTextWith,
+    D.toMarkdownWith,
+
+    -- * Terminal display actions
+    display,
+    displayWith,
+    displayRows,
+    displayCols,
+    displayAllCols,
+    displayWide,
+    displayAll,
+    displayFull,
+) where
 
 import qualified Data.Text.IO as T
 import DataFrame.Display.Terminal.PrettyPrint (RenderFormat (..))
 import qualified DataFrame.Internal.DataFrame as D
 
-data DisplayOptions = DisplayOptions
-    { displayTruncate :: Maybe D.TruncateConfig
-    -- ^ 'Nothing' shows everything; 'Just cfg' caps rows, columns, widths.
-    }
+-- | Render a 'DataFrame' to stdout according to 'D.DisplayOptions'.
+display :: D.DisplayOptions -> D.DataFrame -> IO ()
+display opts = T.putStrLn . D.renderWith Plain opts
 
--- | Terminal defaults: 10 rows plus the standard column and cell caps.
-defaultDisplayOptions :: DisplayOptions
-defaultDisplayOptions =
-    DisplayOptions
-        { displayTruncate = Just D.defaultTruncateConfig{D.maxRows = 10}
-        }
+-- | Render a 'DataFrame' to stdout with composable 'D.DisplayOption's.
+displayWith :: [D.DisplayOption] -> D.DataFrame -> IO ()
+displayWith opts = display (D.applyDisplayOptions opts D.defaultDisplayOptions)
 
--- | Render a 'DataFrame' to stdout according to 'DisplayOptions'.
-display :: DisplayOptions -> D.DataFrame -> IO ()
-display opts = T.putStrLn . D.asTextWith Plain (displayTruncate opts)
-
+-- | Display up to @n@ rows with default column and width caps.
 displayRows :: Int -> D.DataFrame -> IO ()
-displayRows n = T.putStrLn . D.asTextWith Plain (Just D.defaultTruncateConfig{D.maxRows = n})
+displayRows n = displayWith [D.rows n]
+
+-- | Display up to @n@ columns with default row and width caps.
+displayCols :: Int -> D.DataFrame -> IO ()
+displayCols n = displayWith [D.cols n]
+
+-- | Display all columns (expanding collapsed columns) with default row cap.
+displayAllCols :: D.DataFrame -> IO ()
+displayAllCols = displayWith [D.allCols]
+
+-- | Alias for 'displayAllCols'.
+displayWide :: D.DataFrame -> IO ()
+displayWide = displayAllCols
+
+-- | Display all columns and unclipped cells with the default row cap.
+displayFull :: D.DataFrame -> IO ()
+displayFull = displayWith [D.allCols, D.allWidth]
+
+-- | Display every row, every column, and unclipped cells.
+displayAll :: D.DataFrame -> IO ()
+displayAll = displayWith [D.noTruncate]

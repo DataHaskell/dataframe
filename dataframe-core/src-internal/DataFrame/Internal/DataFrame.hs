@@ -14,9 +14,46 @@ module DataFrame.Internal.DataFrame (
     GroupedDataFrame (.., Grouped),
     TruncateConfig (..),
     defaultTruncateConfig,
+    DisplayOptions (..),
+    defaultDisplayOptions,
+    DisplayOption (..),
+    applyDisplayOptions,
+    NestedFormat (..),
+    FloatFormat (..),
+    IntFormat (..),
+    CellFormatter (..),
+    ColumnFormatter (..),
+    rows,
+    allRows,
+    cols,
+    allCols,
+    cellWidth,
+    allWidth,
+    noTruncate,
+    withFloatFormat,
+    fixed,
+    scientific,
+    significant,
+    percent,
+    fraction,
+    mixedFraction,
+    thousands,
+    withIntFormat,
+    withNestedFormat,
+    nestedSchema,
+    withNullText,
+    withFooter,
+    noFooter,
+    formatType,
+    formatCol,
+    formatColFloat,
+    formatColInt,
     ellipsisText,
     toMarkdown,
     toMarkdown',
+    toMarkdownWith,
+    toTextWith,
+    renderWith,
     asText,
     asTextWith,
     pickColumns,
@@ -46,12 +83,24 @@ import qualified Data.Vector.Unboxed as VU
 
 import Control.Exception (throw)
 import Data.Function (on)
+import Data.Int (Int16, Int32, Int64, Int8)
 import Data.List (sortBy, (\\))
 import Data.Maybe (fromMaybe)
 import Data.Type.Equality (
     TestEquality (testEquality),
     type (:~:) (Refl),
     type (:~~:) (HRefl),
+ )
+import Data.Word (Word16, Word32, Word64, Word8)
+import DataFrame.Display.Format (
+    CellFormatter (..),
+    ColumnFormatter (..),
+    FloatFormat (..),
+    IntFormat (..),
+    formatDouble,
+    formatInteger,
+    tryApplyCellFormatter,
+    tryApplyColumnFormatter,
  )
 import DataFrame.Display.Terminal.PrettyPrint (
     RenderFormat (..),
@@ -64,7 +113,6 @@ import DataFrame.Internal.Column (
     Column (..),
     Columnable,
     columnLength,
-    columnToTextVec,
     columnTypeString,
     expandColumn,
     forceColumn,
@@ -76,9 +124,17 @@ import DataFrame.Internal.Column (
  )
 import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
 import DataFrame.Internal.Data.PackedText (packedIndexText)
-import DataFrame.Internal.Expression
+import DataFrame.Internal.Expression hiding (App)
 import Text.Printf (printf)
-import Type.Reflection (eqTypeRep, typeRep, pattern App)
+import Type.Reflection (
+    SomeTypeRep (..),
+    TypeRep,
+    Typeable,
+    eqTypeRep,
+    typeRep,
+    withTypeable,
+    pattern App,
+ )
 import Prelude hiding (null)
 
 data DataFrame = DataFrame
@@ -153,19 +209,7 @@ instance Eq DataFrame where
 
 instance Show DataFrame where
     show :: DataFrame -> String
-    show d =
-        let (r, _) = dataframeDimensions d
-            cfg = defaultTruncateConfig
-            shown = if maxRows cfg > 0 then min (maxRows cfg) r else r
-            body = asTextWith Plain (Just cfg) d
-            footer
-                | shown < r =
-                    "\nShowing "
-                        <> T.pack (show shown)
-                        <> " rows out of "
-                        <> T.pack (show r)
-                | otherwise = T.empty
-         in T.unpack (body <> footer)
+    show = T.unpack . renderWith Plain defaultDisplayOptions
 
 -- | Configures how a 'DataFrame' is rendered as truncated text.
 data TruncateConfig = TruncateConfig
@@ -180,6 +224,194 @@ defaultTruncateConfig :: TruncateConfig
 defaultTruncateConfig =
     TruncateConfig{maxRows = 20, maxColumns = 10, maxCellWidth = 30}
 
+-- | How nested 'DataFrame' values are summarized inside table cells.
+data NestedFormat
+    = -- | Dimensions only: @DataFrame (10 x 2)@.
+      NestedDimensions
+    | -- | Dimensions plus column names: @DataFrame (10 x 2) [a, b]@.
+      NestedSchema
+    | -- | Arbitrary custom formatter.
+      NestedCustom (DataFrame -> T.Text)
+
+-- | Full configuration for rendering a 'DataFrame' as text or Markdown.
+data DisplayOptions = DisplayOptions
+    { displayMaxRows :: Maybe Int
+    -- ^ Row cap ('Nothing' = all rows). Default: @Just 20@.
+    , displayMaxColumns :: Maybe Int
+    -- ^ Column cap ('Nothing' = all columns). Default: @Just 10@.
+    , displayMaxCellWidth :: Maybe Int
+    -- ^ Cell width cap ('Nothing' = no clipping). Default: @Just 30@.
+    , displayFloatFormat :: FloatFormat
+    -- ^ Formatter for 'Double' / 'Float' columns. Default: 'DefaultFloat'.
+    , displayIntFormat :: IntFormat
+    -- ^ Formatter for integral columns. Default: 'DefaultInt'.
+    , displayNestedFormat :: NestedFormat
+    -- ^ Formatter for nested 'DataFrame' cells. Default: 'NestedDimensions'.
+    , displayNullText :: T.Text
+    -- ^ Representation of null values. Default: @"null"@.
+    , displayShowFooter :: Bool
+    -- ^ Append a truncation summary line in 'Plain' mode. Default: @True@.
+    , displayTypeFormatters :: M.Map SomeTypeRep CellFormatter
+    -- ^ Per-type custom formatters.
+    , displayColumnFormatters :: M.Map T.Text ColumnFormatter
+    -- ^ Per-column custom formatters (highest precedence).
+    }
+
+-- | Default terminal display options: 20 rows, 10 columns, 30-char cells.
+defaultDisplayOptions :: DisplayOptions
+defaultDisplayOptions =
+    DisplayOptions
+        { displayMaxRows = Just 20
+        , displayMaxColumns = Just 10
+        , displayMaxCellWidth = Just 30
+        , displayFloatFormat = DefaultFloat
+        , displayIntFormat = DefaultInt
+        , displayNestedFormat = NestedDimensions
+        , displayNullText = "null"
+        , displayShowFooter = True
+        , displayTypeFormatters = M.empty
+        , displayColumnFormatters = M.empty
+        }
+
+-- | Composable modifier for 'DisplayOptions' (later options override earlier).
+newtype DisplayOption = DisplayOption
+    { runDisplayOption :: DisplayOptions -> DisplayOptions
+    }
+
+instance Semigroup DisplayOption where
+    DisplayOption f <> DisplayOption g = DisplayOption (g . f)
+
+instance Monoid DisplayOption where
+    mempty = DisplayOption id
+
+-- | Apply 'DisplayOption's left-to-right onto a base 'DisplayOptions'.
+applyDisplayOptions :: [DisplayOption] -> DisplayOptions -> DisplayOptions
+applyDisplayOptions opts base =
+    L.foldl' (\acc (DisplayOption f) -> f acc) base opts
+
+-- | Cap the number of displayed rows (non-positive values disable the cap).
+rows :: Int -> DisplayOption
+rows n = DisplayOption $ \o ->
+    o{displayMaxRows = if n > 0 then Just n else Nothing}
+
+-- | Display all rows without vertical truncation.
+allRows :: DisplayOption
+allRows = DisplayOption $ \o -> o{displayMaxRows = Nothing}
+
+-- | Cap the number of displayed columns (non-positive values disable the cap).
+cols :: Int -> DisplayOption
+cols n = DisplayOption $ \o ->
+    o{displayMaxColumns = if n > 0 then Just n else Nothing}
+
+-- | Display all columns without horizontal collapsing.
+allCols :: DisplayOption
+allCols = DisplayOption $ \o -> o{displayMaxColumns = Nothing}
+
+-- | Cap the width of individual cells (non-positive values disable clipping).
+cellWidth :: Int -> DisplayOption
+cellWidth n = DisplayOption $ \o ->
+    o{displayMaxCellWidth = if n > 0 then Just n else Nothing}
+
+-- | Display full cell contents without width clipping.
+allWidth :: DisplayOption
+allWidth = DisplayOption $ \o -> o{displayMaxCellWidth = Nothing}
+
+-- | Disable all row, column, and cell-width truncation.
+noTruncate :: DisplayOption
+noTruncate = allRows <> allCols <> allWidth
+
+-- | Set the 'FloatFormat' for floating-point columns.
+withFloatFormat :: FloatFormat -> DisplayOption
+withFloatFormat fmt = DisplayOption $ \o -> o{displayFloatFormat = fmt}
+
+-- | Format floats with @n@ fixed decimal places, e.g. @fixed 2@ -> @3.14@.
+fixed :: Int -> DisplayOption
+fixed = withFloatFormat . Fixed
+
+-- | Format floats in scientific notation with @n@ decimals, e.g. @3.14e0@.
+scientific :: Int -> DisplayOption
+scientific = withFloatFormat . Scientific
+
+-- | Format floats to @n@ significant figures, e.g. @3.142@.
+significant :: Int -> DisplayOption
+significant = withFloatFormat . Significant
+
+-- | Format floats as percentages with @n@ decimal places, e.g. @12.5%@.
+percent :: Int -> DisplayOption
+percent = withFloatFormat . Percent
+
+-- | Format floats as improper fractions with den @<= maxDen@, e.g. @7/4@.
+fraction :: Int -> DisplayOption
+fraction = withFloatFormat . Fraction
+
+-- | Format floats as mixed fractions with den @<= maxDen@, e.g. @1 3/4@.
+mixedFraction :: Int -> DisplayOption
+mixedFraction = withFloatFormat . MixedFraction
+
+-- | Add a thousands separator to both floating-point and integral columns.
+thousands :: Char -> DisplayOption
+thousands sep = DisplayOption $ \o ->
+    o
+        { displayFloatFormat = WithThousands sep (displayFloatFormat o)
+        , displayIntFormat = IntThousands sep
+        }
+
+-- | Set the 'IntFormat' for integral columns.
+withIntFormat :: IntFormat -> DisplayOption
+withIntFormat fmt = DisplayOption $ \o -> o{displayIntFormat = fmt}
+
+-- | Set how nested 'DataFrame' cells are summarized.
+withNestedFormat :: NestedFormat -> DisplayOption
+withNestedFormat fmt = DisplayOption $ \o -> o{displayNestedFormat = fmt}
+
+-- | Include column names in nested 'DataFrame' summaries.
+nestedSchema :: DisplayOption
+nestedSchema = withNestedFormat NestedSchema
+
+-- | Customize the string used to render null cells (default @"null"@).
+withNullText :: T.Text -> DisplayOption
+withNullText t = DisplayOption $ \o -> o{displayNullText = t}
+
+-- | Toggle the truncation footer in plain-text output.
+withFooter :: Bool -> DisplayOption
+withFooter b = DisplayOption $ \o -> o{displayShowFooter = b}
+
+-- | Hide the truncation footer.
+noFooter :: DisplayOption
+noFooter = withFooter False
+
+-- | Register a custom formatter for all columns of type @a@.
+formatType :: forall a. (Typeable a) => (a -> T.Text) -> DisplayOption
+formatType f = DisplayOption $ \o ->
+    o
+        { displayTypeFormatters =
+            M.insert (SomeTypeRep (typeRep @a)) (CellFormatter f) (displayTypeFormatters o)
+        }
+
+-- | Register a custom typed formatter for a single column by name.
+formatCol :: forall a. (Typeable a) => T.Text -> (a -> T.Text) -> DisplayOption
+formatCol name f = DisplayOption $ \o ->
+    o
+        { displayColumnFormatters =
+            M.insert name (TypedFormatter (CellFormatter f)) (displayColumnFormatters o)
+        }
+
+-- | Format a 'Double' or 'Float' column by name with a 'FloatFormat'.
+formatColFloat :: T.Text -> FloatFormat -> DisplayOption
+formatColFloat name fmt = DisplayOption $ \o ->
+    o
+        { displayColumnFormatters =
+            M.insert name (ColFloatFormatter fmt) (displayColumnFormatters o)
+        }
+
+-- | Format a specific integral column with an 'IntFormat'.
+formatColInt :: T.Text -> IntFormat -> DisplayOption
+formatColInt name fmt = DisplayOption $ \o ->
+    o
+        { displayColumnFormatters =
+            M.insert name (ColIntFormatter fmt) (displayColumnFormatters o)
+        }
+
 -- | Ellipsis character used to mark elided columns and clipped cells.
 ellipsisText :: T.Text
 ellipsisText = "\x2026"
@@ -192,19 +424,69 @@ toMarkdown = asText Markdown
 toMarkdown' :: DataFrame -> String
 toMarkdown' = T.unpack . toMarkdown
 
+-- | Render a 'DataFrame' as Markdown with options (untruncated by default).
+toMarkdownWith :: [DisplayOption] -> DataFrame -> T.Text
+toMarkdownWith opts =
+    renderWith
+        Markdown
+        ( applyDisplayOptions
+            opts
+            defaultDisplayOptions
+                { displayMaxRows = Nothing
+                , displayMaxColumns = Nothing
+                , displayMaxCellWidth = Nothing
+                , displayShowFooter = False
+                }
+        )
+
+-- | Render a 'DataFrame' as plain text with formatting/truncation options.
+toTextWith :: [DisplayOption] -> DataFrame -> T.Text
+toTextWith opts = renderWith Plain (applyDisplayOptions opts defaultDisplayOptions)
+
 asText :: RenderFormat -> DataFrame -> T.Text
 asText fmt = asTextWith fmt Nothing
 
 asTextWith :: RenderFormat -> Maybe TruncateConfig -> DataFrame -> T.Text
-asTextWith fmt mTrunc d =
+asTextWith fmt mTrunc =
+    renderWith
+        fmt
+        (truncateConfigToDisplayOptions mTrunc){displayShowFooter = False}
+
+truncateConfigToDisplayOptions :: Maybe TruncateConfig -> DisplayOptions
+truncateConfigToDisplayOptions Nothing =
+    defaultDisplayOptions
+        { displayMaxRows = Nothing
+        , displayMaxColumns = Nothing
+        , displayMaxCellWidth = Nothing
+        }
+truncateConfigToDisplayOptions (Just cfg) =
+    defaultDisplayOptions
+        { displayMaxRows = if maxRows cfg > 0 then Just (maxRows cfg) else Nothing
+        , displayMaxColumns =
+            if maxColumns cfg > 0 then Just (maxColumns cfg) else Nothing
+        , displayMaxCellWidth =
+            if maxCellWidth cfg > 0 then Just (maxCellWidth cfg) else Nothing
+        }
+
+-- | Render a 'DataFrame' according to 'RenderFormat' and 'DisplayOptions'.
+renderWith :: RenderFormat -> DisplayOptions -> DataFrame -> T.Text
+renderWith fmt opts d =
     let allHeaders =
             map fst (sortBy (compare `on` snd) (M.toList (columnIndices d)))
         nCols = length allHeaders
         (totalRows, _) = dataframeDimensions d
 
-        rowCap = case mTrunc of
-            Just cfg | maxRows cfg > 0 -> min totalRows (maxRows cfg)
+        rowCap = case displayMaxRows opts of
+            Just r | r > 0 -> min totalRows r
             _ -> totalRows
+
+        mTrunc =
+            Just
+                TruncateConfig
+                    { maxRows = fromMaybe 0 (displayMaxRows opts)
+                    , maxColumns = fromMaybe 0 (displayMaxColumns opts)
+                    , maxCellWidth = fromMaybe 0 (displayMaxCellWidth opts)
+                    }
 
         (visibleHeaders, ellipsisAt) = pickColumns mTrunc nCols allHeaders
 
@@ -214,10 +496,14 @@ asTextWith fmt mTrunc d =
                 ((V.!?) (columns d) ((M.!) (columnIndices d) name))
         survivingCols = map lookupCol visibleHeaders
         survivingTypes = map (maybe "" (T.pack . columnTypeString)) survivingCols
-        survivingData = map (maybe V.empty columnToTextVec) survivingCols
+        survivingData =
+            zipWith
+                (maybe V.empty . columnToFormattedTextVec opts)
+                visibleHeaders
+                survivingCols
 
-        clipCell = case mTrunc of
-            Just cfg | maxCellWidth cfg > 0 -> truncateCell (maxCellWidth cfg)
+        clipCell = case displayMaxCellWidth opts of
+            Just w | w > 0 -> truncateCell w
             _ -> id
 
         (finalHeaders, finalTypes, finalCols) = case ellipsisAt of
@@ -228,11 +514,42 @@ asTextWith fmt mTrunc d =
                     , insertAt i ellipsisText survivingTypes
                     , insertAt i ellipsisCol survivingData
                     )
-     in showTable
-            fmt
-            (map clipCell finalHeaders)
-            (map clipCell finalTypes)
-            (map (V.map clipCell) finalCols)
+
+        body =
+            showTable
+                fmt
+                (map clipCell finalHeaders)
+                (map clipCell finalTypes)
+                (map (V.map clipCell) finalCols)
+
+        shownCols = length visibleHeaders
+        footer
+            | fmt == Plain && displayShowFooter opts =
+                case (rowCap < totalRows, shownCols < nCols) of
+                    (True, True) ->
+                        "\nShowing "
+                            <> T.pack (show rowCap)
+                            <> " of "
+                            <> T.pack (show totalRows)
+                            <> " rows, "
+                            <> T.pack (show shownCols)
+                            <> " of "
+                            <> T.pack (show nCols)
+                            <> " columns"
+                    (True, False) ->
+                        "\nShowing "
+                            <> T.pack (show rowCap)
+                            <> " rows out of "
+                            <> T.pack (show totalRows)
+                    (False, True) ->
+                        "\nShowing "
+                            <> T.pack (show shownCols)
+                            <> " of "
+                            <> T.pack (show nCols)
+                            <> " columns"
+                    (False, False) -> T.empty
+            | otherwise = T.empty
+     in body <> footer
 
 -- | Decide which columns survive horizontal truncation.
 pickColumns ::
@@ -353,6 +670,116 @@ toSeparated sep df
 getRowAsText :: DataFrame -> Int -> [T.Text]
 getRowAsText df i = map (`showElement` i) (V.toList (columns df))
 
+-- | Compact single-line summary for a nested 'DataFrame' cell.
+summarizeDataFrame :: DataFrame -> T.Text
+summarizeDataFrame = formatNestedDataFrame NestedDimensions
+
+formatNestedDataFrame :: NestedFormat -> DataFrame -> T.Text
+formatNestedDataFrame NestedDimensions df =
+    let (r, c) = dataframeDimensions df
+     in "DataFrame (" <> T.pack (show r) <> " x " <> T.pack (show c) <> ")"
+formatNestedDataFrame NestedSchema df =
+    let (r, c) = dataframeDimensions df
+        names = columnNames df
+        colsPart
+            | L.null names = ""
+            | otherwise = " [" <> T.intercalate ", " names <> "]"
+     in "DataFrame (" <> T.pack (show r) <> " x " <> T.pack (show c) <> ")" <> colsPart
+formatNestedDataFrame (NestedCustom f) df = f df
+
+-- | Resolve the per-element formatter for a column of type @a@ once per column.
+resolveElementFormatter ::
+    forall a.
+    (Typeable a) =>
+    DisplayOptions ->
+    T.Text ->
+    (a -> T.Text) ->
+    (a -> T.Text)
+resolveElementFormatter opts colName fallback =
+    case M.lookup colName (displayColumnFormatters opts) of
+        Just cf -> \x -> fromMaybe (resolveAfterCol x) (tryApplyColumnFormatter cf x)
+        Nothing -> resolveAfterCol
+  where
+    resolveAfterCol :: a -> T.Text
+    resolveAfterCol =
+        case M.lookup (SomeTypeRep (typeRep @a)) (displayTypeFormatters opts) of
+            Just cf -> \x -> fromMaybe (resolveBuiltin x) (tryApplyCellFormatter cf x)
+            Nothing -> resolveBuiltin
+
+    resolveBuiltin :: a -> T.Text
+    resolveBuiltin
+        | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) = id
+        | Just Refl <- testEquality (typeRep @a) (typeRep @DataFrame) =
+            formatNestedDataFrame (displayNestedFormat opts)
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
+            formatDouble (displayFloatFormat opts)
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Float) =
+            formatDouble (displayFloatFormat opts) . realToFrac
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
+            formatInteger (displayIntFormat opts) . toInteger
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Integer) =
+            formatInteger (displayIntFormat opts)
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Int8) =
+            formatInteger (displayIntFormat opts) . toInteger
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Int16) =
+            formatInteger (displayIntFormat opts) . toInteger
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Int32) =
+            formatInteger (displayIntFormat opts) . toInteger
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Int64) =
+            formatInteger (displayIntFormat opts) . toInteger
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Word) =
+            formatInteger (displayIntFormat opts) . toInteger
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Word8) =
+            formatInteger (displayIntFormat opts) . toInteger
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Word16) =
+            formatInteger (displayIntFormat opts) . toInteger
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Word32) =
+            formatInteger (displayIntFormat opts) . toInteger
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Word64) =
+            formatInteger (displayIntFormat opts) . toInteger
+        | App t1 (t2 :: TypeRep b) <- typeRep @a
+        , Just HRefl <- eqTypeRep t1 (typeRep @Maybe) =
+            withTypeable t2 $ \m ->
+                case m of
+                    Nothing -> displayNullText opts
+                    Just v ->
+                        resolveElementFormatter @b
+                            opts
+                            colName
+                            (\_ -> stripJust (fallback m))
+                            v
+        | otherwise = fallback
+
+-- | Convert a column to display labels according to 'DisplayOptions'.
+columnToFormattedTextVec ::
+    DisplayOptions -> T.Text -> Column -> V.Vector T.Text
+columnToFormattedTextVec opts colName c@(MergedColumn _ _) =
+    columnToFormattedTextVec opts colName (materializeMerged c)
+columnToFormattedTextVec opts colName (BoxedColumn bm (col' :: V.Vector a)) =
+    let fmt = resolveElementFormatter @a opts colName (T.pack . show)
+        nullLbl = displayNullText opts
+     in case bm of
+            Nothing -> V.map fmt col'
+            Just bitmap ->
+                V.imap
+                    (\i x -> if bitmapTestBit bitmap i then fmt x else nullLbl)
+                    col'
+columnToFormattedTextVec opts colName (UnboxedColumn bm (col' :: VU.Vector a)) =
+    let fmt = resolveElementFormatter @a opts colName (T.pack . show)
+        nullLbl = displayNullText opts
+     in case bm of
+            Nothing -> V.generate (VU.length col') (fmt . (col' VU.!))
+            Just bitmap ->
+                V.generate (VU.length col') $ \i ->
+                    if bitmapTestBit bitmap i then fmt (col' VU.! i) else nullLbl
+columnToFormattedTextVec opts colName (PackedText bm p) =
+    let fmt = resolveElementFormatter @T.Text opts colName id
+        nullLbl = displayNullText opts
+     in V.generate (columnLength (PackedText bm p)) $ \i ->
+            case bm of
+                Just bitmap | not (bitmapTestBit bitmap i) -> nullLbl
+                _ -> fmt (packedIndexText p i)
+
 showElement :: Column -> Int -> T.Text
 showElement (MergedColumn a b) i =
     showElement
@@ -364,11 +791,15 @@ showElement (BoxedColumn bm (c :: V.Vector a)) i = case bm of
         Nothing -> error $ "Column index out of bounds at row " ++ show i
         Just e
             | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) -> e
+            | Just Refl <- testEquality (typeRep @a) (typeRep @DataFrame) ->
+                summarizeDataFrame e
             | App t1 t2 <- typeRep @a
             , Just HRefl <- eqTypeRep t1 (typeRep @Maybe) ->
                 case testEquality t2 (typeRep @T.Text) of
                     Just Refl -> fromMaybe "null" e
-                    Nothing -> stripJust (T.pack (show e))
+                    Nothing -> case testEquality t2 (typeRep @DataFrame) of
+                        Just Refl -> maybe "null" summarizeDataFrame e
+                        Nothing -> stripJust (T.pack (show e))
             | otherwise -> T.pack (show e)
 showElement (UnboxedColumn bm c) i = case bm of
     Just b | not (bitmapTestBit b i) -> "null"
