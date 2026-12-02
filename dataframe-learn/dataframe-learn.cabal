@@ -57,6 +57,7 @@ library internal
                         DataFrame.Featurize.Internal
                         DataFrame.SymbolicRegression.Expr
                         DataFrame.SymbolicRegression.Simplify
+                        DataFrame.SymbolicRegression.EGraph
                         DataFrame.SymbolicRegression.Optimize
                         DataFrame.SymbolicRegression.GP
     build-depends:      base >= 4 && < 5,
@@ -65,6 +66,7 @@ library internal
                         random >= 1.2 && < 2,
                         dataframe-core >= 2.7 && < 2.8,
                         dataframe-operations >= 2.7 && < 2.8,
+                        hegg >= 0.5 && < 0.8,
                         text >= 2.1 && < 3,
                         vector >= 0.13 && < 0.15,
                         vector-algorithms >= 0.9 && < 0.11
