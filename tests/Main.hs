@@ -53,6 +53,7 @@ import qualified Operations.ParallelJoin
 import qualified Operations.Provenance
 import qualified Operations.ReadCsv
 import qualified Operations.Record
+import qualified Operations.Reshape
 import qualified Operations.RowWise
 import qualified Operations.SetOps
 import qualified Operations.Shuffle
@@ -118,6 +119,7 @@ tests =
             ++ Operations.Provenance.tests
             ++ Operations.ReadCsv.tests
             ++ Operations.Record.tests
+            ++ Operations.Reshape.tests
             ++ Operations.WriteCsv.tests
             ++ Operations.SetOps.tests
             ++ Operations.Shuffle.tests
@@ -166,7 +168,7 @@ main = do
             subsetPropRes <-
                 mapM
                     (quickCheckWithResult stdArgs)
-                    Operations.Subset.properties
+                    (Operations.Subset.properties ++ Operations.Reshape.properties)
             monadRes <- mapM (quickCheckWithResult stdArgs) Monad.tests
             cbRes <-
                 mapM

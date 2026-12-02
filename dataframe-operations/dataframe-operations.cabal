@@ -42,6 +42,7 @@ library
                         DataFrame.Operations.Join.Parallel
                         DataFrame.Operations.Merge
                         DataFrame.Operations.Permutation
+                        DataFrame.Operations.Reshape
                         DataFrame.Operations.SetOps
                         DataFrame.Operations.Statistics
                         DataFrame.Operations.Subset

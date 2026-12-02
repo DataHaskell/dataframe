@@ -46,6 +46,7 @@ module DataFrame (
     module Transformations,
     module Aggregation,
     module Permutation,
+    module Reshape,
     module Merge,
     module SetOps,
     module Join,
@@ -247,6 +248,12 @@ import DataFrame.Operations.Permutation as Permutation (
     shuffle,
     sortBy,
     topBy,
+ )
+import DataFrame.Operations.Reshape as Reshape (
+    ExplodeOp (..),
+    UnnestOp (..),
+    flatten,
+    transpose,
  )
 import DataFrame.Operations.Statistics as Statistics (
     correlation,

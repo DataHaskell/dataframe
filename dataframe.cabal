@@ -329,6 +329,7 @@ test-suite tests
                    Operations.NullableHashing,
                    Operations.Provenance,
                    Operations.ReadCsv,
+                   Operations.Reshape,
                    Operations.Window,
                    Operations.WriteCsv,
                    Operations.Shuffle,
