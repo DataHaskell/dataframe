@@ -30,7 +30,9 @@ common warnings
 library
     import:             warnings
     exposed-modules:
+                        DataFrame.Internal.Expression.EGraph
                         DataFrame.Internal.Statistics
+                        DataFrame.Expression.Optimize
                         DataFrame.Expression.Parse
                         DataFrame.Functions
                         DataFrame.Monad
@@ -63,6 +65,7 @@ library
                         containers >= 0.6.7 && < 0.10,
                         dataframe-core >= 2.7 && < 2.8,
                         dataframe-parsing >= 2.2 && < 2.3,
+                        hegg >= 0.5 && < 0.8,
                         random >= 1.2 && < 2,
                         regex-tdfa >= 1.3.0 && < 2,
                         text >= 2.1 && < 3,

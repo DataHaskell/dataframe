@@ -50,6 +50,7 @@ import qualified Operations.Nullable
 import qualified Operations.NullableHashing
 import qualified Operations.OperatorIdentity
 import qualified Operations.ParallelGroupBy
+import qualified Operations.Optimize
 import qualified Operations.ParallelJoin
 import qualified Operations.Primitives
 import qualified Operations.Provenance
@@ -135,6 +136,7 @@ tests =
             ++ Operations.InterpreterKernels.tests
             ++ Operations.MonomorphicLoops.tests
             ++ Operations.Lambda.tests
+            ++ Operations.Optimize.tests
             ++ Operations.Primitives.tests
             ++ Operations.RowWise.tests
             ++ Operations.Window.tests

@@ -7,6 +7,7 @@ module DataFrame (
 
     -- * Operator symbols.
     module Operators,
+    module Optimize,
 
     -- * Display operations
     module Display,
@@ -322,6 +323,7 @@ import DataFrame.Operations.Typing as Typing (
     effectiveSafeRead,
     parseDefaults,
  )
+import DataFrame.Expression.Optimize as Optimize
 import DataFrame.Expression.Operators as Operators
 #ifdef WITH_TH
 import DataFrame.TH as TH (

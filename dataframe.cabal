@@ -78,6 +78,7 @@ library
                     DataFrame.Typed,
                     DataFrame.Typed.Interop
     reexported-modules: DataFrame.Functions,
+                        DataFrame.Expression.Optimize,
                         DataFrame.Synthesis,
                         DataFrame.Display.Web.Plot,
                         DataFrame.Display.Web.Chart,
@@ -343,6 +344,7 @@ test-suite tests
                    Operations.InterpreterKernels,
                    Operations.MonomorphicLoops,
                    Operations.Lambda,
+                   Operations.Optimize,
                    Operations.Primitives,
                    Operations.RowWise,
                    Operations.Record,
