@@ -1,5 +1,41 @@
 # Revision history for dataframe
 
+## Unreleased
+* `DataFrame.Expression.Optimize`: equality-saturation rewriting of
+  expressions (`optimizeExpr`, `optimizeExprWith`, `equivExpr`) built on
+  `hegg`, a new dependency of `dataframe-operations`.
+* Expressions can hold lambdas over lists (`listMap`, `listFilter`,
+  `listFold`, `listCount`) and new bitwise, text and list builtins,
+  including `letters`, `charShape` and `removeChars`.
+* `synthesizeRules` takes any `Expr Bool` target, reads nullable columns
+  where they have a value, and keeps a clause only if it holds on held-out
+  rows; `rcGroupBy` holds out whole groups so rules carry over to unseen
+  ones. `RuleSet` reports the validation used, held-out counts, unused
+  inputs and unverified clauses. The `shapes` grammar is the general part
+  of `emails`.
+* `synthesizeRules` learns a short disjunction of tests separating labelled
+  rows under a false-positive budget, and `synthesizeKey` finds text keys
+  that collapse positive rows into large groups; the `emails` grammar
+  supplies address parts, shapes and lengths.
+* The `strings` grammar gains text equality and `charShape`, so it can say
+  that one column is derived from another.
+* `dataframe-learn` → 2.6.0.0.
+* `synthesizeFront` returns the accuracy/size trade-off for a numeric
+  target, smallest program first; `srPareto` no longer lists dominated
+  expressions.
+* `DataFrame.Synthesis.TopDown`: `expandHole` fills a sketch hole with a
+  grammar production over fresh holes, and `iterativeDeepening` searches
+  top-down for a program passing a check; `evalClosed` evaluates a
+  column-free expression directly. `Sketch` gains an n-ary `SNode`.
+* `DataFrame.Synthesis.Components`: `findComponent` abstracts the
+  sub-program a corpus repeats most into a lambda and rewrites the corpus
+  to apply it.
+* `lift3Named` builds a named three-argument operator node.
+* `SynthesisConfig` gains `scObjective` (what `fit` maximises) and
+  `scFrontMargin` (gain a larger program needs to join a front).
+* `srBestMSE` and `srPareto` report the error of the returned expression,
+  not of the search's protected operators.
+
 ## 3.8.0.0
 
 ### Breaking changes
@@ -46,8 +82,16 @@
 * Typed `not` prints as `~`, like the untyped `not`.
 * `DataFrame.Functions` holds only expression combinators: `sanitize`,
   `isHaskellIdentifier`, `isReservedId` and `isVarId` move to
-  `DataFrame.TH.Identifier` (dataframe-th), and `optionalToDoubleVector` to
-  `DataFrame.Internal.Statistics`.
+  `DataFrame.TH.Identifier` (dataframe-th); `optionalToDoubleVector` is
+  removed.
+* `meanMaybe`, `medianMaybe` and `stddevMaybe` return `Maybe Double`: nulls
+  are excluded from the statistic and an all-null column gives `Nothing`.
+* `DataFrame.Synthesis` is replaced. `SynthesisConfig` has new `sc*` fields;
+  `fit` returns a `SynthesizedModel` (`smBest`, `smScore`, `smCandidates`)
+  instead of `SynthesizedFeature`. `synthesize` takes a `Grammar` and a
+  `Spec` (`examples`, `partialExamples`, `satisfying`, `tracking`) and
+  returns an `Outcome`; `complete`, `repair`, `superoptimize`, `verify`,
+  `synthesizeSortKey` and `discoverInvariants` are new.
 * `dataframe-viz`: typed charts reject nullable columns at compile time;
   `enc`, `facet`, `histogram`, `box`, etc. require `a ~ BaseType a`.
 * Column shorthands in `DataFrame.Functions`: `int`, `double`,

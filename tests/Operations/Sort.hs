@@ -211,7 +211,9 @@ sortByWrongTypeThrows = TestCase $ do
     r <-
         try (evaluate (length (sortedRowIds [D.Asc (F.col @Double "i")]))) ::
             IO (Either SomeException Int)
-    assertBool "Sorting with the wrong key type throws" (either (const True) (const False) r)
+    assertBool
+        "Sorting with the wrong key type throws"
+        (either (const True) (const False) r)
 
 tests :: [Test]
 tests =

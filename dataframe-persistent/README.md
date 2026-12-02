@@ -1,4 +1,4 @@
-<!-- scripths: 0.5.3.0 -->
+<!-- scripths: 0.5.5.0 -->
 
 <!--
   This file is the runnable scripths source for dataframe-persistent's README.
@@ -77,13 +77,13 @@ D.toMarkdown' . D.take 5 <$> readTable "./data/chinook.db" "artists"
 ```
 
 > <!-- scripths:mime text/plain -->
-> | ArtistId<br>Int |    Name<br>Maybe Text    |
-> | ----------------|------------------------- |
-> | 1               | Just "AC/DC"             |
-> | 2               | Just "Accept"            |
-> | 3               | Just "Aerosmith"         |
-> | 4               | Just "Alanis Morissette" |
-> | 5               | Just "Alice In Chains"   |
+> | ArtistId<br>Int | Name<br>Maybe Text |
+> | ----------------|------------------- |
+> | 1               | AC/DC              |
+> | 2               | Accept             |
+> | 3               | Aerosmith          |
+> | 4               | Alanis Morissette  |
+> | 5               | Alice In Chains    |
 
 Tables larger than memory? Filter them in the database. Raw SQL works as you'd expect:
 
@@ -109,9 +109,9 @@ D.toMarkdown' <$> readTableWith "./data/chinook.db" "artists" (allRows & limit 3
 > <!-- scripths:mime text/plain -->
 > | ArtistId<br>Int | Name<br>Maybe Text |
 > | ----------------|------------------- |
-> | 1               | Just "AC/DC"       |
-> | 2               | Just "Accept"      |
-> | 3               | Just "Aerosmith"   |
+> | 1               | AC/DC              |
+> | 2               | Accept             |
+> | 3               | Aerosmith          |
 
 ## Tier 1: typed schema
 
@@ -153,13 +153,13 @@ D.toMarkdown' . D.take 5 . DT.thaw <$> artists
 ```
 
 > <!-- scripths:mime text/plain -->
-> | ArtistId<br>Int |    Name<br>Maybe Text    |
-> | ----------------|------------------------- |
-> | 1               | Just "AC/DC"             |
-> | 2               | Just "Accept"            |
-> | 3               | Just "Aerosmith"         |
-> | 4               | Just "Alanis Morissette" |
-> | 5               | Just "Alice In Chains"   |
+> | ArtistId<br>Int | Name<br>Maybe Text |
+> | ----------------|------------------- |
+> | 1               | AC/DC              |
+> | 2               | Accept             |
+> | 3               | Aerosmith          |
+> | 4               | Alanis Morissette  |
+> | 5               | Alice In Chains    |
 
 Column access is checked against the schema. `col @"Name"` only compiles because `"Name"` is a
 column of `ArtistsSchema` (its element type is `Maybe Text`):
@@ -181,7 +181,7 @@ D.toMarkdown' . DT.thaw . DT.filter (DT.col @"Name" .==. DT.lit (Just "Accept"))
 > <!-- scripths:mime text/plain -->
 > | ArtistId<br>Int | Name<br>Maybe Text |
 > | ----------------|------------------- |
-> | 2               | Just "Accept"      |
+> | 2               | Accept             |
 
 Because the database is a value, reading the same table from two sources to join them is just two
 calls with the same `@ArtistsSchema`:
@@ -346,13 +346,13 @@ D.toMarkdown' . D.take 5 <$> runPg (readTableConn "artists")
 ```
 
 > <!-- scripths:mime text/plain -->
-> | ArtistId<br>Int |    Name<br>Maybe Text    |
-> | ----------------|------------------------- |
-> | 1               | Just "AC/DC"             |
-> | 2               | Just "Accept"            |
-> | 3               | Just "Aerosmith"         |
-> | 4               | Just "Alanis Morissette" |
-> | 5               | Just "Alice In Chains"   |
+> | ArtistId<br>Int | Name<br>Maybe Text |
+> | ----------------|------------------- |
+> | 1               | AC/DC              |
+> | 2               | Accept             |
+> | 3               | Aerosmith          |
+> | 4               | Alanis Morissette  |
+> | 5               | Alice In Chains    |
 
 The typed reader is backend-agnostic too. The same `ArtistsSchema` generated from the SQLite file in
 Tier 1 validates this PostgreSQL read, so it's one schema type across two databases:
@@ -364,9 +364,9 @@ D.toMarkdown' . D.take 3 . DT.thaw <$> runPg (readTableTypedConn @ArtistsSchema 
 > <!-- scripths:mime text/plain -->
 > | ArtistId<br>Int | Name<br>Maybe Text |
 > | ----------------|------------------- |
-> | 1               | Just "AC/DC"       |
-> | 2               | Just "Accept"      |
-> | 3               | Just "Aerosmith"   |
+> | 1               | AC/DC              |
+> | 2               | Accept             |
+> | 3               | Aerosmith          |
 
 The `Albums` entity generated from SQLite at compile time is a plain `persistent` entity, so the
 same `declareEntity` splice and `selectToDataFrame` run unchanged against PostgreSQL:

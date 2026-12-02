@@ -297,7 +297,10 @@ cartFeaturesByColumn = cartFeaturesByColumnWith defaultColumnOrdering
 cartFeaturesByColumnWith ::
     ColumnOrdering -> T.Text -> DataFrame -> [(T.Text, CartFeature)]
 cartFeaturesByColumnWith ords target df =
-    [(c, f) | c <- filter (/= target) (columnNames df), f <- featuresOfColumn ords df c]
+    [ (c, f)
+    | c <- filter (/= target) (columnNames df)
+    , f <- featuresOfColumn ords df c
+    ]
 
 -- | A column's split features, chosen by 'columnKind', never by storage.
 featuresOfColumn :: ColumnOrdering -> DataFrame -> T.Text -> [CartFeature]
@@ -323,7 +326,8 @@ trainingNulls nulls
     | otherwise = Nothing
 
 -- | Threshold feature @x <= t@; reads row @i@ only when non-null.
-orderedFeature :: AsDouble b -> T.Text -> Maybe Bitmap -> Int -> (Int -> b) -> CartFeature
+orderedFeature ::
+    AsDouble b -> T.Text -> Maybe Bitmap -> Int -> (Int -> b) -> CartFeature
 orderedFeature num c Nothing n at =
     CartFeature
         (VU.generate n (valueAsDouble num . at))

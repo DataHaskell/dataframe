@@ -34,17 +34,39 @@ import qualified DataFrameApi as D
 
 tests :: [Test]
 tests =
-    [ TestLabel "column kinds: CART builds features for every element type" cartFeatureCounts
-    , TestLabel "column kinds: regression tree splits on a Bool" (regressionSplits boolColumn)
-    , TestLabel "column kinds: regression tree splits on a Char" (regressionSplits charColumn)
-    , TestLabel "column kinds: regression tree splits on a Float" (regressionSplits floatColumn)
-    , TestLabel "column kinds: regression tree splits on a String" (regressionSplits stringColumn)
-    , TestLabel "column kinds: classifier splits on a Bool" (classifierSplits boolColumn)
-    , TestLabel "column kinds: classifier splits on a Char" (classifierSplits charColumn)
-    , TestLabel "column kinds: classifier splits on a Float" (classifierSplits floatColumn)
-    , TestLabel "column kinds: classifier splits on a String" (classifierSplits stringColumn)
-    , TestLabel "column kinds: custom ColumnOrdering reaches CART and classifier" customOrderingSplits
-    , TestLabel "column kinds: MergedColumn is consistent across learners" mergedColumnSplits
+    [ TestLabel
+        "column kinds: CART builds features for every element type"
+        cartFeatureCounts
+    , TestLabel
+        "column kinds: regression tree splits on a Bool"
+        (regressionSplits boolColumn)
+    , TestLabel
+        "column kinds: regression tree splits on a Char"
+        (regressionSplits charColumn)
+    , TestLabel
+        "column kinds: regression tree splits on a Float"
+        (regressionSplits floatColumn)
+    , TestLabel
+        "column kinds: regression tree splits on a String"
+        (regressionSplits stringColumn)
+    , TestLabel
+        "column kinds: classifier splits on a Bool"
+        (classifierSplits boolColumn)
+    , TestLabel
+        "column kinds: classifier splits on a Char"
+        (classifierSplits charColumn)
+    , TestLabel
+        "column kinds: classifier splits on a Float"
+        (classifierSplits floatColumn)
+    , TestLabel
+        "column kinds: classifier splits on a String"
+        (classifierSplits stringColumn)
+    , TestLabel
+        "column kinds: custom ColumnOrdering reaches CART and classifier"
+        customOrderingSplits
+    , TestLabel
+        "column kinds: MergedColumn is consistent across learners"
+        mergedColumnSplits
     ]
 
 -- | Six rows; the 2nd, 4th and 5th are positive in every fixture.
@@ -75,7 +97,17 @@ cartFeatureCounts = TestCase $ do
         counts = M.fromListWith (+) [(c, 1 :: Int) | (c, _) <- cartFeaturesByColumn "y" df]
     assertEqual
         "features per column"
-        (M.fromList [("d", 1), ("f", 1), ("i", 1), ("b", 1), ("c", 3), ("t", 1), ("s", 3), ("mb", 2)])
+        ( M.fromList
+            [ ("d", 1)
+            , ("f", 1)
+            , ("i", 1)
+            , ("b", 1)
+            , ("c", 3)
+            , ("t", 1)
+            , ("s", 3)
+            , ("mb", 2)
+            ]
+        )
         counts
 
 -- | A depth-1 regression tree on the column alone fits the 0/1 target exactly.
@@ -119,7 +151,8 @@ customOrderingSplits = TestCase $ do
         dfCls = D.fromColumns [("label", DI.fromList labels), ("tier", DI.fromList tiers)]
         dfReg = D.fromColumns [("y", DI.fromList y), ("tier", DI.fromList tiers)]
         ords = defaultColumnOrdering <> orderable @Tier
-        unregistered = fitDecisionTree @T.Text defaultTreeConfig{maxTreeDepth = 1} (Col "label") dfCls
+        unregistered =
+            fitDecisionTree @T.Text defaultTreeConfig{maxTreeDepth = 1} (Col "label") dfCls
         registered =
             fitDecisionTree @T.Text
                 defaultTreeConfig{maxTreeDepth = 1, columnOrdering = ords, taoIterations = 0}
@@ -135,9 +168,15 @@ customOrderingSplits = TestCase $ do
                 (VU.fromList y)
                 Nothing
     assertEqual "ignored when unregistered" [] (getColumns unregistered)
-    assertEqual "CART seed splits on tier when registered" ["tier"] (getColumns registered)
+    assertEqual
+        "CART seed splits on tier when registered"
+        ["tier"]
+        (getColumns registered)
     assertEqual "classifier recovers labels" (V.fromList labels) predicted
-    assertEqual "regression fits with custom ordering" (VU.fromList y) (rfFitted regFit)
+    assertEqual
+        "regression fits with custom ordering"
+        (VU.fromList y)
+        (rfFitted regFit)
 
 -- | MergedColumn (These Int Int) splits consistently across learners.
 mergedColumnSplits :: Test
@@ -157,6 +196,15 @@ mergedColumnSplits = TestCase $ do
             Right (DI.TColumn c) -> fromRight V.empty (DI.toVector @T.Text @V.Vector c)
             Left err -> error (show err)
     assertEqual "merged column is not numeric" 0 (length (numericCols df))
-    assertEqual "default ordering skips merged column" 0 (length (cartFeaturesWith defaultColumnOrdering "label" df))
-    assertEqual "registered ordering gives 1 binary feature" 1 (length (cartFeaturesWith ords "label" df))
-    assertEqual "classifier recovers labels on merged column" (V.fromList labels) predicted
+    assertEqual
+        "default ordering skips merged column"
+        0
+        (length (cartFeaturesWith defaultColumnOrdering "label" df))
+    assertEqual
+        "registered ordering gives 1 binary feature"
+        1
+        (length (cartFeaturesWith ords "label" df))
+    assertEqual
+        "classifier recovers labels on merged column"
+        (V.fromList labels)
+        predicted

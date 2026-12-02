@@ -649,6 +649,7 @@ Every transformation so far has required threading the dataframe through manuall
 
 
 ```haskell
+import Data.Maybe (fromMaybe)
 import DataFrame.Monad
 
 $(D.declareColumnsFromCsvWithOpts (D.defaultReadOptions{D.typeSpec = D.InferFromSample 300}) "../data/housing.csv")
@@ -658,7 +659,7 @@ housing <- D.readCsv "../data/housing.csv"
 pipelined = execFrameM housing $ do
     isExpensive       <- deriveM "is_expensive"        (median_house_value .>=. 500000)
     roomsPerHousehold <- deriveM "rooms_per_household" (total_rooms / households)
-    meanBeds          <- inspectM (D.meanMaybe total_bedrooms)
+    meanBeds          <- fromMaybe 0 <$> inspectM (D.meanMaybe total_bedrooms)
     totalBedrooms     <- imputeM  total_bedrooms meanBeds
     filterM (isExpensive .&&. roomsPerHousehold .>=. 7 .&&. totalBedrooms .>=. 200)
 
@@ -685,7 +686,7 @@ Inside the `do`-block, `<-` binds the typed `Expr` returned by each step; those 
 ```haskell
 ((isExp, bedrooms), housingEnriched) = runFrameM housing $ do
     isExp    <- deriveM "is_expensive" (median_house_value .>=. 500000)
-    meanBeds <- inspectM (D.meanMaybe total_bedrooms)
+    meanBeds <- fromMaybe 0 <$> inspectM (D.meanMaybe total_bedrooms)
     bedrooms <- imputeM  total_bedrooms meanBeds
     pure (isExp, bedrooms)
 ```
@@ -1411,9 +1412,9 @@ TIO.putStrLn $ D.toMarkdown summary
 | `F.sum expr` | sum | `Expr a` |
 | `F.sumMaybe expr` | sum ignoring Nothing | `Expr a` |
 | `F.mean expr` | arithmetic mean | `Expr Double` |
-| `F.meanMaybe expr` | mean ignoring Nothing | `Expr Double` |
+| `F.meanMaybe expr` | mean ignoring Nothing | `Expr (Maybe Double)` |
 | `F.median expr` | median | `Expr Double` |
-| `F.medianMaybe expr` | median ignoring Nothing | `Expr Double` |
+| `F.medianMaybe expr` | median ignoring Nothing | `Expr (Maybe Double)` |
 | `F.minimum expr` | minimum | `Expr a` |
 | `F.maximum expr` | maximum | `Expr a` |
 | `F.stddev expr` | standard deviation | `Expr Double` |

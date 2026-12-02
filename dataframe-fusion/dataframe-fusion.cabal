@@ -68,7 +68,6 @@ library
                       bytestring >= 0.11 && < 0.14,
                       aeson      >= 0.11 && < 3,
                       dataframe-core ^>= 2.7,
-                      dataframe-lazy ^>= 2.5,
                       dataframe-operations ^>= 2.7,
                       dataframe-arrow-bridge ^>= 1.1,
                       text       >= 2.1  && < 3

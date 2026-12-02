@@ -6,6 +6,8 @@ module DataFrame.Transform (
     Transform (..),
     applyTransform,
     compileThrough,
+    optimizeTransform,
+    compileThroughOptimized,
     ScalerModel (..),
     standardScaler,
     scalerTransform,
@@ -18,6 +20,10 @@ import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 
 import DataFrame.Expression.Operators ((.-.), (./.))
+import DataFrame.Expression.Optimize (
+    fastMathOptimizeConfig,
+    optimizeExprWith,
+ )
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (Columnable)
 import DataFrame.Internal.DataFrame (DataFrame)
@@ -50,6 +56,18 @@ applyTransform (Transform os) = deriveMany os
 -- | Fold a preprocessing transform into a model's prediction expression.
 compileThrough :: (Columnable a) => Transform -> Expr a -> Expr a
 compileThrough (Transform os) = substituteColumns (M.fromList os)
+
+-- | Optimize every output expression in a 'Transform' using 'FastMathRules'.
+optimizeTransform :: Transform -> Transform
+optimizeTransform (Transform os) =
+    Transform
+        [ (nm, SomeExpr (optimizeExprWith fastMathOptimizeConfig e))
+        | (nm, SomeExpr e) <- os
+        ]
+
+-- | Fold a transform into a prediction expression and fuse with 'hegg'.
+compileThroughOptimized :: (Columnable a) => Transform -> Expr a -> Expr a
+compileThroughOptimized t = optimizeExprWith fastMathOptimizeConfig . compileThrough t
 
 -- | A fitted standardizer: per-column means and standard deviations.
 data ScalerModel = ScalerModel
