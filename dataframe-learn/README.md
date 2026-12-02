@@ -37,8 +37,8 @@ import DataFrame ((=:))
 import DataFrame.Learn
 
 sales = D.fromColumns
-    [ "x" =: [1, 2, 3, 4, 5, 6] :: [Double]
-    , "y" =: [2 * x + 1 | x <- [1, 2, 3, 4, 5, 6]] :: [Double]
+    [ "x" =: ([1, 2, 3, 4, 5, 6] :: [Double])
+    , "y" =: ([2 * x + 1 | x <- [1, 2, 3, 4, 5, 6]] :: [Double])
     ]
 
 model = fit defaultLinearConfig (D.double "y") sales
@@ -46,33 +46,7 @@ putStrLn (D.prettyPrint (predict model))
 ```
 
 > <!-- scripths:mime text/plain -->
-> <interactive>:17:7: error: [GHC-83865]
->     • Couldn't match expected type: [Double]
->                   with actual type: (Data.Text.Internal.Text, D.Column)
->     • In the expression: "x" =: [1, 2, 3, ....] :: [Double]
->       In the first argument of ‘D.fromColumns’, namely
->         ‘["x" =: [1, 2, ....] :: [Double],
->           "y" =: [2 * x + 1 | x <- [1, ....]] :: [Double]]’
->       In the expression:
->         D.fromColumns
->           ["x" =: [1, 2, ....] :: [Double],
->            "y" =: [2 * x + 1 | x <- [1, ....]] :: [Double]]
-> 
-> <interactive>:18:7: error: [GHC-83865]
->     • Couldn't match expected type: [Double]
->                   with actual type: (Data.Text.Internal.Text, D.Column)
->     • In the expression:
->           "y" =: [2 * x + 1 | x <- [1, 2, ....]] :: [Double]
->       In the first argument of ‘D.fromColumns’, namely
->         ‘["x" =: [1, 2, ....] :: [Double],
->           "y" =: [2 * x + 1 | x <- [1, ....]] :: [Double]]’
->       In the expression:
->         D.fromColumns
->           ["x" =: [1, 2, ....] :: [Double],
->            "y" =: [2 * x + 1 | x <- [1, ....]] :: [Double]]
-> 
-> <interactive>:24:34: error: [GHC-88464]
->     Variable not in scope: model
+> 2.0 * x + 0.9999999999999989
 
 ## Type-safe linear regression
 
@@ -94,15 +68,8 @@ putStr (unlines
 ```
 
 > <!-- scripths:mime text/plain -->
-> <interactive>:35:66: error: [GHC-88464]
->     Variable not in scope: sales :: D.DataFrame
->     Suggested fix: Perhaps use ‘salesT’ (line 35)
-> 
-> <interactive>:42:61: error: [GHC-88464]
->     Variable not in scope: typedModel
-> 
-> <interactive>:43:47: error: [GHC-88464]
->     Variable not in scope: scored :: T.TypedDataFrame cols1
+> typed model:  2.0 * x + 0.9999999999999989
+> schema after: ["x","y","prediction"]
 
 ## Decision trees
 
@@ -110,9 +77,9 @@ The tree compiles to nested `if/then/else` over your columns:
 
 ```haskell
 flowers = D.fromColumns
-    [ "petal_length" =: [1.4, 1.3, 1.5, 1.4, 4.5, 4.7, 4.6, 4.4, 5.5, 5.8, 5.6, 5.7] :: [Double]
-    , "petal_width"  =: [0.2, 0.2, 0.1, 0.3, 1.5, 1.4, 1.6, 1.3, 2.0, 2.1, 1.9, 2.2] :: [Double]
-    , "species"      =: [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2] :: [Double]
+    [ "petal_length" =: ([1.4, 1.3, 1.5, 1.4, 4.5, 4.7, 4.6, 4.4, 5.5, 5.8, 5.6, 5.7] :: [Double])
+    , "petal_width"  =: ([0.2, 0.2, 0.1, 0.3, 1.5, 1.4, 1.6, 1.3, 2.0, 2.1, 1.9, 2.2] :: [Double])
+    , "species"      =: ([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2] :: [Double])
     ]
 
 tree = fit defaultTreeConfig (D.double "species") flowers
@@ -120,51 +87,12 @@ putStrLn (D.prettyPrint (predict tree))
 ```
 
 > <!-- scripths:mime text/plain -->
-> <interactive>:52:7: error: [GHC-83865]
->     • Couldn't match expected type: [Double]
->                   with actual type: (Data.Text.Internal.Text, D.Column)
->     • In the expression:
->           "petal_length" =: [1.4, 1.3, 1.5, ....] :: [Double]
->       In the first argument of ‘D.fromColumns’, namely
->         ‘["petal_length" =: [1.4, 1.3, ....] :: [Double],
->           "petal_width" =: [0.2, 0.2, ....] :: [Double],
->           "species" =: [0, 0, ....] :: [Double]]’
->       In the expression:
->         D.fromColumns
->           ["petal_length" =: [1.4, 1.3, ....] :: [Double],
->            "petal_width" =: [0.2, 0.2, ....] :: [Double],
->            "species" =: [0, 0, ....] :: [Double]]
-> 
-> <interactive>:53:7: error: [GHC-83865]
->     • Couldn't match expected type: [Double]
->                   with actual type: (Data.Text.Internal.Text, D.Column)
->     • In the expression:
->           "petal_width" =: [0.2, 0.2, 0.1, ....] :: [Double]
->       In the first argument of ‘D.fromColumns’, namely
->         ‘["petal_length" =: [1.4, 1.3, ....] :: [Double],
->           "petal_width" =: [0.2, 0.2, ....] :: [Double],
->           "species" =: [0, 0, ....] :: [Double]]’
->       In the expression:
->         D.fromColumns
->           ["petal_length" =: [1.4, 1.3, ....] :: [Double],
->            "petal_width" =: [0.2, 0.2, ....] :: [Double],
->            "species" =: [0, 0, ....] :: [Double]]
-> 
-> <interactive>:54:7: error: [GHC-83865]
->     • Couldn't match expected type: [Double]
->                   with actual type: (Data.Text.Internal.Text, D.Column)
->     • In the expression: "species" =: [0, 0, 0, ....] :: [Double]
->       In the first argument of ‘D.fromColumns’, namely
->         ‘["petal_length" =: [1.4, 1.3, ....] :: [Double],
->           "petal_width" =: [0.2, 0.2, ....] :: [Double],
->           "species" =: [0, 0, ....] :: [Double]]’
->       In the expression:
->         D.fromColumns
->           ["petal_length" =: [1.4, 1.3, ....] :: [Double],
->            "petal_width" =: [0.2, 0.2, ....] :: [Double],
->            "species" =: [0, 0, ....] :: [Double]]
-> 
-> <interactive>:60:34: error: [GHC-88464] Variable not in scope: tree
+> if petal_length .<=. 2.95
+>     0.0
+> else if petal_length .<=. 5.1
+>     1.0
+> else
+>     2.0
 
 ## Symbolic regression discovers a formula
 
@@ -196,11 +124,7 @@ D.columnNames (D.derive "prediction" (predict model) sales)
 ```
 
 > <!-- scripths:mime text/plain -->
-> <interactive>:87:47: error: [GHC-88464]
->     Variable not in scope: model
-> 
-> <interactive>:87:54: error: [GHC-88464]
->     Variable not in scope: sales :: D.DataFrame
+> ["x","y","prediction"]
 
 ## A model and its preprocessing compose by substitution
 
@@ -223,19 +147,8 @@ putStr (unlines
 ```
 
 > <!-- scripths:mime text/plain -->
-> <interactive>:95:36: error: [GHC-88464]
->     Variable not in scope: sales :: D.DataFrame
-> 
-> <interactive>:96:55: error: [GHC-88464]
->     Variable not in scope: sales :: D.DataFrame
-> 
-> <interactive>:103:61: error: [GHC-88464]
->     Variable not in scope: scaledModel
->     Suggested fix:
->       Perhaps use data constructor ‘ScalerModel’ (imported from DataFrame.Learn)
-> 
-> <interactive>:104:52: error: [GHC-88464]
->     Variable not in scope: deployed :: D.Expr a1
+> trained in scaled space: 3.4156502553198655 * x + 8.0
+> folded to raw columns:   3.4156502553198655 * (x - 3.5) / 1.707825127659933 + 8.0
 
 The folded expression is a function of the raw `x` alone, so it scores the
 original frame with no preprocessing step at inference time.
@@ -245,11 +158,7 @@ evaluate rmse deployed (D.double "y") sales
 ```
 
 > <!-- scripths:mime text/plain -->
-> <interactive>:112:15: error: [GHC-88464]
->     Variable not in scope: deployed :: D.Expr Double
-> 
-> <interactive>:112:39: error: [GHC-88464]
->     Variable not in scope: sales :: D.DataFrame
+> 3.6259732146947156e-16
 
 ## Splitting the data, and evaluation
 
@@ -317,13 +226,14 @@ putStr (show (classificationReportExpr (predict clf) (D.double "species") flower
 ```
 
 > <!-- scripths:mime text/plain -->
-> <interactive>:170:54: error: [GHC-88464]
->     Variable not in scope: flowers :: D.DataFrame
+> class       precision   recall      f1          support     
+> 0.0         1.0         1.0         1.0         4           
+> 1.0         1.0         1.0         1.0         4           
+> 2.0         1.0         1.0         1.0         4           
 > 
-> <interactive>:173:49: error: [GHC-88464] Variable not in scope: clf
-> 
-> <interactive>:173:75: error: [GHC-88464]
->     Variable not in scope: flowers :: D.DataFrame
+> accuracy    = 1.0
+> macro f1    = 1.0
+> weighted f1 = 1.0
 
 ## Pipelines compose as a monoid
 
@@ -341,23 +251,13 @@ D.columnNames (applyTransform pipeline flowers)
 ```
 
 > <!-- scripths:mime text/plain -->
-> <interactive>:182:36: error: [GHC-88464]
->     Variable not in scope: flowers :: D.DataFrame
-> 
-> <interactive>:183:69: error: [GHC-88464]
->     Variable not in scope: flowers :: D.DataFrame
-> 
-> <interactive>:188:31: error: [GHC-88464]
->     Variable not in scope: pipeline :: Transform
-> 
-> <interactive>:188:40: error: [GHC-88464]
->     Variable not in scope: flowers :: D.DataFrame
+> ["petal_length","petal_width","species","pc1","pc2"]
 
 ## Synthesize the feature you would have hand-engineered
 
-`DataFrame.Synthesis` is automated feature engineering: a bottom-up enumerative
-search (with observational-equivalence pruning) for a small, interpretable
-expression over your columns that tracks the target. Here `y` is the interaction
+`fit` with a `SynthesisConfig` is automated feature engineering: a bottom-up
+enumerative search (with observational-equivalence pruning) for a small,
+interpretable expression over your columns that tracks the target. Here `y` is the interaction
 `a * b`, which a linear model on the raw columns cannot capture; synthesis
 discovers the term, and feeding it back as a column lifts the fit from mediocre
 to exact — still a formula you can read:
@@ -391,5 +291,94 @@ putStr (unlines
 > raw linear R^2:     0.0
 > with synth feature: 1.0
 
-`predict feature` is the single best expression; `sfFeatures feature` is the whole
-ranked, deduplicated bank, ready to `derive` as a batch of candidate columns.
+`predict feature` is the single best expression; `smCandidates feature` is the
+ranked list of alternatives with their scores.
+
+## Synthesize a program from examples
+
+`synthesize` takes a grammar and a specification and returns the smallest
+expressions that satisfy it. Three labelled prices are enough to clean the
+Chipotle price column:
+
+```haskell
+import qualified Data.Text as T
+
+labelled = D.fromColumns
+    [ "item_price" =: ["$2.39 ", "$3.39 ", "$16.98 " :: T.Text]
+    , "cents" =: [239, 339, 1698 :: Int]
+    ]
+
+case synthesize defaultSynthesisConfig strings (examples (D.col @Int "cents") labelled) of
+    Solved best _ -> putStrLn (D.prettyPrint (candProgram best))
+    _ -> putStrLn "no program"
+```
+
+> <!-- scripths:mime text/plain -->
+> readIntOr 0(digits(item_price))
+
+A specification can also be a law the output must obey (`satisfying`), a
+numeric target to track (`tracking`, `fittingFormula`), or examples with gaps
+(`partialExamples`, which reports an `Ambiguous` outcome with the row that
+would settle it). `complete` fills holes in a `Sketch`, `repair` edits a
+faulty expression, and `verify` returns the rows that break a rule.
+
+## Synthesize a rule from labelled rows
+
+`synthesizeRules` learns a short disjunction of tests that matches the rows
+where a Boolean target holds while staying inside a false-positive budget on
+the rest. With the `shapes` grammar the tests are built from character shapes
+(`charShape "ab12" == "a9"`), lengths, words and equality between columns;
+`emails` adds the parts of an address:
+
+```haskell
+signups = D.fromColumns
+    [ "email" =: (organic ++ farm)
+    , "generated" =: (map (const False) organic ++ map (const True) farm)
+    ]
+  where
+    organic =
+        [ n <> "." <> s <> "@corp.example"
+        | n <- ["ada", "bela", "chidi", "dana", "emeka"]
+        , s <- ["okafor", "lind", "moreau", "tanaka", "ruiz"]
+        ] :: [T.Text]
+    farm = [T.pack ("u" ++ show (1000 + 37 * i)) <> "@drop.test" | i <- [1 .. 25 :: Int]]
+
+rules =
+    synthesizeRules
+        defaultRuleConfig{rcLiterals = ShapeLiterals}
+        defaultSynthesisConfig{scMaxSize = 6}
+        emails
+        ["email"]
+        (D.col @Bool "generated")
+        signups
+
+putStrLn (D.prettyPrint (rsExpr rules))
+print (rsTruePositives rules, rsFalsePositives rules)
+```
+
+> <!-- scripths:mime text/plain -->
+> charShape(email) .==. "a9@a.a"
+> (25,0)
+
+`rsClauses rules` lists each clause with the positives it adds and the
+negatives it costs, on all rows and on the third it was not fitted on.
+
+A third of the rows is held out and a clause is kept only if it also holds
+there. By default that third is random, so a test naming one customer or one
+domain still passes: its rows sit on both sides. Set `rcGroupBy` to the
+expression that says which rows belong together and whole groups are held
+out, which leaves only tests that carry over to groups never seen:
+
+```haskell
+config = defaultRuleConfig{rcGroupBy = Just (D.splitIndex "@" 1 (D.col @T.Text "email"))}
+```
+
+> <!-- scripths:mime text/plain -->
+
+`rsValidation` reports which of the two happened. Nullable input columns are
+read only where they have a value, and the clause says so
+(`isJust(note) .&&. ...`). `rsUnusedInputs` names inputs no test could read,
+and `rsUnverified` lists strong clauses left out because too few negative
+rows had the columns they read. `synthesizeKey` instead returns text expressions under
+which generated addresses fall into large groups, such as the local part
+with dots and any `+tag` removed.

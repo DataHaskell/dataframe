@@ -29,6 +29,9 @@ import qualified Learn.Models
 import qualified Learn.Segmented
 import qualified Learn.SklearnParity
 import qualified Learn.Synthesis
+import qualified Learn.SynthesisProblems
+import qualified Learn.TextRules
+import qualified Learn.TopDownDrawing
 import qualified Learn.TypedModel
 import qualified Monad
 import qualified Operations.Aggregations
@@ -49,8 +52,8 @@ import qualified Operations.MonomorphicLoops
 import qualified Operations.Nullable
 import qualified Operations.NullableHashing
 import qualified Operations.OperatorIdentity
-import qualified Operations.ParallelGroupBy
 import qualified Operations.Optimize
+import qualified Operations.ParallelGroupBy
 import qualified Operations.ParallelJoin
 import qualified Operations.Primitives
 import qualified Operations.Provenance
@@ -96,6 +99,9 @@ tests =
             ++ Learn.Ensembles.tests
             ++ Learn.SklearnParity.tests
             ++ Learn.Synthesis.tests
+            ++ Learn.SynthesisProblems.tests
+            ++ Learn.TextRules.tests
+            ++ Learn.TopDownDrawing.tests
             ++ Learn.MetricsTests.tests
             ++ Operations.ExprParse.tests
             ++ Learn.Metamorphic.tests

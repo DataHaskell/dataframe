@@ -1,371 +1,1024 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
 
--- | Feature synthesis by bottom-up enumerative search over expressions.
+-- | Unified program, formula, and feature synthesis over DataFrames.
 module DataFrame.Synthesis (
-    module DataFrame.Model,
-    LossFunction (..),
+    -- * Configuration and outcomes
     SynthesisConfig (..),
     defaultSynthesisConfig,
-    SynthesizedFeature (..),
-    synthesizeFeatures,
+    Strategy (..),
+    CostModel (..),
+    Verdict (..),
+    isProven,
+    Candidate (..),
+    Outcome (..),
+
+    -- * Core synthesis entrypoints
+    synthesize,
+    synthesizeFront,
+    synthesizeTimeout,
+    cegisWith,
+    complete,
+    repair,
+    superoptimize,
+    verify,
+
+    -- * Tabular ranking and invariant discovery
+    SortKey (..),
+    synthesizeSortKey,
+    sortByKey,
+    discoverInvariants,
+    alignSplitLines,
+
+    -- * Rules and grouping keys from labelled rows
+    RuleConfig (..),
+    LiteralPolicy (..),
+    Unverified (..),
+    Validation (..),
+    defaultRuleConfig,
+    Clause (..),
+    RuleSet (..),
+    synthesizeRules,
+    GroupKey (..),
+    synthesizeKey,
+
+    -- * DataFrame.Model estimator integration
+    module DataFrame.Model,
+    SynthesizedModel (..),
+    synthesizedTransform,
+
+    -- * Re-exported specification, grammar, and sketch surfaces
+    module DataFrame.Synthesis.Spec,
+    module DataFrame.Synthesis.Grammar,
+    module DataFrame.Synthesis.Sketch,
 ) where
 
-import Control.Exception (throw)
-import Data.Bits (xor)
-import Data.Either (fromRight)
-import Data.List (sortBy)
-import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe)
-import Data.Ord (Down (..), comparing)
+import Control.Exception (evaluate)
+import qualified Data.IntSet as IS
+import qualified Data.List as L
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Ord (Down (..))
+import qualified Data.Set as S
 import qualified Data.Text as T
+import Data.Type.Equality (testEquality, (:~:) (Refl))
+import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
-import Data.Word (Word64)
-import GHC.Float (castDoubleToWord64)
+import System.Timeout (timeout)
+import Type.Reflection (typeRep)
 
-import DataFrame.Errors (DataFrameException (..))
-import DataFrame.Featurize.Internal (featureNames)
+import DataFrame.Expression.Operators ((.<.), (.==.))
+import DataFrame.Expression.Optimize (optimizeExpr)
 import qualified DataFrame.Functions as F
-import DataFrame.Internal.DataFrame (DataFrame)
-import DataFrame.Internal.Expression (Expr (..))
-import DataFrame.Internal.Statistics (
-    meanSquaredError,
-    mutualInformationBinned,
-    percentile',
-    variance',
+import DataFrame.Internal.Column (Columnable, toVector)
+import DataFrame.Internal.DataFrame (DataFrame, dataframeDimensions, getColumn)
+import DataFrame.Internal.Expression (
+    BinaryOp (..),
+    Expr (..),
+    SomeExpr (..),
+    foldChildren,
+    prettyPrint,
  )
 import DataFrame.Model
-import DataFrame.Operations.Core (columnAsDoubleVector)
+import DataFrame.Operations.Subset (selectRows)
+import DataFrame.Synthesis.Engine.Cegis (
+    MaterializedDomain (..),
+    cegisLoop,
+    cegisWithOracle,
+    checkConstraintsRows,
+    materializeDomain,
+    superoptimizeExpr,
+    verifyCandidate,
+ )
+import DataFrame.Synthesis.Engine.Constants (
+    fitExactIntLinear,
+    fitNonlinearTemplates,
+    fitSparseLinear,
+ )
+import DataFrame.Synthesis.Engine.Deductive (
+    alignSplitLines,
+    synthesizeBankConcatDAG,
+    synthesizeIntFromTextDeductive,
+    synthesizeTextDeductive,
+ )
+import DataFrame.Synthesis.Engine.Enumerate (
+    EnumCursor (..),
+    EnumResult (..),
+    EnumState (..),
+    EnumStatus (..),
+    Goal (..),
+    MultiBank,
+    advanceEnumCursor,
+    buildSeedContext,
+    enumerateBank,
+    initEnumCursor,
+    lookupEntries,
+ )
+import DataFrame.Synthesis.Engine.Invariants (
+    SortKey (..),
+    discoverInvariantsImpl,
+    sortByKeyImpl,
+    synthesizeSortKeyImpl,
+ )
+import DataFrame.Synthesis.Engine.Piecewise (
+    CoveredCandidate (..),
+    piecewiseArms,
+    synthesizePiecewiseDouble,
+    unifyPiecewise,
+    unifyPiecewiseMasks,
+ )
+import DataFrame.Synthesis.Engine.Repair (completeSketch, repairExpr)
+import DataFrame.Synthesis.Engine.Rules (
+    Clause (..),
+    GroupKey (..),
+    LiteralPolicy (..),
+    RuleConfig (..),
+    RuleSet (..),
+    Unverified (..),
+    Validation (..),
+    defaultRuleConfig,
+    evalOrThrow,
+    synthesizeKeyImpl,
+    synthesizeRulesImpl,
+ )
+import DataFrame.Synthesis.Engine.Statistical (rankStatisticalCandidates)
+import DataFrame.Synthesis.Engine.Types (
+    BankEntry (..),
+    Candidate (..),
+    CostModel (..),
+    Outcome (..),
+    Strategy (..),
+    SynthesisConfig (..),
+    Verdict (..),
+    costOfExpr,
+    defaultSynthesisConfig,
+    evalHashed,
+    evalRowSafe,
+    isProven,
+    sameValue,
+    sampleRows,
+ )
+import DataFrame.Synthesis.Grammar
+import DataFrame.Synthesis.Internal.Spec (Requirement (..), Spec (..))
+import DataFrame.Synthesis.Sketch
+import DataFrame.Synthesis.Spec
+import DataFrame.Transform (Transform (..))
 
--- | How a candidate's output column is scored against the target.
-data LossFunction
-    = -- | Pearson @r²@: scale-invariant, the default for derived features.
-      PearsonCorrelation
-    | -- | Binned mutual information: captures nonlinear association.
-      MutualInformation
-    | -- | Negative mean squared error: for reproducing a target exactly.
-      MeanSquaredError
-    deriving (Eq, Show)
+-- | Synthesize ranked expressions matching an exact or statistical 'Spec'.
+synthesize ::
+    forall a.
+    (Columnable a) =>
+    SynthesisConfig ->
+    Grammar ->
+    Spec a ->
+    Outcome (Expr a)
+synthesize cfg grammar spec = case spRequirement spec of
+    StatisticalReq target obj ->
+        case statisticalCandidates cfg grammar spec target obj of
+            (best : rest) -> Solved best (L.take (scAlternatives cfg) rest)
+            [] -> NoProgram
+    ExactReq mExamples constraints ->
+        case (mExamples, spDomain spec, scStrategy cfg) of
+            (Nothing, ExamplesOnly, _) -> NoProgram
+            (Nothing, _, _) ->
+                cegisLoop
+                    cfg
+                    spec
+                    ( \activeDf -> synthesizeExactOnFrame cfg grammar (onRows activeDf) Nothing constraints
+                    )
+            (_, _, Cegis) ->
+                cegisLoop
+                    cfg
+                    spec
+                    ( \activeDf -> synthesizeExactOnFrame cfg grammar (onRows activeDf) mExamples constraints
+                    )
+            _ ->
+                synthesizeExactOnFrame cfg grammar spec mExamples constraints
+  where
+    -- The loop, not the inner search, checks candidates against the domain.
+    onRows activeDf = spec{spFrame = activeDf, spDomain = ExamplesOnly}
 
--- | Search hyperparameters.
-data SynthesisConfig = SynthesisConfig
-    { synMaxSize :: !Int
-    -- ^ Largest AST (node count) to enumerate.
-    , synBankCap :: !Int
-    -- ^ Max observationally-distinct programs kept per size layer.
-    , synLoss :: !LossFunction
-    , synTopK :: !Int
-    -- ^ How many ranked features to return in the bank.
-    , synMaxAllocBytes :: !Int
-    -- ^ Refuse a search whose largest layer would allocate beyond this.
+-- | The accuracy/size trade-off for a numeric target, smallest program first.
+synthesizeFront ::
+    SynthesisConfig -> Grammar -> Spec Double -> [Candidate (Expr Double)]
+synthesizeFront cfg grammar spec = case spRequirement spec of
+    StatisticalReq target obj ->
+        nonDominated
+            (L.sortOn candCost (statisticalCandidates cfg grammar spec target obj))
+    ExactReq{} -> []
+  where
+    -- A larger program stays only if it clearly beats every smaller one.
+    nonDominated = go Nothing
+    go _ [] = []
+    go best (c : rest) = case (best, candVerdict c) of
+        (Nothing, Score s) -> c : go (Just s) rest
+        (Just b, Score s) | s > b + scFrontMargin cfg * abs b -> c : go (Just s) rest
+        _ -> go best rest
+
+-- | Run 'synthesize' under an IO wall-clock timeout in microseconds.
+synthesizeTimeout ::
+    (Columnable a) =>
+    Int ->
+    SynthesisConfig ->
+    Grammar ->
+    Spec a ->
+    IO (Outcome (Expr a))
+synthesizeTimeout micros cfg grammar spec
+    | micros <= 0 = pure TimedOut
+    | otherwise = do
+        mRes <- timeout micros (evaluate (forceOutcome (synthesize cfg grammar spec)))
+        case mRes of
+            Nothing -> pure TimedOut
+            Just out -> pure out
+  where
+    forceOutcome o = case o of
+        Solved (Candidate p !c !v) rest ->
+            let !_ = (p, c, v, length rest) in o
+        Ambiguous cs !df ->
+            let !_ = (length cs, dataframeDimensions df) in o
+        NoProgram -> o
+        BudgetExceeded -> o
+        TimedOut -> o
+
+-- | Open CEGIS loop accepting a custom IO counterexample oracle.
+cegisWith ::
+    (Columnable a) =>
+    SynthesisConfig ->
+    Grammar ->
+    (Expr a -> IO (Maybe DataFrame)) ->
+    Spec a ->
+    IO (Outcome (Expr a))
+cegisWith cfg grammar oracle spec =
+    let initDf =
+            let (n, _) = dataframeDimensions (spFrame spec)
+             in if n > 0
+                    then spFrame spec
+                    else mdFrame (materializeDomain (scSeed cfg) (spDomain spec) (spFrame spec))
+     in cegisWithOracle cfg oracle onFrame initDf
+  where
+    onFrame df =
+        let active = spec{spFrame = df, spDomain = ExamplesOnly}
+         in case spRequirement spec of
+                ExactReq mEx cs -> synthesizeExactOnFrame cfg grammar active mEx cs
+                StatisticalReq{} -> synthesize cfg grammar active
+
+-- | Complete typed holes in a 'Sketch' against a 'Spec'.
+complete ::
+    (Columnable a) =>
+    SynthesisConfig ->
+    Grammar ->
+    Spec a ->
+    Sketch a ->
+    Outcome (Expr a)
+complete = completeSketch
+
+-- | Localize and repair a faulty 'Expr' using minimal AST edits.
+repair ::
+    (Columnable a) =>
+    SynthesisConfig ->
+    Grammar ->
+    Spec a ->
+    Expr a ->
+    Outcome (Expr a)
+repair = repairExpr
+
+-- | Find a lower-cost equivalent 'Expr' via 'hegg' and domain-guided search.
+superoptimize ::
+    (Columnable a) =>
+    SynthesisConfig ->
+    Grammar ->
+    Domain ->
+    Expr a ->
+    Outcome (Expr a)
+superoptimize cfg grammar dom refExpr =
+    superoptimizeExpr cfg dom refExpr (synthesize cfg grammar)
+
+-- | Audit whether a candidate 'Expr' satisfies a 'Spec', returning a 'Verdict'.
+verify ::
+    (Columnable a) =>
+    SynthesisConfig ->
+    Spec a ->
+    Expr a ->
+    Verdict
+verify = verifyCandidate
+
+-- | Infer a multi-column lexicographic 'SortKey' from pairwise row orderings.
+synthesizeSortKey ::
+    SynthesisConfig ->
+    Grammar ->
+    DataFrame ->
+    [(Int, Int)] ->
+    Outcome SortKey
+synthesizeSortKey = synthesizeSortKeyImpl
+
+-- | Sort a 'DataFrame' using an inferred 'SortKey'.
+sortByKey :: SortKey -> DataFrame -> DataFrame
+sortByKey = sortByKeyImpl
+
+-- | Discover non-tautological Boolean schema laws deduplicated via 'hegg'.
+discoverInvariants ::
+    SynthesisConfig -> Grammar -> DataFrame -> [Candidate (Expr Bool)]
+discoverInvariants = discoverInvariantsImpl
+
+-- | A short rule matching the rows where the target holds and few others.
+synthesizeRules ::
+    RuleConfig ->
+    SynthesisConfig ->
+    Grammar ->
+    [T.Text] ->
+    Expr Bool ->
+    DataFrame ->
+    RuleSet
+synthesizeRules rc cfg grammar inputs label df =
+    synthesizeRulesImpl rc cfg grammar inputs (labelVector label df) df
+
+-- | Text keys that put positive rows, not negative ones, in large groups.
+synthesizeKey ::
+    RuleConfig ->
+    SynthesisConfig ->
+    Grammar ->
+    [T.Text] ->
+    Int ->
+    Expr Bool ->
+    DataFrame ->
+    [GroupKey]
+synthesizeKey rc cfg grammar inputs minGroup label df =
+    synthesizeKeyImpl rc cfg grammar inputs minGroup (labelVector label df) df
+
+-- | The target on every row; a target that cannot be evaluated is an error.
+labelVector :: Expr Bool -> DataFrame -> V.Vector Bool
+labelVector label df = evalOrThrow df label
+
+-- | Fitted estimator produced by @fit cfg target df@ via 'DataFrame.Model'.
+data SynthesizedModel = SynthesizedModel
+    { smBest :: !(Expr Double)
+    , smScore :: !Double
+    , smCandidates :: ![Candidate (Expr Double)]
     }
-    deriving (Eq, Show)
-
-defaultSynthesisConfig :: SynthesisConfig
-defaultSynthesisConfig =
-    SynthesisConfig
-        { synMaxSize = 6
-        , synBankCap = 500
-        , synLoss = PearsonCorrelation
-        , synTopK = 16
-        , synMaxAllocBytes = 8 * 1024 * 1024 * 1024
-        }
-
--- | A synthesized feature: the best expression and a ranked bank.
-data SynthesizedFeature = SynthesizedFeature
-    { sfExpr :: !(Expr Double)
-    , sfScore :: !Double
-    , sfFeatures :: ![(Expr Double, Double)]
-    }
+    deriving (Show)
 
 instance Fit SynthesisConfig (Expr Double) where
-    type ModelOf SynthesisConfig (Expr Double) = SynthesizedFeature
-    fit = synthesizeFeatures
+    type ModelOf SynthesisConfig (Expr Double) = SynthesizedModel
+    fit cfg target df =
+        let spec = tracking (scObjective cfg) target df
+            grammar = symbolicRegression
+         in case synthesize cfg grammar spec of
+                Solved best rest ->
+                    let s = case candVerdict best of
+                            Score v -> v
+                            _ -> 0.0
+                     in SynthesizedModel
+                            { smBest = candProgram best
+                            , smScore = s
+                            , smCandidates = best : rest
+                            }
+                _ ->
+                    SynthesizedModel
+                        { smBest = Lit 0.0
+                        , smScore = -(1 / 0)
+                        , smCandidates = []
+                        }
 
-instance Predict SynthesizedFeature where
-    type Prediction SynthesizedFeature = Expr Double
-    predict = sfExpr
+instance Predict SynthesizedModel where
+    type Prediction SynthesizedModel = Expr Double
+    predict = smBest
 
--- | A candidate's evaluated column over the example rows.
-type Output = VU.Vector Double
-
-data Prog = Prog
-    { progExpr :: !(Expr Double)
-    , progSize :: !Int
-    , progOut :: !Output
-    }
-
--- | Search for expressions over the non-target columns that track @target@.
-synthesizeFeatures ::
-    SynthesisConfig -> Expr Double -> DataFrame -> SynthesizedFeature
-synthesizeFeatures cfg target df
-    | null leaves || VU.null tgt = SynthesizedFeature (Lit 0) (negate (1 / 0)) []
-    | Just err <- oversizedSearch cfg (length leaves) n = throw err
-    | otherwise = SynthesizedFeature best bestScore ranked
-  where
-    feats = featureNames target df
-    tgt = fromRight VU.empty (columnAsDoubleVector target df)
-    n = VU.length tgt
-    leaves = mkLeaves df feats n
-    bank = grow cfg tgt leaves
-    scored =
-        [ (progExpr p, progSize p, s)
-        | p <- bank
-        , Just s <- [scoreOf (synLoss cfg) tgt (progOut p)]
-        ]
-    sorted = sortBy (comparing (\(_, sz, s) -> (Down s, sz))) scored
-    ranked = [(e, s) | (e, _, s) <- take (synTopK cfg) sorted]
-    (best, bestScore) = case ranked of
-        ((e, s) : _) -> (e, s)
-        [] -> (Lit 0, negate (1 / 0))
-
--- | Size-1 programs: numeric feature columns and a pool of constants.
-mkLeaves :: DataFrame -> [T.Text] -> Int -> [Prog]
-mkLeaves df feats n = fst (dedupProgs M.empty candidates)
-  where
-    candidates =
-        [ Prog (Col name) 1 o
-        | name <- feats
-        , Right o <- [columnAsDoubleVector (Col name :: Expr Double) df]
-        ]
-            ++ [Prog (Lit v) 1 (VU.replicate n v) | v <- constantPool df feats]
-
--- | Domain-informed constants: column quartiles, variance, std, small ints.
-constantPool :: DataFrame -> [T.Text] -> [Double]
-constantPool df feats =
-    [0, 1, 2, -1]
-        ++ [ roundSig 2 v
-           | name <- feats
-           , Right c <- [columnAsDoubleVector (Col name :: Expr Double) df]
-           , v <-
-                [percentile' p c | p <- [1, 25, 75, 99]] ++ [variance' c, sqrt (variance' c)]
-           ]
-
--- | Grow the bank one size layer at a time, keeping one program per OE class.
-grow :: SynthesisConfig -> Output -> [Prog] -> [Prog]
-grow cfg tgt leaves = go 2 leaves (foldr (seenInsert . progOut) M.empty leaves)
-  where
-    go size bank seen
-        | size > synMaxSize cfg = bank
-        | otherwise =
-            let (kept, seen') = absorb cfg tgt seen (layer size bank)
-             in go (size + 1) (bank ++ kept) seen'
-
--- | All candidate programs of exactly @size@ nodes, built from smaller ones.
-layer :: Int -> [Prog] -> [Prog]
-layer size bank = unaries ++ pows ++ comms ++ subs ++ divs
-  where
-    atSize s = filter ((== s) . progSize) bank
-    args1 = atSize (size - 1)
-    unaries =
-        [ Prog (mk e) size (VU.map f o)
-        | (mk, f) <- unaryProds
-        , Prog e _ o <- args1
-        ]
-    pows =
-        [ Prog (F.pow e k) size (VU.map (^ k) o)
-        | Prog e _ o <- args1
-        , k <- [2 .. 6 :: Int]
-        ]
-    comms =
-        [ Prog (mk ea eb) size (VU.zipWith f oa ob)
-        | (mk, f) <- commutativeProds
-        , (Prog ea _ oa, Prog eb _ ob) <- unorderedPairs size bank
-        ]
-    subs =
-        [ Prog (ea - eb) size (VU.zipWith (-) oa ob)
-        | (Prog ea _ oa, Prog eb _ ob) <- orderedPairs size bank
-        ]
-    divs =
-        [ Prog (ea / eb) size (VU.zipWith (/) oa ob)
-        | (Prog ea _ oa, Prog eb _ ob) <- orderedPairs size bank
-        , VU.all ((> 1e-9) . abs) ob
+-- | Package top-K synthesized features into a reusable 'Transform'.
+synthesizedTransform :: T.Text -> Int -> SynthesizedModel -> Transform
+synthesizedTransform prefix k model =
+    Transform
+        [ (prefix <> "_" <> T.pack (show idx), SomeExpr (candProgram c))
+        | (idx, c) <- zip [1 :: Int ..] (L.take (max 0 k) (smCandidates model))
         ]
 
--- | Protected unary operators: total on all reals (no NaN/domain errors).
-unaryProds :: [(Expr Double -> Expr Double, Double -> Double)]
-unaryProds =
-    [ (sqrt . abs, sqrt . abs)
-    , (abs, abs)
-    , (\e -> log (abs e + 1), \x -> log (abs x + 1))
-    , (exp, exp)
-    , (sin, sin)
-    , (cos, cos)
-    , (F.relu, max 0)
-    , (signum, signum)
-    ]
-
--- | Commutative binary operators (enumerated over unordered operand pairs).
-commutativeProds ::
-    [(Expr Double -> Expr Double -> Expr Double, Double -> Double -> Double)]
-commutativeProds =
-    [ ((+), (+))
-    , ((*), (*))
-    , (F.min, min)
-    , (F.max, max)
-    ]
-
--- | Ordered operand pairs whose sizes sum to size-1.
-orderedPairs :: Int -> [Prog] -> [(Prog, Prog)]
-orderedPairs size bank =
-    [ (a, b)
-    | sa <- [1 .. size - 2]
-    , let sb = size - 1 - sa
-    , sb >= 1
-    , a <- atSize sa
-    , b <- atSize sb
-    ]
-  where
-    atSize s = filter ((== s) . progSize) bank
-
--- | Unordered operand pairs (for commutative ops): each pair once.
-unorderedPairs :: Int -> [Prog] -> [(Prog, Prog)]
-unorderedPairs size bank =
-    [ (a, b)
-    | sa <- [1 .. size - 2]
-    , let sb = size - 1 - sa
-    , sb >= 1
-    , sa <= sb
-    , (i, a) <- zip [0 :: Int ..] (atSize sa)
-    , (j, b) <- zip [0 :: Int ..] (atSize sb)
-    , sa < sb || i <= j
-    ]
-  where
-    atSize s = filter ((== s) . progSize) bank
-
--- | Keep valid, observationally-novel candidates of a layer, capped by score.
-absorb ::
-    SynthesisConfig -> Output -> Seen -> [Prog] -> ([Prog], Seen)
-absorb cfg tgt seen0 cands = (capLayer cfg tgt fresh, seen')
-  where
-    (fresh, seen') = dedupProgs seen0 cands
-
-oversizedSearch :: SynthesisConfig -> Int -> Int -> Maybe DataFrameException
-oversizedSearch cfg nLeaves n
-    | synMaxSize cfg <= 3 = Nothing
-    | estimate <= budget = Nothing
+-- | Every scored candidate for a statistical spec, best first.
+statisticalCandidates ::
+    SynthesisConfig ->
+    Grammar ->
+    Spec Double ->
+    VU.Vector Double ->
+    LossObjective ->
+    [Candidate (Expr Double)]
+statisticalCandidates cfg grammar spec fullTarget obj
+    | VU.null fullTarget = []
     | otherwise =
-        Just
-            ( InternalException
-                ( "synthesizeFeatures: a search to synMaxSize="
-                    <> T.pack (show (synMaxSize cfg))
-                    <> " over "
-                    <> T.pack (show nLeaves)
-                    <> " leaves and "
-                    <> T.pack (show n)
-                    <> " rows would allocate about "
-                    <> T.pack (show (estimate `div` (1024 * 1024 * 1024)))
-                    <> " GiB, past the "
-                    <> T.pack (show (budget `div` (1024 * 1024 * 1024)))
-                    <> " GiB synMaxAllocBytes budget. Lower synMaxSize to "
-                    <> T.pack (show largestFittingSize)
-                    <> ", narrow the column set, or raise synMaxAllocBytes."
-                )
-            )
+        let seedCtx = buildSeedContext df (specInputNames spec) [] (Just target)
+         in case enumerateBank cfg grammar seedCtx df of
+                EnumResult mb _ ->
+                    let bankEntries = lookupEntries @Double mb
+                        bankPairs =
+                            [ (optimizeExpr (beExpr b), VU.convert (beOut b))
+                            | b <- bankEntries
+                            ]
+                        basisPool =
+                            [ (beExpr b, VU.convert (beOut b), beCost b)
+                            | b <- bankEntries
+                            ]
+                        cc = gConstantConfig grammar
+                        linearFits =
+                            if cdFitLinear cc
+                                then
+                                    [ (e, v)
+                                    | (e, v, _) <-
+                                        fitSparseLinear
+                                            (cdMaxLinearTerms cc)
+                                            (cdSnapTolerance cc)
+                                            basisPool
+                                            target
+                                    ]
+                                else []
+                        nonlinearFits =
+                            if cdFitNonlinear cc
+                                then
+                                    [ (e, v)
+                                    | (e, v, _) <-
+                                        fitNonlinearTemplates
+                                            (cdMaxNonlinearParams cc)
+                                            (cdSnapTolerance cc)
+                                            (sctxDoubleCols seedCtx)
+                                            target
+                                    ]
+                                else []
+                        piecewiseFits =
+                            if cdFitLinear cc && hasConditionalProd grammar
+                                then
+                                    [ (e, v)
+                                    | (e, v, _) <-
+                                        synthesizePiecewiseDouble
+                                            (cdSnapTolerance cc)
+                                            (sctxDoubleCols seedCtx)
+                                            target
+                                    ]
+                                else []
+                        armFits =
+                            if cdFitLinear cc && hasConditionalProd grammar
+                                then
+                                    [ (e, v)
+                                    | (e, v, _) <-
+                                        piecewiseArms
+                                            (cdSnapTolerance cc)
+                                            (lookupEntries @Bool mb)
+                                            basisPool
+                                            target
+                                    ]
+                                else []
+                        allRaw =
+                            linearFits ++ nonlinearFits ++ piecewiseFits ++ armFits ++ bankPairs
+                        ranked = rankStatisticalCandidates (scCost cfg) obj target allRaw
+                     in rescore ranked
   where
-    budget = synMaxAllocBytes cfg
-    bytesPerProg = 8 * max 1 n
-    -- Quadratic in the bank: 4 commutative ops plus ordered sub and div.
-    binaryOpCount = 4 :: Int
-    -- Layer k pairs the capped bank with itself over the binary operators.
-    candidatesAt k
-        | k <= 2 = nLeaves
+    -- Search on a row sample; the reported scores come from the full frame.
+    fullDf = spFrame spec
+    n = VU.length fullTarget
+    rows = sampleRows statisticalSampleCap [] n
+    sampled = n > statisticalSampleCap
+    df = if sampled then selectRows rows fullDf else fullDf
+    target = if sampled then VU.fromList (map (fullTarget VU.!) rows) else fullTarget
+    -- Same ranking rule as on the sample, now with full-frame outputs.
+    rescore ranked
+        | not sampled = ranked
         | otherwise =
-            binaryOpCount * min (synBankCap cfg) (candidatesAt (k - 1)) ^ (2 :: Int)
-    estimate = sum [candidatesAt k * bytesPerProg | k <- [2 .. synMaxSize cfg]]
-    largestFittingSize =
-        last
-            ( 3
-                : [ k
-                  | k <- [3 .. synMaxSize cfg]
-                  , sum [candidatesAt j * bytesPerProg | j <- [2 .. k]] <= budget
-                  ]
-            )
+            rankStatisticalCandidates
+                (scCost cfg)
+                obj
+                fullTarget
+                (mapMaybe onFull (L.take 64 ranked ++ L.take 32 (L.sortOn candCost ranked)))
+    onFull c = do
+        v <- evalRowSafe fullDf (candProgram c)
+        pure (candProgram c, VU.convert v)
 
--- | When a layer exceeds the cap, keep the best-scoring programs.
-capLayer :: SynthesisConfig -> Output -> [Prog] -> [Prog]
-capLayer cfg tgt progs
-    | length progs <= synBankCap cfg = progs
-    | otherwise = take (synBankCap cfg) (sortBy (comparing (Down . rank)) progs)
+statisticalSampleCap, exactSampleCap :: Int
+statisticalSampleCap = 2048
+exactSampleCap = 512
+
+synthesizeExactOnFrame ::
+    forall a.
+    (Columnable a) =>
+    SynthesisConfig ->
+    Grammar ->
+    Spec a ->
+    Maybe (V.Vector (Maybe a)) ->
+    [Expr a -> Expr Bool] ->
+    Outcome (Expr a)
+synthesizeExactOnFrame cfg grammar spec givenExamples constraints =
+    deepen sizes
   where
-    rank p = fromMaybe (negate (1 / 0)) (scoreOf (synLoss cfg) tgt (progOut p))
+    -- A conditional of cost c waits until no direct program can cost <= c.
+    sizes = takeWhile (< scMaxSize cfg) [3, 5, 7, 9] ++ [scMaxSize cfg]
+    isTextTarget = isJust (testEquality (typeRep @a) (typeRep @T.Text))
+    initCursor = initEnumCursor goal cfg grammar seedCtx df
+    deductiveFast =
+        if scStrategy cfg == Adaptive
+            then deductiveCandidates df inCols labelledPairs
+            else []
+    deepen = go Nothing initCursor
+    go held _ [] = fromMaybe NoProgram held
+    go held cur (size : rest) =
+        let cur' = advanceEnumCursor goal cfg grammar df size cur
+            -- For Text targets, defer deductive mixing until size >= 5.
+            allowDeductive = not isTextTarget || size >= 5 || null rest
+         in case exactRound (isNothing held) allowDeductive cur' of
+                NoProgram -> go held cur' rest
+                BudgetExceeded -> fromMaybe BudgetExceeded held
+                out -> case held of
+                    -- Prefer non-constant over held constant, unconditional over conditional, or cheaper direct.
+                    Just kept
+                        | isTextTarget && isConstantOutcome kept && not (isConstantOutcome out) -> out
+                        | isTextTarget && isConstantOutcome kept && size < 7 -> go held cur' rest
+                        | isTextTarget && viaStun kept && not (viaStun out) -> out
+                        | bestCost out < bestCost kept -> out
+                        | otherwise -> kept
+                    Nothing
+                        | isTextTarget && isConstantOutcome out && size < 7 ->
+                            go (Just out) cur' rest
+                        | not (viaStun out) -> out
+                        | otherwise ->
+                            let nextRounds =
+                                    if isTextTarget
+                                        then takeWhile (<= 7) rest
+                                        else roundsUpTo (bestCost out) rest
+                             in go (Just out) cur' nextRounds
+    isConstantOutcome out = case out of
+        Solved c _ -> S.null (referencedCols (candProgram c))
+        Ambiguous (c : _) _ -> S.null (referencedCols (candProgram c))
+        _ -> False
+    -- Rounds that can still hold a direct program of at most this cost.
+    roundsUpTo c rest = case scCost cfg of
+        SizeCost ->
+            let (below, above) = span (< c) rest
+             in below ++ take 1 above
+        _ -> rest
+    viaStun out = case out of
+        Solved c _ -> isConditional (candProgram c)
+        _ -> False
+    bestCost out = case out of
+        Solved c _ -> candCost c
+        _ -> 0
+    isConditional e = case e of
+        If{} -> True
+        _ -> False
+    fullDf = spFrame spec
+    nFull = fst (dataframeDimensions fullDf)
+    -- Rows added after the examples were given carry no label.
+    fullExamples = fmap (\wv -> V.generate nFull (fromMaybe Nothing . (wv V.!?))) givenExamples
+    labelledRows = case fullExamples of
+        Nothing -> []
+        Just wv -> [i | (i, Just _) <- zip [0 :: Int ..] (V.toList wv)]
+    -- Search on a row sample that keeps labelled rows; verify on every row.
+    rows = sampleRows exactSampleCap labelledRows nFull
+    sampled = nFull > exactSampleCap
+    df = if sampled then selectRows rows fullDf else fullDf
+    mExamples
+        | sampled =
+            fmap (\wv -> V.fromList [wv V.! i | i <- rows, i < V.length wv]) fullExamples
+        | otherwise = fullExamples
+    nRows = fst (dataframeDimensions df)
+    inCols = specInputNames spec
+    labelledPairs = case mExamples of
+        Nothing -> []
+        Just wv -> [(i, v) | (i, Just v) <- zip [0 :: Int ..] (V.toList wv)]
+    seedCtx =
+        buildSeedContext
+            df
+            inCols
+            (extractTextOuts labelledPairs)
+            (extractDoubleTarget nRows labelledPairs)
+    -- Programs matching every labelled row are kept even in a full layer.
+    goal = case mExamples of
+        Just wv | not (null labelledPairs) -> Just (Goal (vecMatchesExamples (Just wv)))
+        _ -> Nothing
+    exactRound allowStun allowDeductive cur =
+        let mb = esBank (ecState cur)
+            status = ecStatus cur
+            bankMatches = matchingBankEntries df mExamples constraints mb
+            bankDag =
+                if allowDeductive
+                    then bankDagCandidates df inCols labelledPairs mb
+                    else []
+            constFits =
+                constantDiscoveryExact grammar seedCtx df labelledPairs constraints mb
+            direct =
+                (if allowDeductive then deductiveFast else [])
+                    ++ bankDag
+                    ++ constFits
+                    ++ bankMatches
+            stunMatches =
+                if allowStun
+                    && (shouldTryPiecewise cfg grammar direct || (isTextTarget && null direct && allowDeductive && length labelledPairs >= 2))
+                    then piecewiseCandidates df inCols nRows mExamples constraints mb
+                    else []
+            verified =
+                [ Candidate e (costOfExpr (scCost cfg) e) verdict
+                | e <- dedupByPretty (map optimizeExpr (direct ++ stunMatches))
+                , constraintsHoldOn df constraints e
+                , let verdict = verifyCandidate cfg spec e
+                , not (isRefutedVerdict verdict)
+                ]
+            sorted = rankExactCandidates df labelledPairs verified
+         in case sorted of
+                [] -> case status of
+                    SearchExhausted -> NoProgram
+                    SearchBudgetHit -> BudgetExceeded
+                (best : rest) ->
+                    case checkDisambiguation df mExamples (best : rest) of
+                        Just (disagreeing, splitRowDf) ->
+                            Ambiguous disagreeing splitRowDf
+                        Nothing ->
+                            Solved best (L.take (scAlternatives cfg) rest)
 
--- | Fit score of an output against the target (higher is better), or @Nothing@.
-scoreOf :: LossFunction -> Output -> Output -> Maybe Double
-scoreOf lf tgt out
-    | VU.length out /= VU.length tgt = Nothing
-    | otherwise = finite $ case lf of
-        PearsonCorrelation -> pearsonR2 tgt out
-        MutualInformation -> mutualInformationBinned bins tgt out
-        MeanSquaredError -> negate <$> meanSquaredError tgt out
-  where
-    bins = max 10 (ceiling (sqrt (fromIntegral (VU.length tgt) :: Double)))
-    -- Drop non-finite scores so they cannot win the ranking.
-    finite (Just s) | isNaN s || isInfinite s = Nothing
-    finite ms = ms
-
--- | Pearson r-squared via the stable centered two-pass formula.
-pearsonR2 :: Output -> Output -> Maybe Double
-pearsonR2 ys xs
-    | n < 2 = Nothing
-    | sxx <= 0 || syy <= 0 = Nothing
-    | otherwise = Just (min 1 (sxy * sxy / (sxx * syy)))
-  where
-    n = VU.length xs
-    nf = fromIntegral n
-    mx = VU.sum xs / nf
-    my = VU.sum ys / nf
-    sxy = VU.sum (VU.zipWith (\x y -> (x - mx) * (y - my)) xs ys)
-    sxx = VU.sum (VU.map (\x -> (x - mx) * (x - mx)) xs)
-    syy = VU.sum (VU.map (\y -> (y - my) * (y - my)) ys)
-
--- | An output is usable iff it is non-empty and free of NaN/±Inf.
-valid :: Output -> Bool
-valid o = not (VU.null o) && VU.all (\x -> not (isNaN x || isInfinite x)) o
-
--- | Quantize an output to nine significant digits to absorb float noise.
-quantize :: Output -> Output
-quantize = VU.map (\x -> if x == 0 then 0 else signum x * roundSig 9 (abs x))
-
--- | The observational-equivalence class set, bucketed by output fingerprint.
-type Seen = M.Map Int [Output]
-
--- | FNV-1a fingerprint of an already-quantized output's bit patterns.
-fpOf :: Output -> Int
-fpOf = fromIntegral . VU.foldl' step (1469598103934665603 :: Word64)
-  where
-    step !h x = (h `xor` castDoubleToWord64 x) * 1099511628211
-
--- | Record an output's observational-equivalence class.
-seenInsert :: Output -> Seen -> Seen
-seenInsert o = M.insertWith (++) (fpOf q) [q]
-  where
-    q = quantize o
-
--- | Round a positive double to @n@ significant digits.
-roundSig :: Int -> Double -> Double
-roundSig n x
-    | x == 0 = 0
+-- | Rank exact candidates by BlinkFill score for Text, or cost for other types.
+rankExactCandidates ::
+    forall a.
+    (Columnable a) =>
+    DataFrame ->
+    [(Int, a)] ->
+    [Candidate (Expr a)] ->
+    [Candidate (Expr a)]
+rankExactCandidates df labelled cands
+    | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) =
+        L.sortOn (blinkFillRankKey df labelled) cands
     | otherwise =
-        let magnitude = floor (logBase 10 (abs x)) :: Int
-            scale = 10 ** fromIntegral (n - 1 - magnitude)
-         in fromIntegral (round (x * scale) :: Integer) / scale
+        L.sortOn (\c -> (candCost c, prettyPrint (candProgram c))) cands
 
--- | Keep the first valid program of each observational-equivalence class.
-dedupProgs :: Seen -> [Prog] -> ([Prog], Seen)
-dedupProgs = go []
+blinkFillRankKey ::
+    DataFrame ->
+    [(Int, T.Text)] ->
+    Candidate (Expr T.Text) ->
+    (Int, Down Int, Down Int, Int, String)
+blinkFillRankKey df labelled c =
+    let e = candProgram c
+        usedCols = S.size (referencedCols e)
+        constTier = if usedCols == 0 then 1 else 0
+        pieces = splitConcatPieces e
+        bfScore = sum (map (pieceBlinkFillScore df labelled) pieces)
+        -- Quantize to 1e-4 so floating-point noise does not perturb ties.
+        quantScore = round (bfScore * 10000.0) :: Int
+     in (constTier, Down quantScore, Down usedCols, candCost c, prettyPrint e)
+
+-- | BlinkFill [4] piece score averaged over labelled examples.
+pieceBlinkFillScore :: DataFrame -> [(Int, T.Text)] -> Expr T.Text -> Double
+pieceBlinkFillScore df labelled piece =
+    let weight = if S.null (referencedCols piece) then 0.1 else 1.5
+        avgLen = case evalRowSafe @T.Text df piece of
+            Nothing -> 0.0
+            Just vec ->
+                let lens =
+                        [ fromIntegral (T.length (vec V.! i)) :: Double
+                        | (i, _) <- labelled
+                        , i < V.length vec
+                        ]
+                 in if null lens then 0.0 else sum lens / fromIntegral (length lens)
+     in weight * avgLen * avgLen
+
+splitConcatPieces :: Expr T.Text -> [Expr T.Text]
+splitConcatPieces expr = case expr of
+    Binary op (l :: Expr x) (r :: Expr y)
+        | binarySymbol op == Just "++"
+        , Just Refl <- testEquality (typeRep @x) (typeRep @T.Text)
+        , Just Refl <- testEquality (typeRep @y) (typeRep @T.Text) ->
+            splitConcatPieces l ++ splitConcatPieces r
+    _ -> [expr]
+
+referencedCols :: Expr x -> S.Set T.Text
+referencedCols expr = case expr of
+    Col nm -> S.singleton nm
+    _ -> S.unions (foldChildren (\child -> [referencedCols child]) expr)
+
+extractTextOuts :: forall a. (Columnable a) => [(Int, a)] -> [T.Text]
+extractTextOuts pairs
+    | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) = map snd pairs
+    | otherwise = []
+
+extractDoubleTarget ::
+    forall a. (Columnable a) => Int -> [(Int, a)] -> Maybe (VU.Vector Double)
+extractDoubleTarget nRows pairs
+    | Just Refl <- testEquality (typeRep @a) (typeRep @Double)
+    , length pairs == nRows && nRows > 0 =
+        Just (VU.fromList (map snd pairs))
+    | otherwise = Nothing
+
+deductiveCandidates ::
+    forall a.
+    (Columnable a) =>
+    DataFrame ->
+    [T.Text] ->
+    [(Int, a)] ->
+    [Expr a]
+deductiveCandidates df inCols labelled
+    | null labelled = []
+    | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) =
+        synthesizeTextDeductive df inCols labelled
+    | Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
+        synthesizeIntFromTextDeductive df inCols labelled
+    | otherwise = []
+
+bankDagCandidates ::
+    forall a.
+    (Columnable a) =>
+    DataFrame ->
+    [T.Text] ->
+    [(Int, a)] ->
+    MultiBank ->
+    [Expr a]
+bankDagCandidates df inCols labelled mb
+    | null labelled = []
+    | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) =
+        synthesizeBankConcatDAG df inCols labelled (lookupEntries @T.Text mb)
+    | otherwise = []
+
+constantDiscoveryExact ::
+    forall a.
+    (Columnable a) =>
+    Grammar ->
+    SeedContext ->
+    DataFrame ->
+    [(Int, a)] ->
+    [Expr a -> Expr Bool] ->
+    MultiBank ->
+    [Expr a]
+constantDiscoveryExact grammar seedCtx df labelled constraints mb
+    | length labelled < 2 = []
+    | Just Refl <- testEquality (typeRep @a) (typeRep @Int)
+    , cdFitLinear cc =
+        let idxs = map fst labelled
+            tgt = VU.fromList (map snd labelled)
+            pool =
+                [ (beExpr b, VU.fromList [beOut b V.! i | i <- idxs], beCost b)
+                | b <- lookupEntries @Int mb
+                ]
+         in [ e
+            | (e, _) <- fitExactIntLinear (cdMaxLinearTerms cc) pool tgt
+            , constraintsHoldOn df constraints e
+            ]
+    | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
+        let idxs = map fst labelled
+            tgt = VU.fromList (map snd labelled)
+            sliceD v = VU.fromList [v VU.! i | i <- idxs]
+            subCols = [(nm, sliceD v) | (nm, v) <- sctxDoubleCols seedCtx]
+            pool =
+                [ (beExpr b, VU.fromList [beOut b V.! i | i <- idxs], beCost b)
+                | b <- lookupEntries @Double mb
+                ]
+            lin =
+                if cdFitLinear cc
+                    then fitSparseLinear (cdMaxLinearTerms cc) (cdSnapTolerance cc) pool tgt
+                    else []
+            nonlin =
+                if cdFitNonlinear cc
+                    then
+                        fitNonlinearTemplates (cdMaxNonlinearParams cc) (cdSnapTolerance cc) subCols tgt
+                    else []
+            pw =
+                if cdFitLinear cc && hasConditionalProd grammar
+                    then synthesizePiecewiseDouble (cdSnapTolerance cc) subCols tgt
+                    else []
+            tolScale =
+                let maxY = VU.foldl' (\m y -> max m (abs y)) 1.0 tgt
+                 in 1e-10 * maxY * maxY
+         in [ e
+            | (e, _, mse) <- lin ++ nonlin ++ pw
+            , mse <= tolScale
+            , matchesLabelledDouble df labelled e
+            , constraintsHoldOn df constraints e
+            ]
+    | otherwise = []
   where
-    go acc s [] = (reverse acc, s)
-    go acc s (p : ps)
-        | not (valid o) = go acc s ps
-        | member = go acc s ps
-        | otherwise = go (p : acc) (M.insertWith (++) fp [q] s) ps
+    cc = gConstantConfig grammar
+
+matchesLabelledDouble :: DataFrame -> [(Int, Double)] -> Expr Double -> Bool
+matchesLabelledDouble df labelled expr = case evalRowSafe @Double df expr of
+    Nothing -> False
+    Just outV ->
+        all
+            ( \(i, w) ->
+                i < V.length outV && abs ((outV V.! i) - w) <= 1e-5 * max 1.0 (abs w)
+            )
+            labelled
+
+matchingBankEntries ::
+    forall a.
+    (Columnable a) =>
+    DataFrame ->
+    Maybe (V.Vector (Maybe a)) ->
+    [Expr a -> Expr Bool] ->
+    MultiBank ->
+    [Expr a]
+matchingBankEntries df mExamples constraints mb =
+    [ beExpr b
+    | b <- lookupEntries @a mb
+    , vecMatchesExamples mExamples (beOut b)
+    , constraintsHoldOn df constraints (beExpr b)
+    ]
+
+vecMatchesExamples ::
+    forall a. (Columnable a) => Maybe (V.Vector (Maybe a)) -> V.Vector a -> Bool
+vecMatchesExamples Nothing _ = True
+vecMatchesExamples (Just wantVec) gotVec =
+    and
+        [ case wantVec V.! i of
+            Nothing -> True
+            Just w -> sameValue (gotVec V.! i) w
+        | i <- [0 .. min (V.length wantVec) (V.length gotVec) - 1]
+        ]
+
+shouldTryPiecewise :: SynthesisConfig -> Grammar -> [Expr a] -> Bool
+shouldTryPiecewise cfg grammar found = case scStrategy cfg of
+    Enumerative -> False
+    Piecewise -> True
+    _ -> null found && hasConditionalProd grammar
+
+hasConditionalProd :: Grammar -> Bool
+hasConditionalProd g = any (\r -> grammarRuleName r == "if") (gRules g)
+
+piecewiseCandidates ::
+    forall a.
+    (Columnable a) =>
+    DataFrame ->
+    [T.Text] ->
+    Int ->
+    Maybe (V.Vector (Maybe a)) ->
+    [Expr a -> Expr Bool] ->
+    MultiBank ->
+    [Expr a]
+piecewiseCandidates df inCols nRows mExamples constraints mb
+    | nRows == 0 = []
+    | null constraints =
+        let reqRows = case mExamples of
+                Nothing -> IS.fromAscList [0 .. nRows - 1]
+                Just wv ->
+                    IS.fromAscList
+                        [ i
+                        | (i, Just _) <- zip [0 ..] (V.toList wv)
+                        ]
+         in unifyPiecewise 3 reqRows exRowOk valEntries predEntries
+    | otherwise =
+        let allRows = IS.fromAscList [0 .. nRows - 1]
+            passingRows b =
+                let outVec = beOut b
+                    exMask =
+                        IS.fromAscList
+                            [ i
+                            | i <- [0 .. min nRows (V.length outVec) - 1]
+                            , exRowOk outVec i
+                            ]
+                    conMask = case checkConstraintsRows df constraints (beExpr b) of
+                        Nothing -> IS.empty
+                        Just bad -> IS.difference allRows (IS.fromList bad)
+                 in IS.intersection exMask conMask
+            annotatedVals =
+                [ CoveredCandidate (beExpr b) (beCost b) (passingRows b)
+                | b <- L.take 64 valEntries
+                ]
+         in unifyPiecewiseMasks 2 allRows annotatedVals predEntries
+  where
+    rawVals = lookupEntries @a mb
+    valEntries
+        | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) =
+            let nonConsts = filter (not . S.null . referencedCols . beExpr) rawVals
+                consts = filter (S.null . referencedCols . beExpr) rawVals
+                -- Only allow output-literal fallback arms when outputs are low-cardinality
+                -- or include empty string (prevents memorizing unique-row lookup tables).
+                outLits = case mExamples of
+                    Nothing -> []
+                    Just wv ->
+                        let outs = L.nub [w | Just w <- V.toList wv]
+                            nLab = length [() | Just _ <- V.toList wv]
+                            shortOrRepeated =
+                                all (\o -> T.length o <= 16) outs
+                                    && (length outs < nLab || any T.null outs || all (\o -> T.length o <= 2) outs)
+                         in if shortOrRepeated
+                                then
+                                    [ BankEntry (Lit o) 20 vec h
+                                    | o <- take 4 outs
+                                    , Just (vec, h) <- [evalHashed @T.Text df (Lit o)]
+                                    ]
+                                else []
+             in nonConsts ++ consts ++ outLits
+        | otherwise = rawVals
+    predEntries =
+        let basePreds = lookupEntries @Bool mb
+         in case testEquality (typeRep @a) (typeRep @T.Text) of
+                Just Refl -> basePreds ++ textInputPredicates df inCols mExamples
+                Nothing -> basePreds
+    exRowOk outVec i = case mExamples of
+        Nothing -> True
+        Just wv -> case wv V.! i of
+            Nothing -> True
+            Just w -> sameValue (outVec V.! i) w
+
+-- | E8: Synthesize distinguishing string predicates on input columns for
+-- decision-tree case splitting (contains delimiter, exact match, length).
+textInputPredicates ::
+    DataFrame -> [T.Text] -> Maybe (V.Vector (Maybe T.Text)) -> [BankEntry Bool]
+textInputPredicates df inCols mExamples =
+    let labIdxs = case mExamples of
+            Nothing -> []
+            Just wv -> [i | (i, Just _) <- zip [0 :: Int ..] (V.toList wv)]
+        mkPred cost e = case evalHashed @Bool df e of
+            Just (vec, h)
+                | not (V.null vec)
+                , let labBools = [vec V.! i | i <- labIdxs, i < V.length vec]
+                , any id labBools && any not labBools ->
+                    Just (BankEntry e cost vec h)
+            _ -> Nothing
+        predsForCol nm = case getColumn nm df of
+            Just col -> case toVector @T.Text @V.Vector col of
+                Right vec ->
+                    let c = Col nm :: Expr T.Text
+                        labIns = L.nub [vec V.! i | i <- labIdxs, i < V.length vec]
+                        delimChecks =
+                            [ (2, F.positionOf First rx BeforeMatch c .<. F.textLength c)
+                            | (tok, rx) <-
+                                [ (", ", ", ")
+                                , (",", ",")
+                                , ("(", "\\(")
+                                , (")", "\\)")
+                                , ("-", "-")
+                                , ("/", "/")
+                                , ("\\", "\\\\")
+                                , (".", "\\.")
+                                , (":", ":")
+                                , (" ", " ")
+                                , ("@", "@")
+                                ]
+                            , any (T.isInfixOf tok) labIns
+                            ]
+                        -- Exact value match ONLY for values that repeat across the column
+                        -- (genuine categorical values like "M"/"F", "", not unique rows).
+                        allVals = V.toList vec
+                        repeatsInCol v = length (filter (== v) allVals) >= 2
+                        valChecks =
+                            [(3, c .==. Lit v) | v <- take 6 labIns, repeatsInCol v]
+                                ++ [ (3, F.textLength c .==. Lit l)
+                                   | l <- take 4 (L.nub (map T.length labIns))
+                                   , length (filter (\x -> T.length x == l) allVals) >= 2
+                                   ]
+                     in catMaybes [mkPred cost e | (cost, e) <- delimChecks ++ valChecks]
+                Left _ -> []
+            Nothing -> []
+     in concatMap predsForCol inCols
+
+constraintsHoldOn ::
+    (Columnable a) => DataFrame -> [Expr a -> Expr Bool] -> Expr a -> Bool
+constraintsHoldOn _ [] _ = True
+constraintsHoldOn df cs e = case checkConstraintsRows df cs e of
+    Just [] -> True
+    _ -> False
+
+isRefutedVerdict :: Verdict -> Bool
+isRefutedVerdict (Refuted _) = True
+isRefutedVerdict _ = False
+
+checkDisambiguation ::
+    forall a.
+    (Columnable a) =>
+    DataFrame ->
+    Maybe (V.Vector (Maybe a)) ->
+    [Candidate (Expr a)] ->
+    Maybe ([Candidate (Expr a)], DataFrame)
+checkDisambiguation _ Nothing _ = Nothing
+checkDisambiguation df (Just wantVec) cands
+    | null unlabelledIdxs || length topPool < 2 = Nothing
+    | otherwise = findSplittingRow unlabelledIdxs
+  where
+    unlabelledIdxs = [i | (i, Nothing) <- zip [0 :: Int ..] (V.toList wantVec)]
+    minCost = minimum (map candCost cands)
+    topPool =
+        L.take 16 $
+            filter (\c -> candCost c <= minCost + 16) cands
+    evaluated =
+        catMaybes
+            [ evalRowSafe @a df (candProgram c) >>= \v -> Just (c, v)
+            | c <- topPool
+            ]
+    findSplittingRow [] = Nothing
+    findSplittingRow (idx : rest) =
+        let valsAtIdx =
+                [ (c, vec V.! idx)
+                | (c, vec) <- evaluated
+                , idx < V.length vec
+                ]
+            distinct = dedupDisagreeing valsAtIdx
+         in if length distinct >= 2
+                then Just (map fst distinct, selectRows [idx] df)
+                else findSplittingRow rest
+    dedupDisagreeing = go []
       where
-        o = progOut p
-        q = quantize o
-        fp = fpOf q
-        member = maybe False (q `elem`) (M.lookup fp s)
+        go acc [] = reverse acc
+        go acc ((c, v) : xs)
+            | v `elem` map snd acc = go acc xs
+            | otherwise = go ((c, v) : acc) xs
+
+dedupByPretty :: [Expr a] -> [Expr a]
+dedupByPretty = go []
+  where
+    go acc [] = reverse acc
+    go acc (e : es)
+        | prettyPrint e `elem` map prettyPrint acc = go acc es
+        | otherwise = go (e : acc) es

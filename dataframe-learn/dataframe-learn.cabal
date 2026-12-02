@@ -1,7 +1,7 @@
 cabal-version:      3.4
 name:               dataframe-learn
-version:            2.5.0.1
-synopsis:           Interpretable, expression-returning machine learning for the dataframe ecosystem.
+version:            2.6.0.0
+synopsis:           Interpretable, expression-returning machine learning for DataFrames.
 description:
     A small scikit-learn-style ML library where every model returns both an
     inspectable record and dataframe @Expr@ value(s): linear/ridge/lasso/
@@ -60,6 +60,22 @@ library internal
                         DataFrame.SymbolicRegression.EGraph
                         DataFrame.SymbolicRegression.Optimize
                         DataFrame.SymbolicRegression.GP
+                        DataFrame.Synthesis.Internal.Grammar
+                        DataFrame.Synthesis.Internal.Sketch
+                        DataFrame.Synthesis.Internal.Spec
+                        DataFrame.Synthesis.Engine.Cegis
+                        DataFrame.Synthesis.Engine.Constants
+                        DataFrame.Synthesis.Engine.Deductive
+                        DataFrame.Synthesis.Engine.Enumerate
+                        DataFrame.Synthesis.Engine.Invariants
+                        DataFrame.Synthesis.Engine.Rules
+                        DataFrame.Synthesis.Engine.Shared
+                        DataFrame.Synthesis.Engine.Components
+                        DataFrame.Synthesis.Engine.TopDown
+                        DataFrame.Synthesis.Engine.Piecewise
+                        DataFrame.Synthesis.Engine.Repair
+                        DataFrame.Synthesis.Engine.Statistical
+                        DataFrame.Synthesis.Engine.Types
     build-depends:      base >= 4 && < 5,
                         containers >= 0.6.7 && < 0.10,
                         parallel >= 3.3 && < 4,
@@ -103,6 +119,11 @@ library
                         DataFrame.ModelSelection
                         DataFrame.SymbolicRegression
                         DataFrame.Synthesis
+                        DataFrame.Synthesis.Grammar
+                        DataFrame.Synthesis.Components
+                        DataFrame.Synthesis.TopDown
+                        DataFrame.Synthesis.Sketch
+                        DataFrame.Synthesis.Spec
                         DataFrame.Segmented
     build-depends:      base >= 4 && < 5,
                         aeson >= 0.11.0.0 && < 3,
@@ -110,8 +131,6 @@ library
                         parallel >= 3.3 && < 4,
                         random >= 1.2 && < 2,
                         dataframe-core >= 2.7 && < 2.8,
-                        dataframe-core >= 2.7 && < 2.8,
-                        dataframe-operations >= 2.7 && < 2.8,
                         dataframe-operations >= 2.7 && < 2.8,
                         dataframe-expr-serializer >= 1.4 && < 1.5,
                         dataframe-learn:internal,
@@ -142,6 +161,16 @@ test-suite learn-internal
                         Learn.Symbolic
                         Learn.EdgeCases
                         Learn.NumericalRigor
+                        Synthesis.Bits
+                        Synthesis.Capabilities
+                        Synthesis.Constants
+                        Synthesis.Core
+                        Synthesis.Emails
+                        Synthesis.Lists
+                        Synthesis.Rules
+                        Synthesis.Sketches
+                        Synthesis.Strings
+                        Synthesis.Support
     -- Depends on the constituent packages directly, NOT the meta `dataframe`
     -- (which depends back on dataframe-learn, a package-level cycle).
     build-depends:      base >= 4 && < 5,
@@ -149,11 +178,9 @@ test-suite learn-internal
                         bytestring >= 0.11 && < 0.14,
                         containers >= 0.6.7 && < 0.10,
                         dataframe-core >= 2.7 && < 2.8,
-                        dataframe-core >= 2.7 && < 2.8,
                         dataframe-csv >= 2.3 && < 2.4,
                         dataframe-learn,
                         dataframe-learn:internal,
-                        dataframe-operations >= 2.7 && < 2.8,
                         dataframe-operations >= 2.7 && < 2.8,
                         HUnit >= 1.6 && < 1.8,
                         QuickCheck >= 2 && < 3,

@@ -18,6 +18,15 @@ import qualified Learn.Symbolic
 import qualified LinearSolver
 import qualified NullSplits
 import qualified Properties.Simplify
+import qualified Synthesis.Bits
+import qualified Synthesis.Capabilities
+import qualified Synthesis.Constants
+import qualified Synthesis.Core
+import qualified Synthesis.Emails
+import qualified Synthesis.Lists
+import qualified Synthesis.Rules
+import qualified Synthesis.Sketches
+import qualified Synthesis.Strings
 import qualified TreePruning
 import qualified Worklist
 
@@ -36,6 +45,15 @@ tests =
             ++ Learn.Symbolic.tests
             ++ Learn.EdgeCases.tests
             ++ Learn.NumericalRigor.tests
+            ++ Synthesis.Core.tests
+            ++ Synthesis.Constants.tests
+            ++ Synthesis.Bits.tests
+            ++ Synthesis.Strings.tests
+            ++ Synthesis.Emails.tests
+            ++ Synthesis.Rules.tests
+            ++ Synthesis.Lists.tests
+            ++ Synthesis.Sketches.tests
+            ++ Synthesis.Capabilities.tests
 
 isSuccessful :: Result -> Bool
 isSuccessful (Success{}) = True

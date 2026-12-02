@@ -1,0 +1,30 @@
+-- | Typed expression sketches with named holes, lowered to 'Expr' once filled.
+module DataFrame.Synthesis.Sketch (
+    Sketch (..),
+    SomeSketch (..),
+    HoleSpec (..),
+    showSketch,
+    hole,
+    sCol,
+    sLit,
+    sIf,
+    sMin,
+    sMax,
+    sNot,
+    liftExpr,
+    sketchHoles,
+    sketchHoleSpecs,
+    sketchColumns,
+    sketchSize,
+    fillSketch,
+    (.==?),
+    (./=?),
+    (.<?),
+    (.<=?),
+    (.>?),
+    (.>=?),
+    (.&&?),
+    (.||?),
+) where
+
+import DataFrame.Synthesis.Internal.Sketch
