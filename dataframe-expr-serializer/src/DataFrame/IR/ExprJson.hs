@@ -28,14 +28,17 @@ module DataFrame.IR.ExprJson (
 import Data.Aeson (object, (.:), (.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as Aeson
+import Data.Bits (Bits)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Int (Int16, Int32, Int64, Int8)
+import qualified Data.List as L
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as T
 import Data.Type.Equality (TestEquality (testEquality), type (:~:) (Refl))
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word16, Word32, Word64, Word8)
+import Text.Read (readMaybe)
 import Type.Reflection (Typeable, typeRep)
 
 import DataFrame.Expression.Operators (
@@ -52,11 +55,15 @@ import DataFrame.Expression.Operators (
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (Columnable)
 import DataFrame.Internal.Expression (
+    AggId (..),
     AggStrategy (..),
     BinOpId (..),
     BinaryOp (binaryId),
     Expr (..),
+    MatchBoundary (..),
+    Occurrence (..),
     OpRef (..),
+    PrimId (..),
     SomeExpr (..),
     UnOpId (..),
     UnaryOp (unaryId),
@@ -65,14 +72,16 @@ import DataFrame.Internal.Expression (
     binOpName,
     unOpName,
  )
-import qualified DataFrame.Internal.Expression as F
 import DataFrame.Internal.Expression.Reflect (
     Dict (..),
     RealUnbox,
+    bitsDict,
     floatingDict,
     fracDict,
+    integralDict,
     numDict,
     ordDict,
+    readDict,
     realDict,
     realUnboxDict,
  )
@@ -97,6 +106,17 @@ typeTagOf
     | Just _ <- testEquality (typeRep @a) (typeRep @Char) = Just "char"
     | Just _ <- testEquality (typeRep @a) (typeRep @T.Text) = Just "text"
     | Just _ <- testEquality (typeRep @a) (typeRep @String) = Just "string"
+    | Just _ <- testEquality (typeRep @a) (typeRep @[Int]) = Just "[int]"
+    | Just _ <- testEquality (typeRep @a) (typeRep @[Double]) = Just "[double]"
+    | Just _ <- testEquality (typeRep @a) (typeRep @[Bool]) = Just "[bool]"
+    | Just _ <- testEquality (typeRep @a) (typeRep @[T.Text]) = Just "[text]"
+    | Just _ <- testEquality (typeRep @a) (typeRep @(Maybe Int)) = Just "maybe_int"
+    | Just _ <- testEquality (typeRep @a) (typeRep @(Maybe Double)) =
+        Just "maybe_double"
+    | Just _ <- testEquality (typeRep @a) (typeRep @(Maybe Bool)) =
+        Just "maybe_bool"
+    | Just _ <- testEquality (typeRep @a) (typeRep @(Maybe T.Text)) =
+        Just "maybe_text"
     | otherwise = Nothing
 
 -- | Dispatch on a type tag with a 'Columnable' continuation.
@@ -122,7 +142,39 @@ withTypeTag t k = case t of
     "char" -> k (Proxy @Char)
     "text" -> k (Proxy @T.Text)
     "string" -> k (Proxy @String)
+    "[int]" -> k (Proxy @[Int])
+    "[double]" -> k (Proxy @[Double])
+    "[bool]" -> k (Proxy @[Bool])
+    "[text]" -> k (Proxy @[T.Text])
+    "maybe_int" -> k (Proxy @(Maybe Int))
+    "maybe_double" -> k (Proxy @(Maybe Double))
+    "maybe_bool" -> k (Proxy @(Maybe Bool))
+    "maybe_text" -> k (Proxy @(Maybe T.Text))
     _ -> fail $ "DataFrame.IR.ExprJson: unknown type tag: " <> T.unpack t
+
+-- | Dispatch on a list type tag, providing its element type @e@.
+withListTag ::
+    T.Text ->
+    (forall e. (Columnable e, Columnable [e]) => Proxy e -> Aeson.Parser r) ->
+    Aeson.Parser r
+withListTag t k = case t of
+    "[int]" -> k (Proxy @Int)
+    "[double]" -> k (Proxy @Double)
+    "[bool]" -> k (Proxy @Bool)
+    "[text]" -> k (Proxy @T.Text)
+    _ -> fail $ "DataFrame.IR.ExprJson: expected list type tag, got: " <> T.unpack t
+
+-- | Dispatch on a @Maybe@ type tag, providing its inner type @e@.
+withMaybeTag ::
+    T.Text ->
+    (forall e. (Columnable e, Columnable (Maybe e)) => Proxy e -> Aeson.Parser r) ->
+    Aeson.Parser r
+withMaybeTag t k = case t of
+    "maybe_int" -> k (Proxy @Int)
+    "maybe_double" -> k (Proxy @Double)
+    "maybe_bool" -> k (Proxy @Bool)
+    "maybe_text" -> k (Proxy @T.Text)
+    _ -> fail $ "DataFrame.IR.ExprJson: expected maybe type tag, got: " <> T.unpack t
 
 -- | A tag whose type has the class evidence @dict@ provides.
 withClassTag ::
@@ -152,6 +204,20 @@ withNumTypeTag ::
     Aeson.Parser r
 withNumTypeTag = withClassTag @Num numDict "arithmetic"
 
+-- | Types that support 'Integral' (div/mod).
+withIntegralTypeTag ::
+    T.Text ->
+    (forall a. (Columnable a, Integral a) => Proxy a -> Aeson.Parser r) ->
+    Aeson.Parser r
+withIntegralTypeTag = withClassTag @Integral integralDict "integral division"
+
+-- | Types that support 'Bits' (bitwise ops).
+withBitsTypeTag ::
+    T.Text ->
+    (forall a. (Columnable a, Bits a) => Proxy a -> Aeson.Parser r) ->
+    Aeson.Parser r
+withBitsTypeTag = withClassTag @Bits bitsDict "bitwise operations"
+
 -- | Types that support 'Fractional' (division).
 withFracTypeTag ::
     T.Text ->
@@ -180,6 +246,12 @@ withRealUnboxTypeTag ::
     Aeson.Parser r
 withRealUnboxTypeTag = withClassTag @RealUnbox realUnboxDict "Real+Unbox (variance/median)"
 
+noWireFormat :: String -> String
+noWireFormat ctor =
+    "DataFrame.IR.ExprJson.encodeExpr: "
+        ++ ctor
+        ++ " is not supported in the wire format"
+
 -- | Encode an 'Expr' to JSON, failing on unsupported constructors or operators.
 encodeExpr :: forall a. (Columnable a) => Expr a -> Either String Aeson.Value
 encodeExpr expr = case expr of
@@ -200,19 +272,29 @@ encodeExpr expr = case expr of
                 , "out_type" .= outTag
                 , "value" .= litVal
                 ]
+    Var k -> do
+        outTag <- requireTypeTag @a
+        Right $
+            object
+                [ "node" .= ("var" :: T.Text)
+                , "out_type" .= outTag
+                , "index" .= k
+                ]
     Unary op (arg :: Expr b) -> do
         outTag <- requireTypeTag @a
         argTag <- requireTypeTag @b
-        opTag <- recognizeUnary (unaryId op)
+        (opTag, extra) <- recognizeUnary (unaryId op)
         argEnc <- encodeExpr arg
         Right $
             object
-                [ "node" .= ("unary" :: T.Text)
-                , "out_type" .= outTag
-                , "op" .= opTag
-                , "arg_type" .= argTag
-                , "arg" .= argEnc
-                ]
+                ( [ "node" .= ("unary" :: T.Text)
+                  , "out_type" .= outTag
+                  , "op" .= opTag
+                  , "arg_type" .= argTag
+                  , "arg" .= argEnc
+                  ]
+                    ++ extra
+                )
     Binary op (lhs :: Expr c) (rhs :: Expr b) -> do
         outTag <- requireTypeTag @a
         argTag <- requireTypeTag @c
@@ -241,17 +323,16 @@ encodeExpr expr = case expr of
                 , "then" .= tEnc
                 , "else" .= eEnc
                 ]
-    CastWith{} ->
-        Left
-            "DataFrame.IR.ExprJson.encodeExpr: CastWith is not supported in the wire format"
-    CastExprWith{} ->
-        Left
-            "DataFrame.IR.ExprJson.encodeExpr: CastExprWith is not supported in the wire format"
-    Agg (strat :: F.AggStrategy a b) (inner :: F.Expr b) -> do
+    CastWith{} -> Left (noWireFormat "CastWith")
+    CastExprWith{} -> Left (noWireFormat "CastExprWith")
+    Lam{} -> Left (noWireFormat "Lam")
+    Prim{} -> Left (noWireFormat "Prim")
+    App{} -> encodeApplied expr
+    Agg (strat :: AggStrategy a b) (inner :: Expr b) -> do
         outTag <- requireTypeTag @a
         argTag <- requireTypeTag @b
         innerEnc <- encodeExpr inner
-        aggTag <- aggStrategyName strat
+        aggTag <- aggStrategyWireName strat
         Right $
             object
                 [ "node" .= ("agg" :: T.Text)
@@ -270,17 +351,131 @@ encodeExpr expr = case expr of
                 , "partition_by" .= names
                 , "arg" .= innerEnc
                 ]
-  where
-    requireTypeTag :: forall x. (Typeable x) => Either String T.Text
-    requireTypeTag = case typeTagOf @x of
-        Just t -> Right t
-        Nothing ->
-            Left $
-                "DataFrame.IR.ExprJson.encodeExpr: unsupported type: " <> show (typeRep @x)
+
+requireTypeTag :: forall x. (Typeable x) => Either String T.Text
+requireTypeTag = case typeTagOf @x of
+    Just t -> Right t
+    Nothing ->
+        Left $
+            "DataFrame.IR.ExprJson.encodeExpr: unsupported type: " <> show (typeRep @x)
+
+-- | Encode a supported applied 'Prim' spine at a 'Columnable' result type.
+encodeApplied :: forall a. (Columnable a) => Expr a -> Either String Aeson.Value
+encodeApplied expr = do
+    outTag <- requireTypeTag @a
+    case expr of
+        App
+            (App (App (Prim (Builtin PSubstring) _) (s :: Expr sTy)) (e :: Expr eTy))
+            (t :: Expr tTy)
+                | Just Refl <- testEquality (typeRep @sTy) (typeRep @Int)
+                , Just Refl <- testEquality (typeRep @eTy) (typeRep @Int)
+                , Just Refl <- testEquality (typeRep @tTy) (typeRep @T.Text) -> do
+                    sEnc <- encodeExpr s
+                    eEnc <- encodeExpr e
+                    tEnc <- encodeExpr t
+                    Right $
+                        object
+                            [ "node" .= ("prim_app" :: T.Text)
+                            , "out_type" .= outTag
+                            , "prim" .= ("substring" :: T.Text)
+                            , "args" .= [sEnc, eEnc, tEnc]
+                            ]
+        App (App (Prim (Builtin PFilter) _) (Lam (body :: Expr bTy))) (xs :: Expr xsTy)
+            | Just Refl <- testEquality (typeRep @bTy) (typeRep @Bool) -> do
+                xsTag <- requireTypeTag @xsTy
+                bodyEnc <- encodeExpr body
+                xsEnc <- encodeExprFromBody (Just xsTag) xs
+                Right $
+                    object
+                        [ "node" .= ("prim_app" :: T.Text)
+                        , "out_type" .= outTag
+                        , "prim" .= ("filter" :: T.Text)
+                        , "list_type" .= xsTag
+                        , "fn_body" .= bodyEnc
+                        , "list" .= xsEnc
+                        ]
+        App (App (Prim (Builtin PMap) _) (Lam (body :: Expr outElem))) (xs :: Expr xsTy) -> do
+            xsTag <- requireTypeTag @xsTy
+            bodyEnc <- encodeExprFromBody outElemTag body
+            xsEnc <- encodeExprFromBody (Just xsTag) xs
+            Right $
+                object
+                    [ "node" .= ("prim_app" :: T.Text)
+                    , "out_type" .= outTag
+                    , "prim" .= ("map" :: T.Text)
+                    , "list_type" .= xsTag
+                    , "fn_body" .= bodyEnc
+                    , "list" .= xsEnc
+                    ]
+          where
+            outElemTag = typeTagOf @outElem
+        App
+            ( App
+                    (App (Prim (Builtin PFoldl) _) (Lam (Lam (body :: Expr bTy))))
+                    (seed :: Expr sTy)
+                )
+            (xs :: Expr xsTy)
+                | Just Refl <- testEquality (typeRep @bTy) (typeRep @a)
+                , Just Refl <- testEquality (typeRep @sTy) (typeRep @a) -> do
+                    xsTag <- requireTypeTag @xsTy
+                    bodyEnc <- encodeExpr body
+                    seedEnc <- encodeExpr seed
+                    xsEnc <- encodeExprFromBody (Just xsTag) xs
+                    Right $
+                        object
+                            [ "node" .= ("prim_app" :: T.Text)
+                            , "out_type" .= outTag
+                            , "prim" .= ("foldl" :: T.Text)
+                            , "list_type" .= xsTag
+                            , "fn_body" .= bodyEnc
+                            , "seed" .= seedEnc
+                            , "list" .= xsEnc
+                            ]
+        App
+            ( App
+                    (App (Prim (Builtin PFoldr) _) (Lam (Lam (body :: Expr bTy))))
+                    (seed :: Expr sTy)
+                )
+            (xs :: Expr xsTy)
+                | Just Refl <- testEquality (typeRep @bTy) (typeRep @a)
+                , Just Refl <- testEquality (typeRep @sTy) (typeRep @a) -> do
+                    xsTag <- requireTypeTag @xsTy
+                    bodyEnc <- encodeExpr body
+                    seedEnc <- encodeExpr seed
+                    xsEnc <- encodeExprFromBody (Just xsTag) xs
+                    Right $
+                        object
+                            [ "node" .= ("prim_app" :: T.Text)
+                            , "out_type" .= outTag
+                            , "prim" .= ("foldr" :: T.Text)
+                            , "list_type" .= xsTag
+                            , "fn_body" .= bodyEnc
+                            , "seed" .= seedEnc
+                            , "list" .= xsEnc
+                            ]
+        _ -> Left (noWireFormat "App")
+
+-- | Encode a sub-expression whose type tag is known dynamically.
+encodeExprFromBody ::
+    forall b. (Typeable b) => Maybe T.Text -> Expr b -> Either String Aeson.Value
+encodeExprFromBody mtag body = case mtag of
+    Just "int" | Just Refl <- testEquality (typeRep @b) (typeRep @Int) -> encodeExpr body
+    Just "double" | Just Refl <- testEquality (typeRep @b) (typeRep @Double) -> encodeExpr body
+    Just "bool" | Just Refl <- testEquality (typeRep @b) (typeRep @Bool) -> encodeExpr body
+    Just "text" | Just Refl <- testEquality (typeRep @b) (typeRep @T.Text) -> encodeExpr body
+    Just "[int]" | Just Refl <- testEquality (typeRep @b) (typeRep @[Int]) -> encodeExpr body
+    Just "[double]" | Just Refl <- testEquality (typeRep @b) (typeRep @[Double]) -> encodeExpr body
+    Just "[bool]" | Just Refl <- testEquality (typeRep @b) (typeRep @[Bool]) -> encodeExpr body
+    Just "[text]" | Just Refl <- testEquality (typeRep @b) (typeRep @[T.Text]) -> encodeExpr body
+    _ ->
+        Left
+            ("DataFrame.IR.ExprJson.encodeExpr: unsupported type: " <> show (typeRep @b))
 
 -- | Wire-format name for an aggregation strategy.
-aggStrategyName :: AggStrategy a b -> Either String T.Text
-aggStrategyName strat = case aggStrategyId strat of
+aggStrategyWireName :: AggStrategy a b -> Either String T.Text
+aggStrategyWireName strat = case aggStrategyId strat of
+    Builtin ACollect ->
+        Left "DataFrame.IR.ExprJson: 'collect' is not supported in the wire format"
     Builtin a -> Right (aggName a)
     Named n -> Right n
     Anonymous l ->
@@ -329,6 +524,22 @@ encodeLit v
         Right $ Aeson.toJSON [v :: Char]
     | Just Refl <- testEquality (typeRep @a) (typeRep @String) =
         Right $ Aeson.toJSON (v :: String)
+    | Just Refl <- testEquality (typeRep @a) (typeRep @[Int]) =
+        Right $ Aeson.toJSON (v :: [Int])
+    | Just Refl <- testEquality (typeRep @a) (typeRep @[Double]) =
+        Right $ Aeson.toJSON (v :: [Double])
+    | Just Refl <- testEquality (typeRep @a) (typeRep @[Bool]) =
+        Right $ Aeson.toJSON (v :: [Bool])
+    | Just Refl <- testEquality (typeRep @a) (typeRep @[T.Text]) =
+        Right $ Aeson.toJSON (v :: [T.Text])
+    | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Int)) =
+        Right $ Aeson.toJSON (v :: Maybe Int)
+    | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Double)) =
+        Right $ Aeson.toJSON (v :: Maybe Double)
+    | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Bool)) =
+        Right $ Aeson.toJSON (v :: Maybe Bool)
+    | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe T.Text)) =
+        Right $ Aeson.toJSON (v :: Maybe T.Text)
     | otherwise =
         Left $
             "DataFrame.IR.ExprJson.encodeLit: unsupported type: " <> show (typeRep @a)
@@ -372,17 +583,72 @@ recognizeBinary ident = case ident of
         , BDiv
         , BMod
         , BPow
+        , BMin
+        , BMax
+        , BContains
+        , BBitAnd
+        , BBitOr
+        , BBitXor
+        , BShiftL
+        , BShiftR
+        , BConcat
         ]
 
--- | Wire-format op name of a unary builtin.
-recognizeUnary :: OpRef UnOpId -> Either String T.Text
+-- | Wire-format op name and optional parameter fields for a unary builtin.
+recognizeUnary :: OpRef UnOpId -> Either String (T.Text, [Aeson.Pair])
 recognizeUnary ident = case ident of
-    Builtin op
-        | op `elem` wireUnary -> Right (unOpName op)
-        | otherwise -> unsupported (unOpName op)
+    Builtin op -> case op of
+        USplitIndex sep i ->
+            Right ("splitIndex", ["params" .= object ["sep" .= sep, "index" .= i]])
+        URemoveChars cs ->
+            Right ("removeChars", ["params" .= object ["chars" .= cs]])
+        UReadIntOr d ->
+            Right ("readIntOr", ["params" .= object ["default" .= d]])
+        UReformatDate from to ->
+            Right ("reformatDate", ["params" .= object ["from" .= from, "to" .= to]])
+        UParseNumber ->
+            Right ("parseNumber", [])
+        URoundNumber off step mode ->
+            Right
+                ( "roundNumber"
+                , ["params" .= object ["offset" .= off, "step" .= step, "mode" .= mode]]
+                )
+        UFormatNumber desc ->
+            Right ("formatNumber", ["params" .= object ["desc" .= desc]])
+        UParseDateTime ->
+            Right ("parseDateTime", [])
+        URoundDateTime off step mode ->
+            Right
+                ( "roundDateTime"
+                , ["params" .= object ["offset" .= off, "step" .= step, "mode" .= mode]]
+                )
+        UFormatDateTime fmt ->
+            Right ("formatDateTime", ["params" .= object ["format" .= fmt]])
+        UPositionOf occ regex boundary ->
+            Right
+                ( "positionOf"
+                ,
+                    [ "params"
+                        .= object
+                            [ "occ" .= encodeOcc occ
+                            , "regex" .= regex
+                            , "after" .= (boundary == AfterMatch)
+                            ]
+                    ]
+                )
+        UListMaximumOr d ->
+            Right ("listMaximumOr", ["params" .= object ["default" .= d]])
+        UFromMaybe d ->
+            Right ("fromMaybe", ["params" .= object ["default" .= d]])
+        _
+            | op `elem` wireUnary -> Right (unOpName op, [])
+            | otherwise -> unsupported (unOpName op)
     Named n -> unsupported n
     Anonymous l -> unsupported l
   where
+    encodeOcc First = object ["kind" .= ("first" :: T.Text)]
+    encodeOcc Last = object ["kind" .= ("last" :: T.Text)]
+    encodeOcc (Nth k) = object ["kind" .= ("nth" :: T.Text), "n" .= k]
     unsupported n =
         Left $
             "DataFrame.IR.ExprJson: unsupported unary op (cannot serialize): "
@@ -407,6 +673,25 @@ recognizeUnary ident = case ident of
         , UAcosh
         , UAtanh
         , UToDouble
+        , URelu
+        , UIsJust
+        , UIsNothing
+        , UTextLength
+        , UComplement
+        , UToLower
+        , UToUpper
+        , UToTitle
+        , UStrip
+        , UCollapseSpaces
+        , UDigits
+        , ULetters
+        , UCharShape
+        , UReadIntMaybe
+        , UListSum
+        , UListMaximumMaybe
+        , UListReverse
+        , UListNub
+        , UListLength
         ]
 
 -- | Decode a JSON value into a 'SomeExpr' using the root @out_type@.
@@ -427,7 +712,7 @@ decodeExprAt v = do
                     <> " but got "
                     <> show (typeRep @b)
 
--- | The Aeson.Parser entry point — useful when composing with bigger parsers.
+-- | The Aeson.Parser entry point, composable with larger JSON parsers.
 parseSomeExpr :: Aeson.Value -> Aeson.Parser SomeExpr
 parseSomeExpr = Aeson.withObject "Expr" $ \o -> do
     node <- o .: "node" :: Aeson.Parser T.Text
@@ -442,6 +727,10 @@ parseSomeExpr = Aeson.withObject "Expr" $ \o -> do
             withTypeTag outType $ \(_ :: Proxy a) -> do
                 litVal <- decodeLit @a rawVal
                 return $ SomeExpr (Lit @a litVal)
+        "var" -> do
+            idx <- o .: "index" :: Aeson.Parser Int
+            withTypeTag outType $ \(_ :: Proxy a) ->
+                return $ SomeExpr (Var @a idx)
         "if" -> do
             rawCond <- o .: "cond"
             rawThen <- o .: "then"
@@ -455,18 +744,19 @@ parseSomeExpr = Aeson.withObject "Expr" $ \o -> do
             op <- o .: "op" :: Aeson.Parser T.Text
             argType <- o .: "arg_type" :: Aeson.Parser T.Text
             rawArg <- o .: "arg"
-            parseUnary op outType argType rawArg
+            parseUnary o op outType argType rawArg
         "binary" -> do
             op <- o .: "op" :: Aeson.Parser T.Text
             argType <- o .: "arg_type" :: Aeson.Parser T.Text
             rawLhs <- o .: "lhs"
             rawRhs <- o .: "rhs"
             parseBinary op outType argType rawLhs rawRhs
+        "prim_app" -> parsePrimApp o outType
         "agg" -> do
-            aggName <- o .: "agg" :: Aeson.Parser T.Text
+            aggTag <- o .: "agg" :: Aeson.Parser T.Text
             argType <- o .: "arg_type" :: Aeson.Parser T.Text
             rawArg <- o .: "arg"
-            parseAgg aggName outType argType rawArg
+            parseAgg aggTag outType argType rawArg
         "over" -> do
             names <- o .: "partition_by" :: Aeson.Parser [T.Text]
             rawArg <- o .: "arg"
@@ -474,6 +764,82 @@ parseSomeExpr = Aeson.withObject "Expr" $ \o -> do
                 inner <- parseExprAt @a rawArg
                 return $ SomeExpr (F.over names inner)
         other -> fail $ "DataFrame.IR.ExprJson: unknown node kind: " <> T.unpack other
+
+parsePrimApp :: Aeson.Object -> T.Text -> Aeson.Parser SomeExpr
+parsePrimApp o outType = do
+    prim <- o .: "prim" :: Aeson.Parser T.Text
+    case prim of
+        "substring" -> do
+            requireTag outType "text"
+            args <- o .: "args" :: Aeson.Parser [Aeson.Value]
+            case args of
+                [rawS, rawE, rawT] -> do
+                    s <- parseExprAt @Int rawS
+                    e <- parseExprAt @Int rawE
+                    t <- parseExprAt @T.Text rawT
+                    return $ SomeExpr (F.substring s e t)
+                _ -> fail "DataFrame.IR.ExprJson: substring expects 3 args"
+        "filter" -> do
+            listTag <- o .: "list_type" :: Aeson.Parser T.Text
+            requireSame outType listTag
+            rawBody <- o .: "fn_body"
+            rawList <- o .: "list"
+            withListTag listTag $ \(_ :: Proxy e) -> do
+                body <- parseExprAt @Bool rawBody
+                xs <- parseExprAt @[e] rawList
+                return $
+                    SomeExpr
+                        (App (App (Prim (Builtin PFilter) (filter @e)) (Lam @e body)) xs)
+        "map" -> do
+            listTag <- o .: "list_type" :: Aeson.Parser T.Text
+            rawBody <- o .: "fn_body"
+            rawList <- o .: "list"
+            withListTag listTag $ \(_ :: Proxy src) ->
+                withListTag outType $ \(_ :: Proxy dst) -> do
+                    body <- parseExprAt @dst rawBody
+                    xs <- parseExprAt @[src] rawList
+                    return $
+                        SomeExpr
+                            (App (App (Prim (Builtin PMap) (map @src @dst)) (Lam @src body)) xs)
+        "foldl" -> do
+            listTag <- o .: "list_type" :: Aeson.Parser T.Text
+            rawBody <- o .: "fn_body"
+            rawSeed <- o .: "seed"
+            rawList <- o .: "list"
+            withListTag listTag $ \(_ :: Proxy e) ->
+                withTypeTag outType $ \(_ :: Proxy acc) -> do
+                    body <- parseExprAt @acc rawBody
+                    seed <- parseExprAt @acc rawSeed
+                    xs <- parseExprAt @[e] rawList
+                    return $
+                        SomeExpr
+                            ( App
+                                ( App
+                                    (App (Prim (Builtin PFoldl) (L.foldl' @[] @acc @e)) (Lam @acc (Lam @e body)))
+                                    seed
+                                )
+                                xs
+                            )
+        "foldr" -> do
+            listTag <- o .: "list_type" :: Aeson.Parser T.Text
+            rawBody <- o .: "fn_body"
+            rawSeed <- o .: "seed"
+            rawList <- o .: "list"
+            withListTag listTag $ \(_ :: Proxy e) ->
+                withTypeTag outType $ \(_ :: Proxy acc) -> do
+                    body <- parseExprAt @acc rawBody
+                    seed <- parseExprAt @acc rawSeed
+                    xs <- parseExprAt @[e] rawList
+                    return $
+                        SomeExpr
+                            ( App
+                                ( App
+                                    (App (Prim (Builtin PFoldr) (foldr @[] @e @acc)) (Lam @e (Lam @acc body)))
+                                    seed
+                                )
+                                xs
+                            )
+        other -> fail $ "DataFrame.IR.ExprJson: unsupported prim: " <> T.unpack other
 
 parseExprAt :: forall a. (Columnable a) => Aeson.Value -> Aeson.Parser (Expr a)
 parseExprAt v = do
@@ -506,6 +872,20 @@ decodeLit v
     | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) = parseAs @T.Text v
     | Just Refl <- testEquality (typeRep @a) (typeRep @Char) = parseChar v
     | Just Refl <- testEquality (typeRep @a) (typeRep @String) = parseAs @String v
+    | Just Refl <- testEquality (typeRep @a) (typeRep @[Int]) = parseAs @[Int] v
+    | Just Refl <- testEquality (typeRep @a) (typeRep @[Double]) =
+        parseAs @[Double] v
+    | Just Refl <- testEquality (typeRep @a) (typeRep @[Bool]) = parseAs @[Bool] v
+    | Just Refl <- testEquality (typeRep @a) (typeRep @[T.Text]) =
+        parseAs @[T.Text] v
+    | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Int)) =
+        parseAs @(Maybe Int) v
+    | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Double)) =
+        parseAs @(Maybe Double) v
+    | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Bool)) =
+        parseAs @(Maybe Bool) v
+    | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe T.Text)) =
+        parseAs @(Maybe T.Text) v
     | otherwise =
         fail $
             "DataFrame.IR.ExprJson.decodeLit: unsupported type: " <> show (typeRep @a)
@@ -543,30 +923,130 @@ requireSame a b
                 <> T.unpack b
 
 parseUnary ::
-    T.Text -> T.Text -> T.Text -> Aeson.Value -> Aeson.Parser SomeExpr
-parseUnary op outType argType rawArg = case op of
+    Aeson.Object ->
+    T.Text ->
+    T.Text ->
+    T.Text ->
+    Aeson.Value ->
+    Aeson.Parser SomeExpr
+parseUnary o op outType argType rawArg = case op of
     "not" -> do
         requireTag outType "bool"
         requireTag argType "bool"
-        arg <- parseExprAt @Bool rawArg
-        return $ SomeExpr (F.not arg)
+        SomeExpr . F.not <$> parseExprAt @Bool rawArg
     "negate" -> withNumTypeTag outType $ \(_ :: Proxy a) -> do
         requireSame outType argType
-        arg <- parseExprAt @a rawArg
-        return $ SomeExpr (negate arg)
+        SomeExpr . negate <$> parseExprAt @a rawArg
     "abs" -> withNumTypeTag outType $ \(_ :: Proxy a) -> do
         requireSame outType argType
-        arg <- parseExprAt @a rawArg
-        return $ SomeExpr (abs arg)
+        SomeExpr . abs <$> parseExprAt @a rawArg
     "signum" -> withNumTypeTag outType $ \(_ :: Proxy a) -> do
         requireSame outType argType
-        arg <- parseExprAt @a rawArg
-        return $ SomeExpr (signum arg)
+        SomeExpr . signum <$> parseExprAt @a rawArg
+    "relu" -> withNumTypeTag outType $ \(_ :: Proxy a) -> case ordDict @a of
+        Just Dict -> do
+            requireSame outType argType
+            SomeExpr . F.relu <$> parseExprAt @a rawArg
+        Nothing -> fail "DataFrame.IR.ExprJson: relu requires Ord"
+    "complement" -> withBitsTypeTag outType $ \(_ :: Proxy w) -> do
+        requireSame outType argType
+        SomeExpr . F.complement <$> parseExprAt @w rawArg
     "toDouble" -> do
         requireTag outType "double"
-        withRealTypeTag argType $ \(_ :: Proxy a) -> do
-            arg <- parseExprAt @a rawArg
-            return $ SomeExpr (F.toDouble arg)
+        withRealTypeTag argType $ \(_ :: Proxy a) ->
+            SomeExpr . F.toDouble <$> parseExprAt @a rawArg
+    "isJust" -> do
+        requireTag outType "bool"
+        withMaybeTag argType $ \(_ :: Proxy e) ->
+            SomeExpr . F.isJust <$> parseExprAt @(Maybe e) rawArg
+    "isNothing" -> do
+        requireTag outType "bool"
+        withMaybeTag argType $ \(_ :: Proxy e) ->
+            SomeExpr . F.isNothing <$> parseExprAt @(Maybe e) rawArg
+    "fromMaybe" -> do
+        params <- o .: "params"
+        defTxt <- params .: "default" :: Aeson.Parser T.Text
+        withTypeTag outType $ \(_ :: Proxy a) -> case readDict @a of
+            Just Dict
+                | Just defVal <- readMaybe (T.unpack defTxt) -> do
+                    arg <- parseExprAt @(Maybe a) rawArg
+                    return $ SomeExpr (F.fromMaybe defVal arg)
+            _ -> fail "DataFrame.IR.ExprJson: invalid fromMaybe default"
+    "textLength" -> do
+        requireTag outType "int"
+        requireTag argType "text"
+        SomeExpr . F.textLength <$> parseExprAt @T.Text rawArg
+    "toLower" -> textUnary outType argType rawArg F.toLower
+    "toUpper" -> textUnary outType argType rawArg F.toUpper
+    "toTitle" -> textUnary outType argType rawArg F.toTitle
+    "strip" -> textUnary outType argType rawArg F.strip
+    "collapseSpaces" -> textUnary outType argType rawArg F.collapseSpaces
+    "digits" -> textUnary outType argType rawArg F.digits
+    "letters" -> textUnary outType argType rawArg F.letters
+    "charShape" -> textUnary outType argType rawArg F.charShape
+    "removeChars" -> do
+        params <- o .: "params"
+        cs <- params .: "chars" :: Aeson.Parser T.Text
+        textUnary outType argType rawArg (F.removeChars cs)
+    "splitIndex" -> do
+        params <- o .: "params"
+        sep <- params .: "sep" :: Aeson.Parser T.Text
+        idx <- params .: "index" :: Aeson.Parser Int
+        textUnary outType argType rawArg (F.splitIndex sep idx)
+    "readIntMaybe" -> do
+        requireTag outType "maybe_int"
+        requireTag argType "text"
+        SomeExpr . F.readIntMaybe <$> parseExprAt @T.Text rawArg
+    "readIntOr" -> do
+        requireTag outType "int"
+        requireTag argType "text"
+        params <- o .: "params"
+        defVal <- params .: "default" :: Aeson.Parser Int
+        SomeExpr . F.readIntOr defVal <$> parseExprAt @T.Text rawArg
+    "reformatDate" -> do
+        params <- o .: "params"
+        fromFmt <- params .: "from" :: Aeson.Parser T.Text
+        toFmt <- params .: "to" :: Aeson.Parser T.Text
+        textUnary outType argType rawArg (F.reformatDate fromFmt toFmt)
+    "positionOf" -> do
+        requireTag outType "int"
+        requireTag argType "text"
+        params <- o .: "params"
+        occObj <- params .: "occ"
+        occ <- parseOcc occObj
+        regex <- params .: "regex" :: Aeson.Parser T.Text
+        after <- params .: "after" :: Aeson.Parser Bool
+        let boundary = if after then AfterMatch else BeforeMatch
+        SomeExpr . F.positionOf occ regex boundary <$> parseExprAt @T.Text rawArg
+    "listSum" -> withListTag argType $ \(_ :: Proxy e) -> case numDict @e of
+        Just Dict -> do
+            arg <- parseExprAt @[e] rawArg
+            return $ SomeExpr (F.listSum arg)
+        Nothing -> fail "DataFrame.IR.ExprJson: listSum requires Num element"
+    "listMaximumMaybe" -> withListTag argType $ \(_ :: Proxy e) -> case ordDict @e of
+        Just Dict -> do
+            arg <- parseExprAt @[e] rawArg
+            return $ SomeExpr (F.listMaximumMaybe arg)
+        Nothing -> fail "DataFrame.IR.ExprJson: listMaximumMaybe requires Ord"
+    "listMaximumOr" -> do
+        params <- o .: "params"
+        defTxt <- params .: "default" :: Aeson.Parser T.Text
+        withListTag argType $ \(_ :: Proxy e) -> case (ordDict @e, readDict @e) of
+            (Just Dict, Just Dict)
+                | Just defVal <- readMaybe @e (T.unpack defTxt) -> do
+                    arg <- parseExprAt @[e] rawArg
+                    return $ SomeExpr (F.listMaximumOr defVal arg)
+            _ -> fail "DataFrame.IR.ExprJson: invalid listMaximumOr default"
+    "listReverse" -> withListTag argType $ \(_ :: Proxy e) -> do
+        requireSame outType argType
+        SomeExpr . F.listReverse <$> parseExprAt @[e] rawArg
+    "listNub" -> withListTag argType $ \(_ :: Proxy e) -> do
+        requireSame outType argType
+        SomeExpr . F.listNub <$> parseExprAt @[e] rawArg
+    "listLength" -> do
+        requireTag outType "int"
+        withListTag argType $ \(_ :: Proxy e) ->
+            SomeExpr . F.listLength <$> parseExprAt @[e] rawArg
     "exp" -> floatingUnary outType argType rawArg exp
     "sqrt" -> floatingUnary outType argType rawArg sqrt
     "log" -> floatingUnary outType argType rawArg log
@@ -582,6 +1062,26 @@ parseUnary op outType argType rawArg = case op of
     "acosh" -> floatingUnary outType argType rawArg acosh
     "atanh" -> floatingUnary outType argType rawArg atanh
     other -> fail $ "DataFrame.IR.ExprJson: unsupported unary op: " <> T.unpack other
+
+parseOcc :: Aeson.Object -> Aeson.Parser Occurrence
+parseOcc o = do
+    kind <- o .: "kind" :: Aeson.Parser T.Text
+    case kind of
+        "first" -> return First
+        "last" -> return Last
+        "nth" -> Nth <$> (o .: "n" :: Aeson.Parser Int)
+        other -> fail $ "DataFrame.IR.ExprJson: invalid Occurrence: " <> T.unpack other
+
+textUnary ::
+    T.Text ->
+    T.Text ->
+    Aeson.Value ->
+    (Expr T.Text -> Expr T.Text) ->
+    Aeson.Parser SomeExpr
+textUnary outType argType rawArg f = do
+    requireTag outType "text"
+    requireTag argType "text"
+    SomeExpr . f <$> parseExprAt @T.Text rawArg
 
 floatingUnary ::
     T.Text ->
@@ -668,6 +1168,69 @@ parseBinary op outType argType rawLhs rawRhs = case op of
         l <- parseExprAt @a rawLhs
         r <- parseExprAt @a rawRhs
         return $ SomeExpr (l / r)
+    "div" -> withIntegralTypeTag outType $ \(_ :: Proxy a) -> do
+        requireSame outType argType
+        l <- parseExprAt @a rawLhs
+        r <- parseExprAt @a rawRhs
+        return $ SomeExpr (F.div l r)
+    "mod" -> withIntegralTypeTag outType $ \(_ :: Proxy a) -> do
+        requireSame outType argType
+        l <- parseExprAt @a rawLhs
+        r <- parseExprAt @a rawRhs
+        return $ SomeExpr (F.mod l r)
+    "pow" -> withNumTypeTag outType $ \(_ :: Proxy a) -> do
+        requireSame outType argType
+        l <- parseExprAt @a rawLhs
+        r <- parseExprAt @Int rawRhs
+        return $ SomeExpr (F.lift2Builtin BPow (^) (Just "^") False 8 l r)
+    "min" -> withOrdTypeTag outType $ \(_ :: Proxy a) -> do
+        requireSame outType argType
+        l <- parseExprAt @a rawLhs
+        r <- parseExprAt @a rawRhs
+        return $ SomeExpr (F.min l r)
+    "max" -> withOrdTypeTag outType $ \(_ :: Proxy a) -> do
+        requireSame outType argType
+        l <- parseExprAt @a rawLhs
+        r <- parseExprAt @a rawRhs
+        return $ SomeExpr (F.max l r)
+    "bitAnd" -> withBitsTypeTag outType $ \(_ :: Proxy w) -> do
+        requireSame outType argType
+        l <- parseExprAt @w rawLhs
+        r <- parseExprAt @w rawRhs
+        return $ SomeExpr (F.bitAnd l r)
+    "bitOr" -> withBitsTypeTag outType $ \(_ :: Proxy w) -> do
+        requireSame outType argType
+        l <- parseExprAt @w rawLhs
+        r <- parseExprAt @w rawRhs
+        return $ SomeExpr (F.bitOr l r)
+    "bitXor" -> withBitsTypeTag outType $ \(_ :: Proxy w) -> do
+        requireSame outType argType
+        l <- parseExprAt @w rawLhs
+        r <- parseExprAt @w rawRhs
+        return $ SomeExpr (F.bitXor l r)
+    "shiftL" -> withBitsTypeTag outType $ \(_ :: Proxy w) -> do
+        requireSame outType argType
+        l <- parseExprAt @w rawLhs
+        r <- parseExprAt @Int rawRhs
+        return $ SomeExpr (F.shiftL l r)
+    "shiftR" -> withBitsTypeTag outType $ \(_ :: Proxy w) -> do
+        requireSame outType argType
+        l <- parseExprAt @w rawLhs
+        r <- parseExprAt @Int rawRhs
+        return $ SomeExpr (F.shiftR l r)
+    "concat" -> do
+        requireTag outType "text"
+        requireTag argType "text"
+        l <- parseExprAt @T.Text rawLhs
+        r <- parseExprAt @T.Text rawRhs
+        return $ SomeExpr (F.appendText l r)
+    "contains" -> do
+        requireTag outType "bool"
+        requireTag argType "text"
+        l <- parseExprAt @T.Text rawLhs
+        r <- parseExprAt @T.Text rawRhs
+        return $
+            SomeExpr (F.lift2Builtin BContains (flip T.isInfixOf) Nothing False 4 l r)
     "exponentiate" -> withFloatingTypeTag outType $ \(_ :: Proxy a) -> do
         requireSame outType argType
         l <- parseExprAt @a rawLhs
@@ -688,7 +1251,7 @@ parseBinary op outType argType rawLhs rawRhs = case op of
 
 -- | Decode an aggregation node by dispatching on its stored aggregation name.
 parseAgg :: T.Text -> T.Text -> T.Text -> Aeson.Value -> Aeson.Parser SomeExpr
-parseAgg aggName outType argType rawArg = case aggName of
+parseAgg aggTag outType argType rawArg = case aggTag of
     "count" -> do
         requireTag outType "int"
         withTypeTag argType $ \(_ :: Proxy a) -> do
@@ -715,9 +1278,7 @@ parseAgg aggName outType argType rawArg = case aggName of
             arg <- parseExprAt @a rawArg
             return $ SomeExpr (F.countDistinct arg)
     "collect" ->
-        fail
-            "DataFrame.IR.ExprJson: 'collect' is not supported in the wire format \
-            \(its list-typed output has no type tag)"
+        fail "DataFrame.IR.ExprJson: 'collect' is not supported in the wire format"
     other -> fail $ "DataFrame.IR.ExprJson: unsupported aggregation: " <> T.unpack other
   where
     ordAgg ::

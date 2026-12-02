@@ -21,7 +21,8 @@ module DataFrame.Internal.Expression.Simplify (
 import Control.Monad (guard)
 import Data.Maybe (fromMaybe)
 import Data.Type.Equality (testEquality, (:~:) (Refl))
-import Type.Reflection (eqTypeRep, typeRep, (:~~:) (HRefl), pattern App)
+import Type.Reflection (eqTypeRep, typeRep, (:~~:) (HRefl))
+import qualified Type.Reflection as R (pattern App)
 
 import DataFrame.Internal.Column (Columnable)
 import DataFrame.Internal.Expression (
@@ -31,6 +32,8 @@ import DataFrame.Internal.Expression (
     UnOpId (..),
     UnaryOp (unaryId),
     eqExpr,
+    hasHigherOrder,
+    normalize,
     structuralKey,
  )
 import DataFrame.Internal.Expression.Operators (
@@ -47,9 +50,11 @@ import DataFrame.Internal.Expression.Operators (
 
 simplify :: forall a. (Columnable a) => Expr a -> Expr a
 simplify e
-    | isBoolish @a = fixpoint (10 :: Int) e
-    | otherwise = e
+    | isBoolish @a = fixpoint (10 :: Int) reduced
+    | otherwise = reduced
   where
+    -- First-order expressions are left exactly as written.
+    reduced = if hasHigherOrder e then normalize e else e
     fixpoint 0 x = x
     fixpoint n x = let x' = simplifyB x in if eqExpr x x' then x else fixpoint (n - 1) x'
 
@@ -99,7 +104,17 @@ simplifyB expr = case expr of
                     , asBoolLit f' == Just False ->
                         c'
                     | otherwise -> If c' t' f'
+    App g x -> App (underBinders g) (underBinders x)
     _ -> expr
+
+-- | Simplify Boolean lambda bodies, such as a filter's predicate.
+underBinders :: forall x. Expr x -> Expr x
+underBinders e = case e of
+    Lam (body :: Expr b)
+        | Just Refl <- testEquality (typeRep @b) (typeRep @Bool) -> Lam (simplify body)
+        | otherwise -> Lam (underBinders body)
+    App g x -> App (underBinders g) (underBinders x)
+    _ -> e
 
 simplifyNot :: (UnaryOp op) => op Bool Bool -> Expr Bool -> Expr Bool
 simplifyNot op inner = case asBoolLit inner of
@@ -198,7 +213,7 @@ isUpper c = c == CLt || c == CLeq
 -- | True if @x@ is a @Maybe _@ type.
 isMaybeTy :: forall x. (Columnable x) => Bool
 isMaybeTy = case typeRep @x of
-    App con _ -> case eqTypeRep con (typeRep @Maybe) of Just HRefl -> True; _ -> False
+    R.App con _ -> case eqTypeRep con (typeRep @Maybe) of Just HRefl -> True; _ -> False
     _ -> False
 
 litDouble :: forall b. (Columnable b) => Expr b -> Maybe Double

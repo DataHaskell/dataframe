@@ -28,6 +28,7 @@ module DataFrame.Internal.Interpreter (
 ) where
 
 import Data.Bifunctor (first)
+import Data.Dynamic (Dynamic, toDyn)
 import qualified Data.Map as M
 import qualified Data.Set as S
 import qualified Data.Text as T
@@ -42,9 +43,11 @@ import DataFrame.Internal.Aggregation.Kernel.Distinct (
     countDistinctGroups,
  )
 import DataFrame.Internal.Column
+import DataFrame.Internal.Data.PackedText (packedIndexText)
 import DataFrame.Internal.DataFrame
 import DataFrame.Internal.Expression
 import qualified DataFrame.Internal.Grouping as G
+import DataFrame.Internal.Interpreter.Closure
 import qualified DataFrame.Internal.Interpreter.Kernels as K
 import Type.Reflection (
     SomeTypeRep (..),
@@ -576,13 +579,15 @@ literalKey v
 
 -- | The keys of operator nodes that occur more than once in an expression.
 repeatedKeys :: (Columnable a) => Expr a -> S.Set Key
-repeatedKeys expr = M.keysSet (M.filter (> 1) (count expr M.empty))
+repeatedKeys expr = M.keysSet (M.filter (> 1) (countAny expr M.empty))
   where
-    count :: forall x. (Columnable x) => Expr x -> M.Map Key Int -> M.Map Key Int
-    count e seen = case e of
-        Unary _ inner -> count inner (note e seen)
-        Binary _ l r -> count r (count l (note e seen))
-        If c l r -> count r (count l (count c seen))
+    countAny :: forall x. Expr x -> M.Map Key Int -> M.Map Key Int
+    countAny e seen = case e of
+        Unary _ inner -> countAny inner (note e seen)
+        Binary _ l r -> countAny r (countAny l (note e seen))
+        If c l r -> countAny r (countAny l (countAny c seen))
+        Lam body -> countAny body seen
+        App f x -> countAny x (countAny f seen)
         _ -> seen
     note :: forall x. (Columnable x) => Expr x -> M.Map Key Int -> M.Map Key Int
     note e seen = maybe seen (\k -> M.insertWith (+) k (1 :: Int) seen) (keyOf e)
@@ -652,6 +657,7 @@ evalRows env expr = case expr of
                 rv <- evalArm env no r
                 failing (mergeArms cs yes no lv rv)
             Group _ -> failing (Left (InternalException "grouped condition in a flat frame"))
+    App{} -> inContext expr (evalApplied failing (evalRows env) expr)
     -- Aggregations and windows need every row; then keep the covered ones.
     _ -> failing (restrict (envRows env) <$> eval (FlatCtx (envFrame env)) expr)
 
@@ -1118,6 +1124,8 @@ eval ctx (CastExprWith _tag onResult (inner :: Expr src)) = do
 eval (FlatCtx df) expr@(Unary{}) = evalFlat df expr
 eval (FlatCtx df) expr@(Binary{}) = evalFlat df expr
 eval (FlatCtx df) expr@(If{}) = evalFlat df expr
+eval (FlatCtx df) expr@(App{}) = evalFlat df expr
+eval ctx expr@(App{}) = addContext expr (evalApplied id (eval ctx) expr)
 eval ctx expr@(Unary op (inner :: Expr b)) = addContext expr $ do
     v <- eval @b ctx inner
     applyUnary op v
@@ -1291,6 +1299,89 @@ eval ctx expr@(Agg (FoldAgg _ Nothing (f :: a -> b -> a)) inner) =
                     Group gs ->
                         Flat . fromVector
                             <$> V.mapM (foldl1Column @a f) gs
+eval _ (Var k) =
+    Left (InternalException ("unbound variable " <> T.pack (show k)))
+eval _ expr@Lam{} = Left (notAColumn expr)
+eval _ expr@Prim{} = Left (notAColumn expr)
+
+-- | A function has no column form until it is applied.
+notAColumn :: Expr a -> DataFrameException
+notAColumn expr =
+    InternalException
+        ("a function is not a column: " <> T.pack (prettyPrint expr))
+
+-- | An evaluated column leaf of any element type.
+data SomeValue where
+    SomeValue :: (Columnable x) => Value x -> SomeValue
+
+-- | Evaluate an application: reduce it away, or run it row by row.
+evalApplied ::
+    forall m a.
+    (Monad m, Columnable a) =>
+    (forall r. Either DataFrameException r -> m r) ->
+    (forall x. (Columnable x) => Expr x -> m (Value x)) ->
+    Expr a ->
+    m (Value a)
+evalApplied failWith evalLeaf expr = case typecheck [] expr of
+    Left err -> failWith (Left (InternalException (T.pack err)))
+    Right () -> case normalize expr of
+        reduced@App{} -> do
+            Compiled leaves run <- failWith (compileClosure reduced)
+            values <- mapM (\(SomeExpr e) -> SomeValue <$> evalLeaf e) leaves
+            failWith (runCompiled values run)
+        -- Beta reduction left a first-order term: the usual path takes it.
+        reduced -> evalLeaf reduced
+
+-- | Run a row function over its leaves, in the shape the leaves have.
+runCompiled ::
+    forall a.
+    (Columnable a) =>
+    [SomeValue] -> (Slots -> Int -> a) -> Either DataFrameException (Value a)
+runCompiled values run
+    | (_ : _) <- groupCounts
+    , (_ : _) <- flatLengths =
+        Left $ AggregatedAndNonAggregatedException "aggregated" "non-aggregated"
+    | (groups : _) <- groupCounts = do
+        if all (== groups) groupCounts
+            then Right ()
+            else Left (InternalException "Group count mismatch in an application")
+        Group <$> V.generateM groups perGroup
+    | (n : _) <- flatLengths = do
+        slots <- mapM (slotOf Nothing) values
+        Right (Flat (rowsOf n (V.fromList slots)))
+    | otherwise = do
+        slots <- mapM (slotOf Nothing) values
+        Right (Scalar (run (V.fromList slots) 0))
+  where
+    flatLengths = [columnLength c | SomeValue (Flat c) <- values]
+    groupCounts = [V.length gs | SomeValue (Group gs) <- values]
+    rowsOf :: Int -> Slots -> Column
+    rowsOf n slots = case sUnbox @a of
+        STrue -> fromUnboxedVector (VU.generate n (run slots))
+        SFalse -> fromVector (V.generate n (run slots))
+    perGroup :: Int -> Either DataFrameException Column
+    perGroup g = do
+        slots <- mapM (slotOf (Just g)) values
+        let sizes = [columnLength (gs V.! g) | SomeValue (Group gs) <- values]
+        Right (rowsOf (minimum sizes) (V.fromList slots))
+    -- A row reader for one leaf; grouped leaves read from the given group.
+    slotOf :: Maybe Int -> SomeValue -> Either DataFrameException Dynamic
+    slotOf group (SomeValue (v :: Value x)) = case (v, group) of
+        (Scalar s, _) -> Right (toDyn (const s :: Int -> x))
+        (Flat c, _) -> rowReader @x c
+        (Group gs, Just g) -> rowReader @x (gs V.! g)
+        (Group _, Nothing) ->
+            Left (InternalException "grouped leaf outside a grouped application")
+    rowReader ::
+        forall x. (Columnable x) => Column -> Either DataFrameException Dynamic
+    rowReader (UnboxedColumn Nothing (v :: VU.Vector y))
+        | Just Refl <- testEquality (typeRep @y) (typeRep @x) =
+            Right (toDyn (VU.unsafeIndex v :: Int -> x))
+    rowReader (PackedText Nothing p)
+        | Just Refl <- testEquality (typeRep @T.Text) (typeRep @x) =
+            Right (toDyn (packedIndexText p :: Int -> x))
+    rowReader c =
+        (\vec -> toDyn (V.unsafeIndex vec :: Int -> x)) <$> toVector @x @V.Vector c
 
 -- | The op's element function, with a fast path for @toDouble@.
 fastUnaryFn ::

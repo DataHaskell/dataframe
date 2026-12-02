@@ -20,8 +20,12 @@ module DataFrame.Internal.Expression.Reflect (
     realDict,
     integralDict,
     realUnboxDict,
+    bitsDict,
+    boundedDict,
+    readDict,
 ) where
 
+import Data.Bits (Bits)
 import Data.Foldable (asum)
 import Data.Int (Int16, Int32, Int64, Int8)
 import Data.Kind (Constraint, Type)
@@ -109,3 +113,22 @@ integralDict = asum (ints @Integral @a ++ [via @Integer @Integral @a])
 -- | 'Integer' is deliberately absent: it is 'Real' but not 'VU.Unbox'.
 realUnboxDict :: forall a. (Typeable a) => Maybe (Dict (RealUnbox a))
 realUnboxDict = asum (ints @RealUnbox @a ++ floats @RealUnbox @a)
+
+bitsDict :: forall a. (Typeable a) => Maybe (Dict (Bits a))
+bitsDict = asum (ints @Bits @a ++ [via @Integer @Bits @a, via @Bool @Bits @a])
+
+boundedDict :: forall a. (Typeable a) => Maybe (Dict (Bounded a))
+boundedDict = asum (ints @Bounded @a ++ [via @Bool @Bounded @a, via @Char @Bounded @a])
+
+readDict :: forall a. (Typeable a) => Maybe (Dict (Read a))
+readDict =
+    asum
+        ( ints @Read @a
+            ++ [via @Integer @Read @a]
+            ++ floats @Read @a
+            ++ [ via @Bool @Read @a
+               , via @Char @Read @a
+               , via @T.Text @Read @a
+               , via @String @Read @a
+               ]
+        )

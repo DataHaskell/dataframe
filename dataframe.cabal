@@ -342,6 +342,8 @@ test-suite tests
                    Operations.VectorKernel,
                    Operations.InterpreterKernels,
                    Operations.MonomorphicLoops,
+                   Operations.Lambda,
+                   Operations.Primitives,
                    Operations.RowWise,
                    Operations.Record,
                    LazyParquet,

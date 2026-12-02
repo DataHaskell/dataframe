@@ -8,6 +8,9 @@ module DataFrame.Internal.Expression.OpId (
     BinOpId (..),
     AggId (..),
     CastId (..),
+    PrimId (..),
+    Occurrence (..),
+    MatchBoundary (..),
     sameOp,
     builtinOf,
     opRefName,
@@ -16,6 +19,7 @@ module DataFrame.Internal.Expression.OpId (
     aggName,
     castName,
     castExprName,
+    primName,
 ) where
 
 import qualified Data.Text as T
@@ -85,7 +89,50 @@ data UnOpId
       URecode !T.Text
     | -- | The default and the mapping, rendered with 'show'.
       URecodeWithDefault !T.Text !T.Text
+    | UComplement
+    | UToLower
+    | UToUpper
+    | UToTitle
+    | UStrip
+    | UCollapseSpaces
+    | UDigits
+    | ULetters
+    | UCharShape
+    | -- | The characters to drop.
+      URemoveChars !T.Text
+    | -- | The separator and the field index.
+      USplitIndex !T.Text !Int
+    | UReadIntMaybe
+    | UReadIntOr !Int
+    | -- | The format read and the format written.
+      UReformatDate !T.Text !T.Text
+    | UParseNumber
+    | -- | Rounding offset, step, and mode ("floor" | "ceil" | "nearest").
+      URoundNumber !Double !Double !T.Text
+    | -- | Number format descriptor.
+      UFormatNumber !T.Text
+    | UParseDateTime
+    | -- | Rounding offset seconds, step seconds, and mode ("floor" | "ceil" | "nearest").
+      URoundDateTime !Int !Int !T.Text
+    | -- | strftime-like date-time format descriptor.
+      UFormatDateTime !T.Text
+    | -- | Which match of the regex, and which boundary of the match to return.
+      UPositionOf !Occurrence !T.Text !MatchBoundary
+    | UListSum
+    | UListMaximumMaybe
+    | UListMaximumOr !T.Text
+    | UListReverse
+    | UListNub
+    | UListLength
     deriving (Eq, Ord, Show)
+
+-- | Which regex match a position refers to; 'Nth' counts from zero.
+data Occurrence = First | Last | Nth !Int
+    deriving (Eq, Ord, Show)
+
+-- | Which boundary of a regex match 'positionOf' returns.
+data MatchBoundary = BeforeMatch | AfterMatch
+    deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | Library binary operators.
 data BinOpId
@@ -119,6 +166,12 @@ data BinOpId
     | BMax
     | BContains
     | BDaysBetween
+    | BBitAnd
+    | BBitOr
+    | BBitXor
+    | BShiftL
+    | BShiftR
+    | BConcat
     deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | Library aggregations.
@@ -167,7 +220,7 @@ unOpName op = case op of
     UToDouble -> "toDouble"
     URelu -> "relu"
     UToMaybe -> "toMaybe"
-    UFromMaybe _ -> "fromMaybe"
+    UFromMaybe d -> "fromMaybe " <> d
     UIsJust -> "isJust"
     UIsNothing -> "isNothing"
     UFromJust -> "fromJust"
@@ -180,6 +233,53 @@ unOpName op = case op of
     UParseDate f -> "parseDate " <> f
     URecode m -> "recode " <> m
     URecodeWithDefault d m -> "recodeWithDefault " <> d <> " " <> m
+    UComplement -> "complement"
+    UToLower -> "toLower"
+    UToUpper -> "toUpper"
+    UToTitle -> "toTitle"
+    UStrip -> "strip"
+    UCollapseSpaces -> "collapseSpaces"
+    UDigits -> "digits"
+    ULetters -> "letters"
+    UCharShape -> "charShape"
+    URemoveChars cs -> "removeChars " <> T.pack (show cs)
+    USplitIndex sep i -> "splitIndex " <> T.pack (show sep) <> " " <> T.pack (show i)
+    UReadIntMaybe -> "readIntMaybe"
+    UReadIntOr d -> "readIntOr " <> T.pack (show d)
+    UReformatDate from to ->
+        "reformatDate " <> T.pack (show from) <> " " <> T.pack (show to)
+    UParseNumber -> "parseNumber"
+    URoundNumber off step mode ->
+        "roundNumber "
+            <> T.pack (show off)
+            <> " "
+            <> T.pack (show step)
+            <> " "
+            <> T.pack (show mode)
+    UFormatNumber desc -> "formatNumber " <> T.pack (show desc)
+    UParseDateTime -> "parseDateTime"
+    URoundDateTime off step mode ->
+        "roundDateTime "
+            <> T.pack (show off)
+            <> " "
+            <> T.pack (show step)
+            <> " "
+            <> T.pack (show mode)
+    UFormatDateTime fmt -> "formatDateTime " <> T.pack (show fmt)
+    UPositionOf occ regex boundary ->
+        ( case boundary of
+            AfterMatch -> "positionAfter "
+            BeforeMatch -> "positionBefore "
+        )
+            <> T.pack (show occ)
+            <> " "
+            <> T.pack (show regex)
+    UListSum -> "listSum"
+    UListMaximumMaybe -> "listMaximumMaybe"
+    UListMaximumOr d -> "listMaximumOr " <> d
+    UListReverse -> "listReverse"
+    UListNub -> "listNub"
+    UListLength -> "listLength"
 
 -- | Display and wire name of a binary builtin.
 binOpName :: BinOpId -> T.Text
@@ -212,6 +312,12 @@ binOpName op = case op of
     BMax -> "max"
     BContains -> "contains"
     BDaysBetween -> "daysBetween"
+    BBitAnd -> "bitAnd"
+    BBitOr -> "bitOr"
+    BBitXor -> "bitXor"
+    BShiftL -> "shiftL"
+    BShiftR -> "shiftR"
+    BConcat -> "concat"
 
 -- | Display and wire name of an aggregation builtin.
 aggName :: AggId -> T.Text
@@ -258,3 +364,25 @@ castExprName c = case c of
     CCastWithDefault d -> "castExprWithDefault:" <> d
     CCastEither -> "castExprEither"
     CUnsafeCast -> "unsafeCastExpr"
+
+-- | Library functions an operator node cannot hold: higher-order or ternary.
+data PrimId
+    = PMap
+    | PFilter
+    | PFoldr
+    | PFoldl
+    | PZipWith
+    | PSortOn
+    | PSubstring
+    deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | Display and wire name of a higher-order primitive.
+primName :: PrimId -> T.Text
+primName p = case p of
+    PMap -> "map"
+    PFilter -> "filter"
+    PFoldr -> "foldr"
+    PFoldl -> "foldl"
+    PZipWith -> "zipWith"
+    PSortOn -> "sortOn"
+    PSubstring -> "substring"

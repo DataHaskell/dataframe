@@ -27,6 +27,9 @@ import DataFrame.Internal.Expression
 import DataFrame.Internal.Statistics
 
 import Control.Applicative
+import Data.Bits (Bits)
+import qualified Data.Bits as Bits
+import qualified Data.Char as Char
 import Data.Either
 import Data.Function (on)
 import Data.Int
@@ -35,10 +38,13 @@ import qualified Data.Map as M
 import qualified Data.Maybe as Maybe
 import qualified Data.Set as S
 import qualified Data.Text as T
+import qualified Data.Text.Read as TR
 import Data.Time
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.Type.Equality (testEquality, type (:~:) (Refl))
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
+import Text.Printf (printf)
 
 import DataFrame.Expression.Operators
 import DataFrame.Internal.Expression.Operators.Nullable (
@@ -48,6 +54,7 @@ import DataFrame.Internal.Expression.Operators.Nullable (
     NullLift2Op (applyNull2),
     NullLift2Result,
  )
+import DataFrame.Internal.Expression.Reflect (Dict (..), ordDict)
 import Text.Regex.TDFA
 import Type.Reflection (typeRep)
 import Prelude hiding (maximum, minimum)
@@ -662,6 +669,466 @@ daysBetween =
         Nothing
         False
         2
+
+infixr 1 .=>.
+
+-- | Implication: false only when the premise holds and the conclusion fails.
+(.=>.) :: Expr Bool -> Expr Bool -> Expr Bool
+p .=>. q = DataFrame.Functions.or (DataFrame.Functions.not p) q
+
+bitAnd :: (Columnable w, Bits w) => Expr w -> Expr w -> Expr w
+bitAnd = lift2Builtin BBitAnd (Bits..&.) (Just "&") True 7
+
+bitOr :: (Columnable w, Bits w) => Expr w -> Expr w -> Expr w
+bitOr = lift2Builtin BBitOr (Bits..|.) (Just "|") True 5
+
+bitXor :: (Columnable w, Bits w) => Expr w -> Expr w -> Expr w
+bitXor = lift2Builtin BBitXor Bits.xor (Just "^") True 6
+
+complement :: (Columnable w, Bits w) => Expr w -> Expr w
+complement = liftBuiltin UComplement Bits.complement Nothing
+
+shiftL :: (Columnable w, Bits w) => Expr w -> Expr Int -> Expr w
+shiftL = lift2Builtin BShiftL Bits.shiftL (Just "<<") False 8
+
+shiftR :: (Columnable w, Bits w) => Expr w -> Expr Int -> Expr w
+shiftR = lift2Builtin BShiftR Bits.shiftR (Just ">>") False 8
+
+-- | A named three-argument function as one expression node.
+lift3Named ::
+    (Columnable a, Columnable b, Columnable c, Columnable d) =>
+    T.Text -> (a -> b -> c -> d) -> Expr a -> Expr b -> Expr c -> Expr d
+lift3Named name f x y = App (App (App (Prim (Named name) f) x) y)
+
+-- | Characters in @[start, end)@, clamped to the text (total).
+substring :: Expr Int -> Expr Int -> Expr T.Text -> Expr T.Text
+substring start end = App (App (App (Prim (Builtin PSubstring) cut) start) end)
+  where
+    cut :: Int -> Int -> T.Text -> T.Text
+    cut s e t =
+        let n = T.length t
+            s' = P.max 0 (P.min n s)
+            e' = P.max s' (P.min n e)
+         in T.take (e' - s') (T.drop s' t)
+
+-- | Position just before or after a regex match; text length if none.
+positionOf :: Occurrence -> T.Text -> MatchBoundary -> Expr T.Text -> Expr Int
+positionOf occ regex boundary =
+    liftBuiltin (UPositionOf occ regex boundary) position Nothing
+  where
+    position :: T.Text -> Int
+    position t =
+        let found = getAllMatches (t =~ regex) :: [(MatchOffset, MatchLength)]
+            chosen = case occ of
+                First -> take 1 found
+                Last -> take 1 (reverse found)
+                Nth k -> if k < 0 then [] else take 1 (drop k found)
+         in case chosen of
+                [(offset, len)] -> case boundary of
+                    AfterMatch -> offset + len
+                    BeforeMatch -> offset
+                _ -> T.length t
+
+textLength :: Expr T.Text -> Expr Int
+textLength = DataFrame.Functions.length
+
+appendText :: Expr T.Text -> Expr T.Text -> Expr T.Text
+appendText = lift2Builtin BConcat (<>) (Just "++") False 5
+
+concatText :: [Expr T.Text] -> Expr T.Text
+concatText [] = Lit T.empty
+concatText parts = L.foldr1 appendText parts
+
+toLower :: Expr T.Text -> Expr T.Text
+toLower = liftBuiltin UToLower T.toLower Nothing
+
+toUpper :: Expr T.Text -> Expr T.Text
+toUpper = liftBuiltin UToUpper T.toUpper Nothing
+
+toTitle :: Expr T.Text -> Expr T.Text
+toTitle = liftBuiltin UToTitle T.toTitle Nothing
+
+strip :: Expr T.Text -> Expr T.Text
+strip = liftBuiltin UStrip T.strip Nothing
+
+-- | Replace each run of whitespace with one space.
+collapseSpaces :: Expr T.Text -> Expr T.Text
+collapseSpaces = liftBuiltin UCollapseSpaces collapse Nothing
+  where
+    collapse = T.concat . map squash . T.groupBy (\x y -> Char.isSpace x == Char.isSpace y)
+    squash run = if T.any Char.isSpace run then " " else run
+
+-- | Keep only the digit characters.
+digits :: Expr T.Text -> Expr T.Text
+digits = liftBuiltin UDigits (T.filter Char.isDigit) Nothing
+
+-- | Keep only the alphabetic characters.
+letters :: Expr T.Text -> Expr T.Text
+letters = liftBuiltin ULetters (T.filter Char.isAlpha) Nothing
+
+-- | Letter runs become @a@, digit runs @9@; other repeats collapse too.
+charShape :: Expr T.Text -> Expr T.Text
+charShape = liftBuiltin UCharShape shapeOf Nothing
+  where
+    shapeOf = T.pack . foldr (once . classOf) [] . T.unpack
+    once c rest = if take 1 rest == [c] then rest else c : rest
+    classOf c
+        | Char.isAlpha c = 'a'
+        | Char.isDigit c = '9'
+        | otherwise = c
+
+-- | Drop every occurrence of the given characters.
+removeChars :: T.Text -> Expr T.Text -> Expr T.Text
+removeChars cs = liftBuiltin (URemoveChars cs) (T.filter (P.not . dropped)) Nothing
+  where
+    dropped c = T.any (== c) cs
+
+-- | Field @i@ of a split; empty text when out of range (total).
+splitIndex :: T.Text -> Int -> Expr T.Text -> Expr T.Text
+splitIndex sep i = liftBuiltin (USplitIndex sep i) field Nothing
+  where
+    field t
+        | T.null sep || i < 0 = T.empty
+        | otherwise =
+            Maybe.fromMaybe T.empty (Maybe.listToMaybe (drop i (T.splitOn sep t)))
+
+-- | Parse a signed integer, returning 'Nothing' when unparseable.
+readIntMaybe :: Expr T.Text -> Expr (Maybe Int)
+readIntMaybe = liftBuiltin UReadIntMaybe parseIntText Nothing
+
+-- | Parse a signed integer, returning @def@ when unparseable.
+readIntOr :: Int -> Expr T.Text -> Expr Int
+readIntOr def =
+    liftBuiltin (UReadIntOr def) (Maybe.fromMaybe def . parseIntText) Nothing
+
+parseIntText :: T.Text -> Maybe Int
+parseIntText t = case TR.signed TR.decimal (T.strip t) of
+    Right (n, rest) | T.null rest -> Just n
+    _ -> Nothing
+
+-- | Reformat a date between strftime formats; unchanged when unparseable.
+reformatDate :: T.Text -> T.Text -> Expr T.Text -> Expr T.Text
+reformatDate from to = liftBuiltin (UReformatDate from to) reformat Nothing
+  where
+    reformat t = case parseTimeM True defaultTimeLocale (T.unpack from) (T.unpack t) of
+        Just (day :: Day) -> T.pack (formatTime defaultTimeLocale (T.unpack to) day)
+        Nothing -> t
+
+-- | Parse a formatted number (currency, thousands, European decimals, scientific).
+parseNumber :: Expr T.Text -> Expr Double
+parseNumber = liftBuiltin UParseNumber (Maybe.fromMaybe (0 / 0) . parseNumberText) Nothing
+
+parseNumberText :: T.Text -> Maybe Double
+parseNumberText raw =
+    let s0 = T.strip raw
+        (neg, s1) = case T.uncons s0 of
+            Just ('-', rest) -> (True, T.stripStart rest)
+            Just ('+', rest) -> (False, T.stripStart rest)
+            _ -> (False, s0)
+        s2 = T.dropWhile (\c -> c `elem` ("$€£¥₹ " :: String)) s1
+        (neg2, s3) = case T.uncons s2 of
+            Just ('-', rest) -> (P.not neg, T.stripStart rest)
+            _ -> (neg, s2)
+        -- Detect European decimal comma (e.g. "2.345,23292" or "12,5").
+        hasComma = T.elem ',' s3
+        hasDot = T.elem '.' s3
+        euroStyle
+            | hasComma && hasDot =
+                let (_, afterComma) = T.breakOnEnd "," s3
+                    (_, afterDot) = T.breakOnEnd "." s3
+                 in T.length afterComma < T.length afterDot
+            | hasComma =
+                case T.splitOn "," s3 of
+                    [_, frac] -> T.length frac /= 3
+                    _ -> False
+            | otherwise = False
+        cleaned =
+            if euroStyle
+                then T.replace "," "." (T.filter (/= '.') s3)
+                else T.filter (/= ',') s3
+     in case TR.double cleaned of
+            Right (v, rest) | T.null rest && P.not (isNaN v) && P.not (isInfinite v) ->
+                Just (if neg2 then negate v else v)
+            _ -> Nothing
+
+-- | Round a number to the grid @offset + k * step@ using @"floor"@, @"ceil"@, or @"nearest"@.
+roundNumber :: Double -> Double -> T.Text -> Expr Double -> Expr Double
+roundNumber off step mode =
+    liftBuiltin (URoundNumber off step mode) (roundNumberVal off step mode) Nothing
+
+roundNumberVal :: Double -> Double -> T.Text -> Double -> Double
+roundNumberVal off step mode x
+    | step <= 0 || isNaN x || isInfinite x = x
+    | otherwise =
+        let q = (x - off) / step
+            r = case mode of
+                "floor" -> off + step * fromIntegral (floor (q + 1e-12) :: Integer)
+                "ceil" -> off + step * fromIntegral (ceiling (q - 1e-12) :: Integer)
+                "next" -> off + step * fromIntegral ((floor (q + 1e-12) :: Integer) + 1)
+                "next-1" -> off + step * fromIntegral ((floor (q + 1e-12) :: Integer) + 1) - 1.0
+                _ ->
+                    let k :: Integer
+                        k =
+                            if q >= 0
+                                then floor (q + 0.5 + 1e-12)
+                                else ceiling (q - 0.5 - 1e-12)
+                     in off + step * fromIntegral k
+         in if abs r < 1e-12 then 0.0 else r
+
+-- | Format a number according to a compact descriptor (scale, grouping, zero-pad, decimals).
+formatNumber :: T.Text -> Expr Double -> Expr T.Text
+formatNumber desc = liftBuiltin (UFormatNumber desc) (formatNumberVal desc) Nothing
+
+formatNumberVal :: T.Text -> Double -> T.Text
+formatNumberVal desc0 x0
+    | isNaN x0 || isInfinite x0 = T.pack (show x0)
+    | otherwise =
+        let (scalePow, desc1) = case T.stripPrefix "s" desc0 of
+                Just r ->
+                    let (numT, rest) = T.breakOn ":" r
+                     in case TR.signed TR.decimal numT of
+                            Right (k :: Int, remT)
+                                | T.null remT -> (k, Maybe.fromMaybe rest (T.stripPrefix ":" rest))
+                            _ -> (0, desc0)
+                Nothing -> (0, desc0)
+            x = let v = x0 * (10.0 ** fromIntegral scalePow) in if abs v < 1e-12 then 0.0 else v
+            (grpMode, desc2)
+                | Just r <- T.stripPrefix "eu:" desc1 = ("eu" :: T.Text, r)
+                | Just r <- T.stripPrefix "in:" desc1 = ("in", r)
+                | Just r <- T.stripPrefix ",:" desc1 = (",", r)
+                | otherwise = ("", desc1)
+            (padW, core) = case T.stripPrefix "z" desc2 of
+                Just r ->
+                    let (wT, rest) = T.breakOn ":" r
+                     in case TR.decimal wT of
+                            Right (w :: Int, remT)
+                                | T.null remT -> (w, Maybe.fromMaybe rest (T.stripPrefix ":" rest))
+                            _ -> (0, desc2)
+                Nothing -> (0, desc2)
+            neg = x < 0
+            ax = abs x
+            rawStr = case T.uncons core of
+                Just ('f', dT) -> case TR.decimal dT of
+                    Right (d :: Int, remT) | T.null remT ->
+                        T.pack (printf ("%." ++ show d ++ "f") ax)
+                    _ -> T.pack (show ax)
+                Just ('g', dT) -> case TR.decimal dT of
+                    Right (d :: Int, remT) | T.null remT ->
+                        trimZeros (T.pack (printf ("%." ++ show d ++ "f") ax))
+                    _ -> T.pack (show ax)
+                Just ('m', dT) -> case TR.decimal dT of
+                    Right (d :: Int, remT) | T.null remT ->
+                        let trimmed = trimZeros (T.pack (printf "%.7f" ax))
+                            (ip, fp) = T.breakOn "." trimmed
+                            frac = T.drop 1 fp
+                            paddedFrac =
+                                if T.length frac >= d
+                                    then frac
+                                    else frac <> T.replicate (d - T.length frac) "0"
+                         in if d <= 0 && T.null paddedFrac
+                                then ip
+                                else ip <> "." <> paddedFrac
+                    _ -> T.pack (show ax)
+                _ -> trimZeros (T.pack (printf "%.7f" ax))
+            (intPart0, fracPart) = T.breakOn "." rawStr
+            intPart1 =
+                if padW > T.length intPart0
+                    then T.replicate (padW - T.length intPart0) "0" <> intPart0
+                    else intPart0
+            intPart2 = case grpMode of
+                "," -> groupThousands "," intPart1
+                "eu" -> groupThousands "." intPart1
+                "in" -> groupIndian intPart1
+                _ -> intPart1
+            fracFinal =
+                if grpMode == "eu"
+                    then T.replace "." "," fracPart
+                    else fracPart
+         in (if neg then "-" else "") <> intPart2 <> fracFinal
+  where
+    trimZeros t
+        | T.elem '.' t =
+            let t1 = T.dropWhileEnd (== '0') t
+             in Maybe.fromMaybe t1 (T.stripSuffix "." t1)
+        | otherwise = t
+    groupThousands sep s =
+        let revChunks = chunksOf 3 (T.reverse s)
+         in T.intercalate sep (reverse (map T.reverse revChunks))
+    groupIndian s
+        | T.length s <= 3 = s
+        | otherwise =
+            let (hd, tl) = T.splitAt (T.length s - 3) s
+                revPairs = chunksOf 2 (T.reverse hd)
+             in T.intercalate "," (reverse (map T.reverse revPairs)) <> "," <> tl
+    chunksOf k t
+        | T.null t = []
+        | otherwise = let (a, b) = T.splitAt k t in a : chunksOf k b
+
+-- | Parse a date or time string into 'UTCTime' across common formats.
+parseDateTime :: Expr T.Text -> Expr UTCTime
+parseDateTime =
+    liftBuiltin
+        UParseDateTime
+        (Maybe.fromMaybe (error "parseDateTime: unparseable") . parseDateTimeText)
+        Nothing
+
+parseDateTimeText :: T.Text -> Maybe UTCTime
+parseDateTimeText raw =
+    let s0 = T.strip raw
+        sNorm = T.replace "--" "-" s0
+        sStr = T.unpack sNorm
+        tryFmt fmt = parseTimeM True defaultTimeLocale fmt sStr :: Maybe UTCTime
+        tryDay fmt = do
+            d <- parseTimeM True defaultTimeLocale fmt sStr :: Maybe Day
+            pure (UTCTime d 0)
+        tryCompactTime
+            | T.all Char.isDigit s0 && (T.length s0 == 3 || T.length s0 == 4) =
+                let (hT, mT) = T.splitAt (T.length s0 - 2) s0
+                    h = read (T.unpack hT) :: Int
+                    m = read (T.unpack mT) :: Int
+                 in if h >= 0 && h <= 23 && m >= 0 && m <= 59
+                        then Just (UTCTime (fromGregorian 1970 1 1) (fromIntegral (h * 3600 + m * 60)))
+                        else Nothing
+            | otherwise = Nothing
+        dtFmts =
+            [ "%Y-%m-%dT%H:%M:%SZ"
+            , "%Y-%m-%dT%H:%M:%S"
+            , "%Y-%m-%d %H:%M:%S"
+            , "%Y-%m-%d %H:%M"
+            , "%m/%d/%Y %H:%M:%S"
+            , "%m/%d/%Y %H:%M"
+            , "%d/%m/%Y %H:%M:%S"
+            , "%d/%m/%Y %H:%M"
+            , "%d-%b-%Y %H:%M:%S"
+            , "%d-%b-%Y %H:%M"
+            , "%b %d, %Y %H:%M:%S"
+            , "%m/%d/%Y %I:%M:%S %p"
+            , "%m/%d/%Y %I:%M %p"
+            , "%H:%M:%S"
+            , "%H:%M"
+            , "%H.%M"
+            , "%I:%M:%S%p"
+            , "%I:%M%p"
+            , "%I:%M %p"
+            , "%I%p"
+            , "%I %p"
+            ]
+        dayFmts =
+            [ "%Y-%m-%d"
+            , "%Y/%m/%d"
+            , "%m/%d/%Y"
+            , "%d/%m/%Y"
+            , "%d.%m.%Y"
+            , "%m.%d.%Y"
+            , "%d-%m-%Y"
+            , "%m-%d-%Y"
+            , "%Y%m%d"
+            , "%d %b %Y"
+            , "%d %B %Y"
+            , "%b %d %Y"
+            , "%B %d %Y"
+            , "%b %d, %Y"
+            , "%B %d, %Y"
+            , "%d-%b-%Y"
+            , "%Y %j"
+            , "%d/%m"
+            , "%m/%d"
+            ]
+     in Maybe.listToMaybe (Maybe.mapMaybe tryFmt dtFmts ++ Maybe.mapMaybe tryDay dayFmts)
+            <|> tryCompactTime
+
+-- | Round a 'UTCTime' to @offsetSec + k * stepSec@ using @"floor"@, @"ceil"@, or @"nearest"@.
+roundDateTime :: Int -> Int -> T.Text -> Expr UTCTime -> Expr UTCTime
+roundDateTime off step mode =
+    liftBuiltin (URoundDateTime off step mode) (roundDateTimeVal off step mode) Nothing
+
+roundDateTimeVal :: Int -> Int -> T.Text -> UTCTime -> UTCTime
+roundDateTimeVal offSec stepSec mode t
+    | stepSec <= 0 = t
+    | otherwise =
+        let secs = floor (utcTimeToPOSIXSeconds t) :: Integer
+            off = fromIntegral offSec :: Integer
+            step = fromIntegral stepSec :: Integer
+            diff = secs - off
+            res = case mode of
+                "floor" -> off + (diff `P.div` step) * step
+                "ceil" -> off + ((diff + step - 1) `P.div` step) * step
+                "next" -> off + ((diff `P.div` step) + 1) * step
+                "next-60" -> off + ((diff `P.div` step) + 1) * step - 60
+                "next-1" -> off + ((diff `P.div` step) + 1) * step - 1
+                _ -> off + ((diff + step `P.div` 2) `P.div` step) * step
+         in posixSecondsToUTCTime (fromIntegral res)
+
+-- | Format a 'UTCTime' using strftime specifiers (plus @%#W@ for week-of-month).
+formatDateTime :: T.Text -> Expr UTCTime -> Expr T.Text
+formatDateTime fmt = liftBuiltin (UFormatDateTime fmt) (formatDateTimeVal fmt) Nothing
+
+formatDateTimeVal :: T.Text -> UTCTime -> T.Text
+formatDateTimeVal fmt t =
+    let (_, _, dom) = toGregorian (utctDay t)
+        wom = T.pack (show ((dom - 1) `P.div` 7 + 1))
+        fmt1 = T.replace "%#W" wom fmt
+     in T.pack (formatTime defaultTimeLocale (T.unpack fmt1) t)
+
+listSum :: (Columnable a, Num a) => Expr [a] -> Expr a
+listSum = liftBuiltin UListSum P.sum Nothing
+
+-- | Maximum element, or 'Nothing' on an empty list.
+listMaximumMaybe :: (Columnable a, Ord a) => Expr [a] -> Expr (Maybe a)
+listMaximumMaybe =
+    liftBuiltin
+        UListMaximumMaybe
+        (\xs -> if null xs then Nothing else Just (P.maximum xs))
+        Nothing
+
+-- | Maximum element, or @def@ on an empty list.
+listMaximumOr :: (Columnable a, Ord a) => a -> Expr [a] -> Expr a
+listMaximumOr def =
+    liftBuiltin
+        (UListMaximumOr (T.pack (show def)))
+        (\xs -> if null xs then def else P.maximum xs)
+        Nothing
+
+listReverse :: (Columnable a) => Expr [a] -> Expr [a]
+listReverse = liftBuiltin UListReverse reverse Nothing
+
+-- | Drop duplicates, keeping first occurrences (O(n log n) when Ord holds).
+listNub :: forall a. (Columnable a) => Expr [a] -> Expr [a]
+listNub = liftBuiltin UListNub dedup Nothing
+  where
+    dedup = case ordDict @a of
+        Just Dict -> ordNub S.empty
+        Nothing -> L.nub
+    ordNub _ [] = []
+    ordNub seen (x : xs)
+        | S.member x seen = ordNub seen xs
+        | otherwise = x : ordNub (S.insert x seen) xs
+
+listLength :: (Columnable a) => Expr [a] -> Expr Int
+listLength = liftBuiltin UListLength P.length Nothing
+
+-- | Keep the elements the predicate holds for.
+listFilter :: (Columnable a) => (Expr a -> Expr Bool) -> Expr [a] -> Expr [a]
+listFilter p = App (App (Prim (Builtin PFilter) filter) (lam p))
+
+listMap ::
+    (Columnable a, Columnable b) => (Expr a -> Expr b) -> Expr [a] -> Expr [b]
+listMap f = App (App (Prim (Builtin PMap) map) (lam f))
+
+-- | A left fold from a seed, so an empty list gives the seed.
+listFold ::
+    (Columnable a, Columnable b) =>
+    (Expr b -> Expr a -> Expr b) -> Expr b -> Expr [a] -> Expr b
+listFold f seed =
+    App (App (App (Prim (Builtin PFoldl) L.foldl') (lam (lam . f))) seed)
+
+-- | How many elements the predicate holds for.
+listCount :: (Columnable a) => (Expr a -> Expr Bool) -> Expr [a] -> Expr Int
+listCount p = listLength . listFilter p
+
+-- | Flatten one level of nested lists (@[[a]] -> [a]@).
+flatten :: (Columnable a) => Expr [[a]] -> Expr [a]
+flatten = liftDecorated concat "flatten" Nothing
 
 bind ::
     forall a b m.

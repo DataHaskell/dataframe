@@ -43,6 +43,7 @@ import qualified Operations.Inference
 import qualified Operations.InsertColumn
 import qualified Operations.InterpreterKernels
 import qualified Operations.Join
+import qualified Operations.Lambda
 import qualified Operations.Merge
 import qualified Operations.MonomorphicLoops
 import qualified Operations.Nullable
@@ -50,6 +51,7 @@ import qualified Operations.NullableHashing
 import qualified Operations.OperatorIdentity
 import qualified Operations.ParallelGroupBy
 import qualified Operations.ParallelJoin
+import qualified Operations.Primitives
 import qualified Operations.Provenance
 import qualified Operations.ReadCsv
 import qualified Operations.Record
@@ -132,6 +134,8 @@ tests =
             ++ Operations.VectorKernel.tests
             ++ Operations.InterpreterKernels.tests
             ++ Operations.MonomorphicLoops.tests
+            ++ Operations.Lambda.tests
+            ++ Operations.Primitives.tests
             ++ Operations.RowWise.tests
             ++ Operations.Window.tests
             ++ Functions.tests
