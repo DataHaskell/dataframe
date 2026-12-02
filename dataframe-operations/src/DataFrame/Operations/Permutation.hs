@@ -76,6 +76,10 @@ data SortOrder where
     Asc :: (Columnable a, Ord a) => Expr a -> SortOrder
     Desc :: (Columnable a, Ord a) => Expr a -> SortOrder
 
+desc, asc :: (Columnable a, Ord a) => Expr a -> SortOrder
+desc = Desc
+asc = Asc
+
 instance Eq SortOrder where
     (==) :: SortOrder -> SortOrder -> Bool
     (==) (Asc _) (Asc _) = True
