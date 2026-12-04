@@ -610,7 +610,9 @@ synthesizeExactOnFrame cfg grammar spec givenExamples constraints =
                     ++ bankMatches
             stunMatches =
                 if allowStun
-                    && (shouldTryPiecewise cfg grammar direct || (isTextTarget && null direct && allowDeductive && length labelledPairs >= 2))
+                    && ( shouldTryPiecewise cfg grammar direct
+                            || (isTextTarget && null direct && allowDeductive && length labelledPairs >= 2)
+                       )
                     then piecewiseCandidates df inCols nRows mExamples constraints mb
                     else []
             verified =
@@ -887,7 +889,7 @@ piecewiseCandidates df inCols nRows mExamples constraints mb
                 outLits = case mExamples of
                     Nothing -> []
                     Just wv ->
-                        let outs = L.nub [w | Just w <- V.toList wv]
+                        let outs = L.nub (catMaybes (V.toList wv))
                             nLab = length [() | Just _ <- V.toList wv]
                             shortOrRepeated =
                                 all (\o -> T.length o <= 16) outs
@@ -912,8 +914,9 @@ piecewiseCandidates df inCols nRows mExamples constraints mb
             Nothing -> True
             Just w -> sameValue (outVec V.! i) w
 
--- | E8: Synthesize distinguishing string predicates on input columns for
--- decision-tree case splitting (contains delimiter, exact match, length).
+{- | E8: Synthesize distinguishing string predicates on input columns for
+decision-tree case splitting (contains delimiter, exact match, length).
+-}
 textInputPredicates ::
     DataFrame -> [T.Text] -> Maybe (V.Vector (Maybe T.Text)) -> [BankEntry Bool]
 textInputPredicates df inCols mExamples =
@@ -924,7 +927,7 @@ textInputPredicates df inCols mExamples =
             Just (vec, h)
                 | not (V.null vec)
                 , let labBools = [vec V.! i | i <- labIdxs, i < V.length vec]
-                , any id labBools && any not labBools ->
+                , or labBools && any not labBools ->
                     Just (BankEntry e cost vec h)
             _ -> Nothing
         predsForCol nm = case getColumn nm df of

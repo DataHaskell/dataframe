@@ -847,8 +847,9 @@ parseNumberText raw =
                 then T.replace "," "." (T.filter (/= '.') s3)
                 else T.filter (/= ',') s3
      in case TR.double cleaned of
-            Right (v, rest) | T.null rest && P.not (isNaN v) && P.not (isInfinite v) ->
-                Just (if neg2 then negate v else v)
+            Right (v, rest)
+                | T.null rest && P.not (isNaN v) && P.not (isInfinite v) ->
+                    Just (if neg2 then negate v else v)
             _ -> Nothing
 
 -- | Round a number to the grid @offset + k * step@ using @"floor"@, @"ceil"@, or @"nearest"@.
@@ -891,7 +892,8 @@ formatNumberVal desc0 x0
                                 | T.null remT -> (k, Maybe.fromMaybe rest (T.stripPrefix ":" rest))
                             _ -> (0, desc0)
                 Nothing -> (0, desc0)
-            x = let v = x0 * (10.0 ** fromIntegral scalePow) in if abs v < 1e-12 then 0.0 else v
+            x =
+                let v = x0 * (10.0 ** fromIntegral scalePow) in if abs v < 1e-12 then 0.0 else v
             (grpMode, desc2)
                 | Just r <- T.stripPrefix "eu:" desc1 = ("eu" :: T.Text, r)
                 | Just r <- T.stripPrefix "in:" desc1 = ("in", r)
@@ -909,25 +911,28 @@ formatNumberVal desc0 x0
             ax = abs x
             rawStr = case T.uncons core of
                 Just ('f', dT) -> case TR.decimal dT of
-                    Right (d :: Int, remT) | T.null remT ->
-                        T.pack (printf ("%." ++ show d ++ "f") ax)
+                    Right (d :: Int, remT)
+                        | T.null remT ->
+                            T.pack (printf ("%." ++ show d ++ "f") ax)
                     _ -> T.pack (show ax)
                 Just ('g', dT) -> case TR.decimal dT of
-                    Right (d :: Int, remT) | T.null remT ->
-                        trimZeros (T.pack (printf ("%." ++ show d ++ "f") ax))
+                    Right (d :: Int, remT)
+                        | T.null remT ->
+                            trimZeros (T.pack (printf ("%." ++ show d ++ "f") ax))
                     _ -> T.pack (show ax)
                 Just ('m', dT) -> case TR.decimal dT of
-                    Right (d :: Int, remT) | T.null remT ->
-                        let trimmed = trimZeros (T.pack (printf "%.7f" ax))
-                            (ip, fp) = T.breakOn "." trimmed
-                            frac = T.drop 1 fp
-                            paddedFrac =
-                                if T.length frac >= d
-                                    then frac
-                                    else frac <> T.replicate (d - T.length frac) "0"
-                         in if d <= 0 && T.null paddedFrac
-                                then ip
-                                else ip <> "." <> paddedFrac
+                    Right (d :: Int, remT)
+                        | T.null remT ->
+                            let trimmed = trimZeros (T.pack (printf "%.7f" ax))
+                                (ip, fp) = T.breakOn "." trimmed
+                                frac = T.drop 1 fp
+                                paddedFrac =
+                                    if T.length frac >= d
+                                        then frac
+                                        else frac <> T.replicate (d - T.length frac) "0"
+                             in if d <= 0 && T.null paddedFrac
+                                    then ip
+                                    else ip <> "." <> paddedFrac
                     _ -> T.pack (show ax)
                 _ -> trimZeros (T.pack (printf "%.7f" ax))
             (intPart0, fracPart) = T.breakOn "." rawStr
@@ -1034,13 +1039,17 @@ parseDateTimeText raw =
             , "%d/%m"
             , "%m/%d"
             ]
-     in Maybe.listToMaybe (Maybe.mapMaybe tryFmt dtFmts ++ Maybe.mapMaybe tryDay dayFmts)
+     in Maybe.listToMaybe
+            (Maybe.mapMaybe tryFmt dtFmts ++ Maybe.mapMaybe tryDay dayFmts)
             <|> tryCompactTime
 
 -- | Round a 'UTCTime' to @offsetSec + k * stepSec@ using @"floor"@, @"ceil"@, or @"nearest"@.
 roundDateTime :: Int -> Int -> T.Text -> Expr UTCTime -> Expr UTCTime
 roundDateTime off step mode =
-    liftBuiltin (URoundDateTime off step mode) (roundDateTimeVal off step mode) Nothing
+    liftBuiltin
+        (URoundDateTime off step mode)
+        (roundDateTimeVal off step mode)
+        Nothing
 
 roundDateTimeVal :: Int -> Int -> T.Text -> UTCTime -> UTCTime
 roundDateTimeVal offSec stepSec mode t

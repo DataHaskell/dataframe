@@ -269,18 +269,48 @@ synthesizeTextDeductive df inputCols labelled
                     ranges = solveNumRanges srcExpr xs labelOuts
                  in take 6 (direct ++ wrapped ++ ranges)
         numDescs =
-            [ "f0", "f1", "f2", "f3", "f4", "f7"
-            , "g0", "g1", "g2", "g3", "g6"
+            [ "f0"
+            , "f1"
+            , "f2"
+            , "f3"
+            , "f4"
+            , "f7"
+            , "g0"
+            , "g1"
+            , "g2"
+            , "g3"
+            , "g6"
             , "m2"
-            , ",:f0", ",:f2", ",:g6"
-            , "eu:g6", "eu:f2"
+            , ",:f0"
+            , ",:f2"
+            , ",:g6"
+            , "eu:g6"
+            , "eu:f2"
             , "in:f0"
-            , "z2:f0", "z4:f0", "z5:g6", "z2:g6"
-            , "s3:f0", "s-3:f3", "s-3:g6", "s-3:f1"
+            , "z2:f0"
+            , "z4:f0"
+            , "z5:g6"
+            , "z2:g6"
+            , "s3:f0"
+            , "s-3:f3"
+            , "s-3:g6"
+            , "s-3:f1"
             ]
         numSteps =
-            [ 0.001, 0.01, 0.05, 0.1, 0.25, 0.5
-            , 1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0, 1000.0
+            [ 0.001
+            , 0.01
+            , 0.05
+            , 0.1
+            , 0.25
+            , 0.5
+            , 1.0
+            , 5.0
+            , 10.0
+            , 25.0
+            , 50.0
+            , 100.0
+            , 500.0
+            , 1000.0
             ]
         numModes = ["nearest", "floor", "ceil" :: T.Text]
         solveNumTargets srcExpr xs outs =
@@ -355,7 +385,20 @@ synthesizeTextDeductive df inputCols labelled
                      in take 6 (direct ++ rounded ++ ranges)
       where
         dtSteps =
-            [ 60, 300, 600, 900, 1800, 3600, 5400, 7200, 10800, 14400, 21600, 43200, 86400 :: Int ]
+            [ 60
+            , 300
+            , 600
+            , 900
+            , 1800
+            , 3600
+            , 5400
+            , 7200
+            , 10800
+            , 14400
+            , 21600
+            , 43200
+            , 86400 :: Int
+            ]
         dtOffsets step =
             L.nub ([0] ++ [1800 | step >= 3600] ++ [3600 | step >= 7200])
         dtTimeFormats =
@@ -480,10 +523,11 @@ synthesizeIntFromTextDeductive df inputCols labelled
             , all (\(idx, want) -> idx < V.length outVec && (outVec V.! idx) == want) labelled
             ]
 
--- | E6: BlinkFill/Duet output-position DAG concatenation over the bottom-up bank.
--- Indexes every input-derived bank value (plus per-column typed formats) by where
--- it occurs in each example's output, intersects across examples, and extracts
--- the highest-scoring path under BlinkFill's untuned score (1.5*len^2 vs 0.1*len^2).
+{- | E6: BlinkFill/Duet output-position DAG concatenation over the bottom-up bank.
+Indexes every input-derived bank value (plus per-column typed formats) by where
+it occurs in each example's output, intersects across examples, and extracts
+the highest-scoring path under BlinkFill's untuned score (1.5*len^2 vs 0.1*len^2).
+-}
 synthesizeBankConcatDAG ::
     DataFrame ->
     [T.Text] ->
@@ -495,7 +539,7 @@ synthesizeBankConcatDAG df inputCols labelled bankEntries
     | otherwise =
         case M.lookup goalPos finalBest of
             Just (_, _, revParts)
-                | any (not . isLitExpr) revParts ->
+                | not (all isLitExpr revParts) ->
                     let expr = F.concatText (reverse revParts)
                      in case evalVectorOn @T.Text df expr of
                             Just vec
@@ -550,7 +594,19 @@ synthesizeBankConcatDAG df inputCols labelled bankEntries
                         Nothing -> []
                         Just ts ->
                             let pe = F.parseDateTime c
-                                fmts = ["%Y", "%b", "%B", "%a", "%A", "%-H:%M", "%H:%M", "%-I:%M%p", "%-I%p", "%-m/%-d/%Y", "%Y-%m-%d"]
+                                fmts =
+                                    [ "%Y"
+                                    , "%b"
+                                    , "%B"
+                                    , "%a"
+                                    , "%A"
+                                    , "%-H:%M"
+                                    , "%H:%M"
+                                    , "%-I:%M%p"
+                                    , "%-I%p"
+                                    , "%-m/%-d/%Y"
+                                    , "%Y-%m-%d"
+                                    ]
                                 directDt =
                                     [ (3, F.formatDateTime fmt pe, vals)
                                     | fmt <- fmts
@@ -588,7 +644,11 @@ synthesizeBankConcatDAG df inputCols labelled bankEntries
             . M.elems
             $ L.foldl'
                 ( \acc item@(c, _, vs) ->
-                    M.insertWith (\new@(c1, _, _) old@(c2, _, _) -> if c1 < c2 then new else old) vs item acc
+                    M.insertWith
+                        (\new@(c1, _, _) old@(c2, _, _) -> if c1 < c2 then new else old)
+                        vs
+                        item
+                        acc
                 )
                 M.empty
                 (bankComps ++ typedComps)
@@ -631,24 +691,27 @@ synthesizeBankConcatDAG df inputCols labelled bankEntries
                                         ]
                                     commonC = L.foldl1' lcp rems
                                     constNexts = case rems of
-                                        (rem0 : _) | not (T.null commonC) ->
-                                            let cLen = T.length commonC
-                                                -- Split at full common prefix and at any position where a bank component can start.
-                                                alignPts =
-                                                    S.toList . S.fromList $
-                                                        cLen
-                                                            : [ len
-                                                              | len <- [1 .. cLen - 1]
-                                                              , let after0 = T.drop len rem0
-                                                              , any (\(_, vs) -> case vs of (v0 : _) -> T.isPrefixOf v0 after0; [] -> False) comps
-                                                              ]
-                                             in [ ( map (+ len) pos
-                                                  , sc + 0.1 * fromIntegral (len * len)
-                                                  , nP + 1
-                                                  , Lit (T.take len commonC) : revEs
-                                                  )
-                                                | len <- take 12 alignPts
-                                                ]
+                                        (rem0 : _)
+                                            | not (T.null commonC) ->
+                                                let cLen = T.length commonC
+                                                    -- Split at full common prefix and at any position where a bank component can start.
+                                                    alignPts =
+                                                        S.toList . S.fromList $
+                                                            cLen
+                                                                : [ len
+                                                                  | len <- [1 .. cLen - 1]
+                                                                  , let after0 = T.drop len rem0
+                                                                  , any
+                                                                        (\(_, vs) -> case vs of (v0 : _) -> T.isPrefixOf v0 after0; [] -> False)
+                                                                        comps
+                                                                  ]
+                                                 in [ ( map (+ len) pos
+                                                      , sc + 0.1 * fromIntegral (len * len)
+                                                      , nP + 1
+                                                      , Lit (T.take len commonC) : revEs
+                                                      )
+                                                    | len <- take 12 alignPts
+                                                    ]
                                         _ -> []
                                     (q', b') = L.foldl' relax (qRest, bestMap) (bankNexts ++ constNexts)
                                  in go (expanded + 1) q' b'
@@ -663,8 +726,9 @@ synthesizeBankConcatDAG df inputCols labelled bankEntries
                 , M.insert pos' (sc', nP', revEs') bm
                 )
 
--- | E9: Predictive text splitting by joint delimiter alignment from inputs alone
--- (Raza & Gulwani, AAAI 2017 [23]). Produces one tiling per line with concat == line.
+{- | E9: Predictive text splitting by joint delimiter alignment from inputs alone
+(Raza & Gulwani, AAAI 2017 [23]). Produces one tiling per line with concat == line.
+-}
 alignSplitLines :: [T.Text] -> [[T.Text]]
 alignSplitLines [] = []
 alignSplitLines ls =
@@ -698,8 +762,9 @@ alignSplitLines ls =
                         tiled <- traverse (applySepSeq seps) ls
                         let widths = map length tiled
                         case widths of
-                            (w0 : _) | w0 >= 2 && all (== w0) widths ->
-                                Just (scoreTiling tiled, tiled)
+                            (w0 : _)
+                                | w0 >= 2 && all (== w0) widths ->
+                                    Just (scoreTiling tiled, tiled)
                             _ -> Nothing
                 punctOnly = filter (\(_, isWs) -> not isWs) commonSeps
              in catMaybes [trySeq commonSeps, trySeq punctOnly]
@@ -709,8 +774,9 @@ alignSplitLines ls =
                 let tiled = map fn ls
                     widths = map length tiled
                  in case widths of
-                        (w0 : _) | w0 >= 2 && all (== w0) widths ->
-                            Just (scoreTiling tiled, tiled)
+                        (w0 : _)
+                            | w0 >= 2 && all (== w0) widths ->
+                                Just (scoreTiling tiled, tiled)
                         _ -> Nothing
          in catMaybes
                 [ tryFn splitCharClasses
@@ -720,21 +786,22 @@ alignSplitLines ls =
     fixedWidthCands =
         let lens = map T.length ls
          in case lens of
-                (l0 : _) | l0 >= 8 && all (== l0) lens ->
-                    let starts =
-                            [ i
-                            | i <- [1 .. l0 - 1]
-                            , all
-                                ( \t ->
-                                    T.index t (i - 1) == ' ' && T.index t i /= ' '
-                                )
-                                ls
-                            ]
-                     in if null starts
-                            then []
-                            else
-                                let tiled = map (sliceAt starts) ls
-                                 in [(scoreTiling tiled + 0.5, tiled)]
+                (l0 : _)
+                    | l0 >= 8 && all (== l0) lens ->
+                        let starts =
+                                [ i
+                                | i <- [1 .. l0 - 1]
+                                , all
+                                    ( \t ->
+                                        T.index t (i - 1) == ' ' && T.index t i /= ' '
+                                    )
+                                    ls
+                                ]
+                         in if null starts
+                                then []
+                                else
+                                    let tiled = map (sliceAt starts) ls
+                                     in [(scoreTiling tiled + 0.5, tiled)]
                 _ -> []
     candidates = uniformDelimCands ++ sepSeqCands ++ classCands ++ fixedWidthCands
 
@@ -807,7 +874,7 @@ alignSplitLines ls =
     splitCharClasses = T.groupBy (\a b -> charCls a == charCls b)
       where
         charCls c
-            | Char.isDigit c = (0 :: Int)
+            | Char.isDigit c = 0 :: Int
             | Char.isAlpha c = 1
             | Char.isSpace c = 2
             | otherwise = 3

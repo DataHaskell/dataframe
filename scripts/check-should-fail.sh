@@ -15,6 +15,7 @@ cd "$(dirname "$0")/.." || exit 1
 CASES=(
     "ImputePlain.hs:impute needs a nullable column"
     "ChartNullable.hs:Couldn't match type ‘Double’ with ‘Maybe Double’"
+    "ColumnNotFoundSuggestion.hs:Did you mean 'age'?"
 )
 
 status=0

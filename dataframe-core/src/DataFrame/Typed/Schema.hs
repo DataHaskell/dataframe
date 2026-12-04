@@ -83,11 +83,19 @@ import DataFrame.Internal.Column.Types (These)
 
 -- | Look up the element type of a column by name.
 type family Lookup (name :: Symbol) (cols :: [(Symbol, Type)]) :: Type where
-    Lookup name ('(name, a) ': _) = a
-    Lookup name (_ ': rest) = Lookup name rest
-    Lookup name '[] =
-        TypeError
-            ('Text "Column '" ':<>: 'Text name ':<>: 'Text "' not found in schema")
+    Lookup name cols = LookupGo name cols cols
+
+type family
+    LookupGo
+        (name :: Symbol)
+        (remaining :: [(Symbol, Type)])
+        (allCols :: [(Symbol, Type)]) ::
+        Type
+    where
+    LookupGo name ('(name, a) ': _) _ = a
+    LookupGo name (_ ': rest) allCols = LookupGo name rest allCols
+    LookupGo name '[] allCols =
+        TypeError (ColumnNotFoundMessage name allCols)
 
 -- | Like 'Lookup' but falls back to 'Int' instead of a 'TypeError'.
 type family SafeLookup (name :: Symbol) (cols :: [(Symbol, Type)]) :: Type where
@@ -108,11 +116,21 @@ type family
     SetColumnType (name :: Symbol) (b :: Type) (cols :: [(Symbol, Type)]) ::
         [(Symbol, Type)]
     where
-    SetColumnType name b ('(name, _) ': rest) = '(name, b) ': rest
-    SetColumnType name b (col ': rest) = col ': SetColumnType name b rest
-    SetColumnType name b '[] =
-        TypeError
-            ('Text "Column '" ':<>: 'Text name ':<>: 'Text "' not found in schema")
+    SetColumnType name b cols = SetColumnTypeGo name b cols cols
+
+type family
+    SetColumnTypeGo
+        (name :: Symbol)
+        (b :: Type)
+        (remaining :: [(Symbol, Type)])
+        (allCols :: [(Symbol, Type)]) ::
+        [(Symbol, Type)]
+    where
+    SetColumnTypeGo name b ('(name, _) ': rest) _ = '(name, b) ': rest
+    SetColumnTypeGo name b (col ': rest) allCols =
+        col ': SetColumnTypeGo name b rest allCols
+    SetColumnTypeGo name b '[] allCols =
+        TypeError (ColumnNotFoundMessage name allCols)
 
 -- | Add type to the end of a list.
 type family Snoc (xs :: [k]) (x :: k) :: [k] where
@@ -166,11 +184,25 @@ type family
     RenameInSchema (old :: Symbol) (new :: Symbol) (cols :: [(Symbol, Type)]) ::
         [(Symbol, Type)]
     where
-    RenameInSchema old new ('(old, a) ': rest) = '(new, a) ': rest
-    RenameInSchema old new (col ': rest) = col ': RenameInSchema old new rest
-    RenameInSchema old new '[] =
+    RenameInSchema old new cols = RenameInSchemaGo old new cols cols
+
+type family
+    RenameInSchemaGo
+        (old :: Symbol)
+        (new :: Symbol)
+        (remaining :: [(Symbol, Type)])
+        (allCols :: [(Symbol, Type)]) ::
+        [(Symbol, Type)]
+    where
+    RenameInSchemaGo old new ('(old, a) ': rest) _ = '(new, a) ': rest
+    RenameInSchemaGo old new (col ': rest) allCols =
+        col ': RenameInSchemaGo old new rest allCols
+    RenameInSchemaGo old new '[] allCols =
         TypeError
-            ('Text "Cannot rename: column '" ':<>: 'Text old ':<>: 'Text "' not found")
+            ( WithColumnSuggestion
+                ('Text "Cannot rename: column '" ':<>: 'Text old ':<>: 'Text "' not found")
+                (GuessColumnName old allCols)
+            )
 
 -- | Rename multiple columns.
 type family
@@ -238,8 +270,7 @@ type family
     where
     AssertPresentHelper name 'True cols = ()
     AssertPresentHelper name 'False cols =
-        TypeError
-            ('Text "Column '" ':<>: 'Text name ':<>: 'Text "' not found in schema")
+        TypeError (ColumnNotFoundMessage name cols)
 
 -- | Assert that a column name is present in the schema.
 type family AssertAllPresent (name :: [Symbol]) (cols :: [(Symbol, Type)]) :: Constraint where
@@ -257,8 +288,7 @@ type family
     where
     AssertAllPresentHelper 'True name rest cols = AssertAllPresent rest cols
     AssertAllPresentHelper 'False name rest cols =
-        TypeError
-            ('Text "Column '" ':<>: 'Text name ':<>: 'Text "' not found in schema")
+        TypeError (ColumnNotFoundMessage name cols)
 
 -- | Assert each join key has the same element type in both schemas.
 type family
@@ -389,12 +419,21 @@ type family StripAllMaybe (cols :: [(Symbol, Type)]) :: [(Symbol, Type)] where
 
 -- | Strip 'Maybe' from a single named column; used by 'filterJust'.
 type family StripMaybeAt (name :: Symbol) (cols :: [(Symbol, Type)]) :: [(Symbol, Type)] where
-    StripMaybeAt name ('(name, Maybe a) ': rest) = '(name, a) ': rest
-    StripMaybeAt name ('(name, a) ': rest) = '(name, a) ': rest
-    StripMaybeAt name (col ': rest) = col ': StripMaybeAt name rest
-    StripMaybeAt name '[] =
-        TypeError
-            ('Text "Column '" ':<>: 'Text name ':<>: 'Text "' not found in schema")
+    StripMaybeAt name cols = StripMaybeAtGo name cols cols
+
+type family
+    StripMaybeAtGo
+        (name :: Symbol)
+        (remaining :: [(Symbol, Type)])
+        (allCols :: [(Symbol, Type)]) ::
+        [(Symbol, Type)]
+    where
+    StripMaybeAtGo name ('(name, Maybe a) ': rest) _ = '(name, a) ': rest
+    StripMaybeAtGo name ('(name, a) ': rest) _ = '(name, a) ': rest
+    StripMaybeAtGo name (col ': rest) allCols =
+        col ': StripMaybeAtGo name rest allCols
+    StripMaybeAtGo name '[] allCols =
+        TypeError (ColumnNotFoundMessage name allCols)
 
 -- | Extract column names that appear in both schemas.
 type family SharedNames (left :: [(Symbol, Type)]) (right :: [(Symbol, Type)]) :: [Symbol] where
@@ -634,3 +673,209 @@ instance AllKnownSymbol '[] where
 
 instance (KnownSymbol n, AllKnownSymbol ns) => AllKnownSymbol (n ': ns) where
     symbolVals = T.pack (symbolVal (Proxy @n)) : symbolVals @ns
+
+-- ---------------------------------------------------------------------------
+-- Type-level Levenshtein edit distance & closest-column suggestions
+-- ---------------------------------------------------------------------------
+
+{- | Format a missing-column error message with a closest-column suggestion
+  when the schema is non-empty.
+-}
+type family
+    ColumnNotFoundMessage
+        (name :: Symbol)
+        (cols :: [(Symbol, Type)]) ::
+        ErrorMessage
+    where
+    ColumnNotFoundMessage name cols =
+        WithColumnSuggestion
+            ('Text "Column '" ':<>: 'Text name ':<>: 'Text "' not found in schema")
+            (GuessColumnName name cols)
+
+type family
+    WithColumnSuggestion
+        (base :: ErrorMessage)
+        (suggestion :: Maybe Symbol) ::
+        ErrorMessage
+    where
+    WithColumnSuggestion base 'Nothing = base
+    WithColumnSuggestion base ('Just guessed) =
+        base ':$$: ('Text "Did you mean '" ':<>: 'Text guessed ':<>: 'Text "'?")
+
+{- | Find the column name in @cols@ with the smallest Levenshtein edit distance
+  to @target@ (breaking ties lexicographically, matching
+  'DataFrame.Errors.guessColumnName').
+-}
+type family GuessColumnName (target :: Symbol) (cols :: [(Symbol, Type)]) :: Maybe Symbol where
+    GuessColumnName _ '[] = 'Nothing
+    GuessColumnName target cols =
+        'Just (GuessColumnNameStart (SymbolToChars target) cols)
+
+type family
+    GuessColumnNameStart (targetChars :: [Char]) (cols :: [(Symbol, Type)]) ::
+        Symbol
+    where
+    GuessColumnNameStart targetChars ('(c, _) ': rest) =
+        GuessColumnNameGo
+            targetChars
+            c
+            (EditDistanceChars targetChars (SymbolToChars c))
+            rest
+
+type family
+    GuessColumnNameGo
+        (targetChars :: [Char])
+        (bestName :: Symbol)
+        (bestDist :: Nat)
+        (rest :: [(Symbol, Type)]) ::
+        Symbol
+    where
+    GuessColumnNameGo _ bestName _ '[] = bestName
+    GuessColumnNameGo targetChars bestName bestDist ('(c, _) ': rest) =
+        GuessColumnNamePick
+            targetChars
+            bestName
+            bestDist
+            c
+            (EditDistanceChars targetChars (SymbolToChars c))
+            rest
+
+type family
+    GuessColumnNamePick
+        (targetChars :: [Char])
+        (bestName :: Symbol)
+        (bestDist :: Nat)
+        (candName :: Symbol)
+        (candDist :: Nat)
+        (rest :: [(Symbol, Type)]) ::
+        Symbol
+    where
+    GuessColumnNamePick targetChars bestName bestDist candName candDist rest =
+        GuessColumnNameCmp
+            (CmpNat candDist bestDist)
+            targetChars
+            bestName
+            bestDist
+            candName
+            candDist
+            rest
+
+type family
+    GuessColumnNameCmp
+        (ord :: Ordering)
+        (targetChars :: [Char])
+        (bestName :: Symbol)
+        (bestDist :: Nat)
+        (candName :: Symbol)
+        (candDist :: Nat)
+        (rest :: [(Symbol, Type)]) ::
+        Symbol
+    where
+    GuessColumnNameCmp 'LT targetChars _ _ candName candDist rest =
+        GuessColumnNameGo targetChars candName candDist rest
+    GuessColumnNameCmp 'GT targetChars bestName bestDist _ _ rest =
+        GuessColumnNameGo targetChars bestName bestDist rest
+    GuessColumnNameCmp 'EQ targetChars bestName bestDist candName candDist rest =
+        GuessColumnNameTie
+            (CmpSymbol candName bestName)
+            targetChars
+            bestName
+            bestDist
+            candName
+            candDist
+            rest
+
+type family
+    GuessColumnNameTie
+        (ord :: Ordering)
+        (targetChars :: [Char])
+        (bestName :: Symbol)
+        (bestDist :: Nat)
+        (candName :: Symbol)
+        (candDist :: Nat)
+        (rest :: [(Symbol, Type)]) ::
+        Symbol
+    where
+    GuessColumnNameTie 'LT targetChars _ _ candName candDist rest =
+        GuessColumnNameGo targetChars candName candDist rest
+    GuessColumnNameTie _ targetChars bestName bestDist _ _ rest =
+        GuessColumnNameGo targetChars bestName bestDist rest
+
+-- | Convert a type-level 'Symbol' into a type-level list of 'Char's.
+type family SymbolToChars (s :: Symbol) :: [Char] where
+    SymbolToChars s = SymbolToCharsGo (UnconsSymbol s)
+
+type family SymbolToCharsGo (m :: Maybe (Char, Symbol)) :: [Char] where
+    SymbolToCharsGo 'Nothing = '[]
+    SymbolToCharsGo ('Just '(c, rest)) = c ': SymbolToChars rest
+
+-- | Type-level minimum of two 'Nat's.
+type family MinNat (a :: Nat) (b :: Nat) :: Nat where
+    MinNat a b = MinNatGo (CmpNat a b) a b
+
+type family MinNatGo (ord :: Ordering) (a :: Nat) (b :: Nat) :: Nat where
+    MinNatGo 'GT a b = b
+    MinNatGo _ a b = a
+
+-- | Initial DP row @[n, n+1, ..., n + length ys]@ for Wagner-Fischer.
+type family InitRow (n :: Nat) (ys :: [Char]) :: [Nat] where
+    InitRow n '[] = '[n]
+    InitRow n (_ ': ys) = n ': InitRow (n + 1) ys
+
+-- | Last element of a non-empty type-level list of 'Nat's.
+type family LastNat (xs :: [Nat]) :: Nat where
+    LastNat '[x] = x
+    LastNat (_ ': xs) = LastNat xs
+
+-- | Compute one Wagner-Fischer DP row for character @x@ against @ys@.
+type family
+    EditDistanceRow
+        (x :: Char)
+        (ys :: [Char])
+        (diag :: Nat)
+        (left :: Nat)
+        (prev :: [Nat]) ::
+        [Nat]
+    where
+    EditDistanceRow _ '[] _ _ _ = '[]
+    EditDistanceRow x (y ': ys) diag left (up ': restPrev) =
+        EditDistanceCell (CmpChar x y) x ys diag left up restPrev
+
+type family
+    EditDistanceCell
+        (eq :: Ordering)
+        (x :: Char)
+        (ys :: [Char])
+        (diag :: Nat)
+        (left :: Nat)
+        (up :: Nat)
+        (restPrev :: [Nat]) ::
+        [Nat]
+    where
+    EditDistanceCell 'EQ x ys diag _ up restPrev =
+        diag ': EditDistanceRow x ys up diag restPrev
+    EditDistanceCell _ x ys diag left up restPrev =
+        EditDistanceStep x ys (1 + MinNat diag (MinNat left up)) up restPrev
+
+-- | Bind @cur@ once so it is not recomputed as both head and @left@.
+type family
+    EditDistanceStep
+        (x :: Char)
+        (ys :: [Char])
+        (cur :: Nat)
+        (up :: Nat)
+        (restPrev :: [Nat]) ::
+        [Nat]
+    where
+    EditDistanceStep x ys cur up restPrev =
+        cur ': EditDistanceRow x ys up cur restPrev
+
+-- | Run Wagner-Fischer DP across all characters of @xs@.
+type family EditDistanceRows (xs :: [Char]) (ys :: [Char]) (prev :: [Nat]) :: Nat where
+    EditDistanceRows '[] _ prev = LastNat prev
+    EditDistanceRows (x ': xs) ys (p ': ps) =
+        EditDistanceRows xs ys ((p + 1) ': EditDistanceRow x ys p (p + 1) ps)
+
+-- | Levenshtein edit distance between two type-level lists of 'Char's.
+type family EditDistanceChars (xs :: [Char]) (ys :: [Char]) :: Nat where
+    EditDistanceChars xs ys = EditDistanceRows xs ys (InitRow 0 ys)
