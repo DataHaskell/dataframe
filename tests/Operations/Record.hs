@@ -109,8 +109,7 @@ data Box a = Box
 
 $(DT.deriveSchemaFromType ''Box)
 
--- Polymorphic record whose field wraps the type variable in a type constructor,
--- matching the HDToken / HDTokenContent pattern.
+-- Polymorphic record wrapping the type variable in a type constructor.
 data Token a = Token
     { token :: Maybe a
     , global :: Bool
@@ -494,8 +493,8 @@ polyNestedFieldRoundTrip = TestCase $ do
     case DT.toRecords df of
         Left e -> assertFailure (T.unpack e)
         Right ys -> assertEqual "polymorphic nested field round-trip" toks ys
-    -- Verify SetColumnType works on the parameterized schema synonym (HDToken pattern).
-    let dfOverridden :: DT.TypedDataFrame (DT.SetColumnType "token" (Maybe Int) (TokenSchema ()))
+    let dfOverridden ::
+            DT.TypedDataFrame (DT.SetColumnType "token" (Maybe Int) (TokenSchema ()))
         dfOverridden = DT.fromRecords toks
     case DT.toRecords dfOverridden of
         Left e -> assertFailure (T.unpack e)

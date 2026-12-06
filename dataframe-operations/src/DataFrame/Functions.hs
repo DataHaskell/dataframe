@@ -814,7 +814,7 @@ reformatDate from to = liftBuiltin (UReformatDate from to) reformat Nothing
         Just (day :: Day) -> T.pack (formatTime defaultTimeLocale (T.unpack to) day)
         Nothing -> t
 
--- | Parse a formatted number (currency, thousands, European decimals, scientific).
+-- | Parse a formatted number (currency, thousands, EU decimals, scientific).
 parseNumber :: Expr T.Text -> Expr Double
 parseNumber = liftBuiltin UParseNumber (Maybe.fromMaybe (0 / 0) . parseNumberText) Nothing
 
@@ -852,7 +852,7 @@ parseNumberText raw =
                     Just (if neg2 then negate v else v)
             _ -> Nothing
 
--- | Round a number to the grid @offset + k * step@ using @"floor"@, @"ceil"@, or @"nearest"@.
+-- | Round a number to @offset + k * step@ ("floor", "ceil", or "nearest").
 roundNumber :: Double -> Double -> T.Text -> Expr Double -> Expr Double
 roundNumber off step mode =
     liftBuiltin (URoundNumber off step mode) (roundNumberVal off step mode) Nothing
@@ -876,7 +876,7 @@ roundNumberVal off step mode x
                      in off + step * fromIntegral k
          in if abs r < 1e-12 then 0.0 else r
 
--- | Format a number according to a compact descriptor (scale, grouping, zero-pad, decimals).
+-- | Format a number by a compact descriptor (scale, grouping, pad, decimals).
 formatNumber :: T.Text -> Expr Double -> Expr T.Text
 formatNumber desc = liftBuiltin (UFormatNumber desc) (formatNumberVal desc) Nothing
 
@@ -1043,7 +1043,7 @@ parseDateTimeText raw =
             (Maybe.mapMaybe tryFmt dtFmts ++ Maybe.mapMaybe tryDay dayFmts)
             <|> tryCompactTime
 
--- | Round a 'UTCTime' to @offsetSec + k * stepSec@ using @"floor"@, @"ceil"@, or @"nearest"@.
+-- | Round a 'UTCTime' to @offsetSec + k * stepSec@ (floor/ceil/nearest).
 roundDateTime :: Int -> Int -> T.Text -> Expr UTCTime -> Expr UTCTime
 roundDateTime off step mode =
     liftBuiltin
@@ -1068,7 +1068,7 @@ roundDateTimeVal offSec stepSec mode t
                 _ -> off + ((diff + step `P.div` 2) `P.div` step) * step
          in posixSecondsToUTCTime (fromIntegral res)
 
--- | Format a 'UTCTime' using strftime specifiers (plus @%#W@ for week-of-month).
+-- | Format a 'UTCTime' with strftime specifiers (plus @%#W@ week-of-month).
 formatDateTime :: T.Text -> Expr UTCTime -> Expr T.Text
 formatDateTime fmt = liftBuiltin (UFormatDateTime fmt) (formatDateTimeVal fmt) Nothing
 
@@ -1129,7 +1129,8 @@ listFold ::
     (Columnable a, Columnable b) =>
     (Expr b -> Expr a -> Expr b) -> Expr b -> Expr [a] -> Expr b
 listFold f seed =
-    App (App (App (Prim (Builtin PFoldl) L.foldl') (lam (lam . f))) seed)
+    App
+        (App (App (Prim (Builtin PFoldl) L.foldl') (lam (lam . f))) seed)
 
 -- | How many elements the predicate holds for.
 listCount :: (Columnable a) => (Expr a -> Expr Bool) -> Expr [a] -> Expr Int

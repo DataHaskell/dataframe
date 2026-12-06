@@ -3,7 +3,7 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeFamilies #-}
 
--- | Symbolic regression by genetic programming with hegg e-graph canonicalization.
+-- | Symbolic regression via GP with hegg e-graph canonicalization.
 module DataFrame.SymbolicRegression (
     module DataFrame.Model,
     UnOp (..),
@@ -150,8 +150,7 @@ fitSymbolicRegression cfg target df =
                     Just mBest | not (isNaN mBest || isInfinite mBest) -> (mBest, eBest)
                     _ -> (meanMse, meanLit)
         _ -> pickBest honest
-    -- Select the cleanest accurate model: once relative error is negligible,
-    -- require meaningful relative reduction per extra AST node to avoid bloat.
+    -- Prefer simpler models unless extra AST nodes cut relative error enough.
     pickBest [] = (meanMse, meanLit)
     pickBest (firstC : rest) =
         let (_, m0, e0) = L.foldl' step firstC rest

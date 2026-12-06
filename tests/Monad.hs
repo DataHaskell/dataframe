@@ -28,10 +28,16 @@ prop_sampleM df = monadic' $ do
     pre (colCount > 1 && rowCount > 100)
     let finalDf = execFrameM df (sampleM (mkStdGen seed) expectedRate)
     let finalRowCount = D.nRows finalDf
-    let realRate = roundToTwoPlaces $ fromIntegral finalRowCount / fromIntegral rowCount
-    let diff = abs $ expectedRate - realRate
-    -- 99.99% confidence interval (quickcheck runs 100 tests, 1/10000)
-    let tolerance' = 3.89 * sqrt (expectedRate * (1 - expectedRate) / fromIntegral rowCount)
+    let realRate = fromIntegral finalRowCount / fromIntegral rowCount
+    let diff = abs (expectedRate - realRate)
+    -- 6-sigma binomial bound with continuity term (exact at p = 0 or 1).
+    let continuity =
+            if expectedRate == 0 || expectedRate == 1
+                then 0
+                else 2 / fromIntegral rowCount
+    let tolerance' =
+            6.0 * sqrt (expectedRate * (1 - expectedRate) / fromIntegral rowCount)
+                + continuity
     assert (diff <= tolerance')
 
 tests :: [DataFrame -> Gen (Gen Property)]

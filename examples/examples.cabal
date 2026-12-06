@@ -217,6 +217,8 @@ executable examples
                    DataFrame.Synthesis.Sketch,
                    DataFrame.Synthesis.Spec,
                    DataFrame.Transform,
+                   DataFrame.Typed.Base,
+                   DataFrame.Typed.Core,
                    DataFrame.Typed.IO.CSV,
                    DataFrame.Typed.IO.JSON,
                    DataFrame.Typed.IO.Parquet,

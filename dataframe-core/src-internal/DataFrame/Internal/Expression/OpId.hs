@@ -112,7 +112,7 @@ data UnOpId
     | -- | Number format descriptor.
       UFormatNumber !T.Text
     | UParseDateTime
-    | -- | Rounding offset seconds, step seconds, and mode ("floor" | "ceil" | "nearest").
+    | -- | Rounding offset/step (seconds) and mode ("floor"|"ceil"|"nearest").
       URoundDateTime !Int !Int !T.Text
     | -- | strftime-like date-time format descriptor.
       UFormatDateTime !T.Text

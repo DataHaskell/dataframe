@@ -95,7 +95,7 @@ fitLinearScale ::
 fitLinearScale feats n target varY maxSize expr0 =
     fst (fitLinearScaleRungs feats n target varY maxSize expr0)
 
--- | Like 'fitLinearScale', also returning intermediate unscaled and multiplicative rungs.
+-- | Like 'fitLinearScale', also returning unscaled and multiplicative rungs.
 fitLinearScaleRungs ::
     V.Vector (VU.Vector Double) ->
     Int ->
@@ -196,7 +196,7 @@ addConst b e
     | b < 0 = SBin SSub e (SConst (negate b))
     | otherwise = SBin SAdd e (SConst b)
 
--- | Fit a newly discovered skeleton using multi-start LM + linear scaling + snapping.
+-- | Fit a new skeleton via multi-start LM, linear scaling, and snapping.
 fitCandidate ::
     V.Vector (VU.Vector Double) ->
     Int ->
@@ -276,7 +276,7 @@ snapExpression feats n target varY expr rawMse
   where
     vals = constants expr
 
--- | Fast (< 1.5ms) deterministic algebraic seeds: log-linear monomials & sparse polynomials.
+-- | Fast deterministic algebraic seeds: log-linear monomials & polynomials.
 algebraicSeeds ::
     V.Vector (VU.Vector Double) ->
     Int ->
@@ -293,7 +293,7 @@ algebraicSeeds feats n target unOps maxSize
   where
     d = V.length feats
 
--- | Log-linear regression log|y| ~ c + sum_j p_j log|x_j| to propose exact power laws.
+-- | Log-linear regression log|y| ~ c + sum p_j log|x_j| for power laws.
 monomialSeeds ::
     V.Vector (VU.Vector Double) ->
     Int ->
@@ -358,7 +358,7 @@ buildMonomial unOps exps =
                             else SBin SDiv (SConst 1) denom
             (ps, ns) -> Just (SBin SDiv (prodTerms ps) (prodTerms ns))
 
--- | Build monomial with half-integer exponents (represented as 2*p in 'twiceExps').
+-- | Build monomial with half-integer exponents (2*p in 'twiceExps').
 buildHalfMonomial :: [UnOp] -> [Int] -> Maybe SRExpr
 buildHalfMonomial unOps twiceExps =
     let intPart = [quot k 2 | k <- twiceExps]
@@ -391,7 +391,7 @@ prodTerms :: [SRExpr] -> SRExpr
 prodTerms [] = SConst 1
 prodTerms (t : ts) = L.foldl' (SBin SMul) t ts
 
--- | Sparse degree-2 polynomial QR seeds on y and invertible unary preimages (y^2, log y, 1/y).
+-- | Sparse degree-2 QR seeds on y and unary preimages (y^2, log y, 1/y).
 polyTargetSeeds ::
     V.Vector (VU.Vector Double) ->
     Int ->

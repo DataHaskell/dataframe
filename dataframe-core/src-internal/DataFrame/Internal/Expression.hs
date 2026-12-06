@@ -449,6 +449,8 @@ trySubst s = go 0
 subst :: forall a b. (Typeable a) => Expr a -> Expr b -> Expr b
 subst s e = either error id (trySubst s e)
 
+{-# NOINLINE lam #-}
+
 -- | A lambda from a Haskell function, which must not inspect its argument.
 lam ::
     forall a b. (Typeable a, Typeable b) => (Expr a -> Expr b) -> Expr (a -> b)

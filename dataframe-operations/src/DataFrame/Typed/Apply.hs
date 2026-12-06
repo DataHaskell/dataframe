@@ -107,7 +107,7 @@ safeApply f (TDF df) = fmap unsafeFreeze (D.safeApply f colName df)
   where
     colName = T.pack (symbolVal (Proxy @name))
 
--- | Map a function over several columns at once, rewriting their element types from @a@ to @b@.
+-- | Map a function over several columns, rewriting their types from @a@ to @b@.
 applyMany ::
     forall (names :: [Symbol]) a b cols.
     ( AllKnownSymbol names

@@ -79,7 +79,7 @@ data ColumnEnv = ColumnEnv
     , ceOpts :: !ReadOptions
     }
 
--- | Byte-level null test: mode-dependent (audit T3, behaviors list #1).
+-- | Byte-level null test, respecting the configured null mode.
 data NullSpec
     = -- | 'NoSafeRead': only the empty field is null.
       NullEmpty

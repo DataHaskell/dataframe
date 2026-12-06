@@ -527,7 +527,7 @@ synthesizeExactOnFrame cfg grammar spec givenExamples constraints =
                 NoProgram -> go held cur' rest
                 BudgetExceeded -> fromMaybe BudgetExceeded held
                 out -> case held of
-                    -- Prefer non-constant over held constant, unconditional over conditional, or cheaper direct.
+                    -- Prefer non-constant, unconditional, or cheaper direct.
                     Just kept
                         | isTextTarget && isConstantOutcome kept && not (isConstantOutcome out) -> out
                         | isTextTarget && isConstantOutcome kept && size < 7 -> go held cur' rest
@@ -884,8 +884,7 @@ piecewiseCandidates df inCols nRows mExamples constraints mb
         | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) =
             let nonConsts = filter (not . S.null . referencedCols . beExpr) rawVals
                 consts = filter (S.null . referencedCols . beExpr) rawVals
-                -- Only allow output-literal fallback arms when outputs are low-cardinality
-                -- or include empty string (prevents memorizing unique-row lookup tables).
+                -- Allow literal fallback arms only on low-cardinality outputs.
                 outLits = case mExamples of
                     Nothing -> []
                     Just wv ->
@@ -914,9 +913,7 @@ piecewiseCandidates df inCols nRows mExamples constraints mb
             Nothing -> True
             Just w -> sameValue (outVec V.! i) w
 
-{- | E8: Synthesize distinguishing string predicates on input columns for
-decision-tree case splitting (contains delimiter, exact match, length).
--}
+-- | Synthesize string predicates for decision-tree case splitting.
 textInputPredicates ::
     DataFrame -> [T.Text] -> Maybe (V.Vector (Maybe T.Text)) -> [BankEntry Bool]
 textInputPredicates df inCols mExamples =
@@ -952,8 +949,7 @@ textInputPredicates df inCols mExamples =
                                 ]
                             , any (T.isInfixOf tok) labIns
                             ]
-                        -- Exact value match ONLY for values that repeat across the column
-                        -- (genuine categorical values like "M"/"F", "", not unique rows).
+                        -- Exact match only for values repeating in the column.
                         allVals = V.toList vec
                         repeatsInCol v = length (filter (== v) allVals) >= 2
                         valChecks =

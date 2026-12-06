@@ -683,13 +683,9 @@ instance AllKnownSymbol '[] where
 instance (KnownSymbol n, AllKnownSymbol ns) => AllKnownSymbol (n ': ns) where
     symbolVals = T.pack (symbolVal (Proxy @n)) : symbolVals @ns
 
--- ---------------------------------------------------------------------------
--- Type-level Levenshtein edit distance & closest-column suggestions
--- ---------------------------------------------------------------------------
+-- * Type-level Levenshtein edit distance & closest-column suggestions
 
-{- | Format a missing-column error message with a closest-column suggestion
-  when the schema is non-empty.
--}
+-- | Format a missing-column error with a closest-column suggestion.
 type family
     ColumnNotFoundMessage
         (name :: Symbol)
@@ -711,10 +707,7 @@ type family
     WithColumnSuggestion base ('Just guessed) =
         base ':$$: ('Text "Did you mean '" ':<>: 'Text guessed ':<>: 'Text "'?")
 
-{- | Find the column name in @cols@ with the smallest Levenshtein edit distance
-  to @target@ (breaking ties lexicographically, matching
-  'DataFrame.Errors.guessColumnName').
--}
+-- | Closest column name in @cols@ by Levenshtein distance (ties alphabetical).
 type family GuessColumnName (target :: Symbol) (cols :: [(Symbol, Type)]) :: Maybe Symbol where
     GuessColumnName _ '[] = 'Nothing
     GuessColumnName target cols =

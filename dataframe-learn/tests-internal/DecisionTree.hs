@@ -661,7 +661,7 @@ arrayFromBytes ws = A.run $ do
     zipWithM_ (A.unsafeWrite m) [0 ..] ws
     pure m
 
--- G5: nullable PackedText columns get a missingness candidate; others do not.
+-- Nullable PackedText columns get a missingness candidate; others do not.
 packedMissingnessTest :: Test
 packedMissingnessTest = TestCase $ do
     let df =
@@ -986,7 +986,7 @@ taoLinearDeterministic = TestCase $ do
         r2 = fitDecisionTree @T.Text cfg (Col "label") sepDF
     assertBool "fitDecisionTree is deterministic on the same input" (eqExpr r1 r2)
 
--- D1: One care point; the solver must not crash and should fall back.
+-- One care point; the solver must not crash and should fall back.
 taoLinearTinyCareSet :: Test
 taoLinearTinyCareSet = TestCase $ do
     let cfg =

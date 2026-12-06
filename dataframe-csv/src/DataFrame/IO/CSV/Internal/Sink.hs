@@ -209,7 +209,7 @@ appendTextCell env b bs !ptr !s !e =
         if missing then stToIO (appendNull b) else stToIO (appendText b t)
 {-# INLINE appendTextCell #-}
 
--- | Append a null cell (pad-with-null for short rows, audit D6).
+-- | Append a null cell (pad-with-null for short rows).
 nullSink :: Sink -> Int -> IO ()
 nullSink sink !row = case sink of
     SinkInt b -> stToIO (appendNull b)

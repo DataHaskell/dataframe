@@ -249,7 +249,7 @@ toSkeleton = go
             (fb, vb) = go b
          in (Fix (FBin op fa fb), va ++ vb)
 
--- | Reify a skeleton back into an 'SRExpr', filling 'FParam' slots left-to-right.
+-- | Reify a skeleton to 'SRExpr', filling 'FParam' slots left-to-right.
 fromSkeleton :: [Double] -> Fix SRF -> SRExpr
 fromSkeleton vals root = fst (go vals root)
   where
@@ -270,7 +270,7 @@ fromSkeleton vals root = fst (go vals root)
 maxLiveClassId :: EG.EGraph SkelInfo SRF -> ClassId
 maxLiveClassId eg = maybe (-1) fst (IM.lookupMax (classes eg))
 
--- | Insert an expression's skeleton, rebuild congruence, and return its canonical class and minimal form.
+-- | Insert a skeleton, rebuild congruence, and return its class & min form.
 insertSkeleton :: SRExpr -> SREGraph -> (ClassId, SRExpr, Int, SREGraph)
 insertSkeleton expr sreg =
     let (skel, vals) = toSkeleton expr
@@ -287,7 +287,7 @@ insertSkeleton expr sreg =
         !newMax = max (sregMaxId sreg) (max cid0 (max cid (maxLiveClassId eg1)))
      in (cid, minExpr, nP, sreg{sregGraph = eg1, sregMaxId = newMax})
 
--- | Look up the current canonical e-class and minimal skeleton if present in this e-graph.
+-- | Look up the canonical e-class and minimal skeleton if present.
 lookupCanonical :: ClassId -> SREGraph -> Maybe (ClassId, Fix SRF, Int)
 lookupCanonical cid0 sreg
     | cid0 < 0 || cid0 > sregMaxId sreg = Nothing
@@ -300,7 +300,7 @@ lookupCanonical cid0 sreg
                     let info = eClassData cls
                      in Just (cid, siTree info, siParams info)
 
--- | Run bounded equality saturation to merge equivalent skeletons across the archive.
+-- | Run bounded equality saturation to merge equivalent skeletons.
 saturateSREGraph :: Int -> Int -> SREGraph -> SREGraph
 saturateSREGraph maxIters nodeCap sreg =
     let (_, eg') = runEGraphM (sregGraph sreg) (go 0 IM.empty)

@@ -87,7 +87,7 @@ runGP p g0 =
      in (best, front, gensRun)
   where
     fst3 (a, _, _) = a
-    -- Keep larger expressions only when they improve MSE beyond machine rounding.
+    -- Keep larger expressions only if they cut MSE past machine rounding.
     nonDominated !varY = go (1 / 0)
       where
         !eps = 1e-15 * max 1e-12 varY
@@ -145,7 +145,7 @@ evalCandidate p !varY forceOpt rawExpr st0 =
         (cid, minExpr, nParams, sreg1) = insertSkeleton capped (ssEGraph st0)
      in case IM.lookup cid (ssCache st0) of
             Just (cachedE, cachedMse) ->
-                -- Quick O(N) check in case rawExpr carries sharper constants than cache
+                -- Quick O(N) check if rawExpr has sharper constants than cache.
                 let (quickE, quickMse) =
                         if capped == minExpr
                             then (cachedE, cachedMse)
@@ -274,7 +274,7 @@ saturateAndReconcile ::
     GPParams -> Double -> [Individual] -> SearchState -> SearchState
 saturateAndReconcile p !varY pop st0 =
     let sreg1 = saturateSREGraph 1 5500 (ssEGraph st0)
-        -- Re-key cache by post-saturation canonical ClassId and upgrade to smaller skeletons
+        -- Re-key cache by canonical ClassId and upgrade to smaller skeletons.
         reconciled =
             L.foldl'
                 ( \acc (oldCid, (e, m)) ->
@@ -343,7 +343,7 @@ saturateAndReconcile p !varY pop st0 =
                             compactPairs
                  in st0{ssEGraph = sregCompact, ssCache = compactCache, ssArchive = archCompact}
 
--- | Initial population: algebraic seeds + single variables + ramped random trees.
+-- | Initial population: algebraic seeds, single variables, and random trees.
 initPop :: GPParams -> Double -> Gen -> ([SRExpr], Gen)
 initPop p _ g0 =
     let algSeeds =
@@ -389,7 +389,7 @@ randomExpr p depth g
                                     (b, g5) = randomExpr p (depth - 1) g4
                                  in (SBin (allBinOps !! oi) a b, g5)
 
--- | Favor algebraic unary operators slightly over transcendental ones when available.
+-- | Slightly favor algebraic unary ops over transcendental ones.
 pickUnOp :: [UnOp] -> Gen -> (UnOp, Gen)
 pickUnOp ops g =
     let algOps = [op | op <- ops, op `elem` [SSquare, SRecip, SSqrt, SNeg, SCube]]
@@ -409,7 +409,7 @@ randomLeaf p g =
             then let (j, g2) = nextIntR (0, gpNVars p - 1) g1 in (SVar j, g2)
             else let (c, g2) = nextDouble g1 in (SConst (c * 4 - 2), g2)
 
--- | Evolve one generation, combining Pareto archive elites with novel offspring.
+-- | Evolve one generation from Pareto archive elites and novel offspring.
 nextGen ::
     GPParams ->
     Double ->
@@ -507,7 +507,7 @@ crossover a b g0 =
         sub = subtreeAt ib b
      in (replaceAt ia a sub, g2)
 
--- | Multi-mode mutation: subtree replacement, point op/leaf swap, wrap, and hoist.
+-- | Multi-mode mutation: subtree replace, point swap, wrap, and hoist.
 mutate :: GPParams -> SRExpr -> Gen -> (SRExpr, Gen)
 mutate p e g0 =
     let (mode, g1) = nextDouble g0

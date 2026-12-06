@@ -231,7 +231,6 @@ synthesizeTextDeductive df inputCols labelled
                 , sep <- seps
                 , end <- endings
                 ]
-    -- E7: Typed Number parse / round(offset, step, mode) / format cuts.
     numericCutCandidates = concatMap numericCutsForCol textCols
     numericCutsForCol (nm, colVec) =
         let c = Col nm :: Expr T.Text
@@ -260,7 +259,7 @@ synthesizeTextDeductive df inputCols labelled
                         [ T.dropEnd (T.length suf) (T.drop (T.length pre) out)
                         | (_, out) <- labelled
                         ]
-                    -- Try direct/rounded on raw outputs and on common-prefix/suffix stripped outputs.
+                    -- Try direct/rounded on raw and stripped outputs.
                     direct = solveNumTargets srcExpr xs labelOuts
                     wrapped =
                         if T.null pre && T.null suf
@@ -358,7 +357,6 @@ synthesizeTextDeductive df inputCols labelled
                                     ]
                             else []
              in take 4 (concatMap trySep ["-", " to "])
-    -- E7: Typed DateTime parse / round(offset, step, mode) / format cuts.
     dateTimeCutCandidates = concatMap dateTimeCutsForCol textCols
     dateTimeCutsForCol (nm, colVec) =
         let c = Col nm :: Expr T.Text
@@ -523,11 +521,6 @@ synthesizeIntFromTextDeductive df inputCols labelled
             , all (\(idx, want) -> idx < V.length outVec && (outVec V.! idx) == want) labelled
             ]
 
-{- | E6: BlinkFill/Duet output-position DAG concatenation over the bottom-up bank.
-Indexes every input-derived bank value (plus per-column typed formats) by where
-it occurs in each example's output, intersects across examples, and extracts
-the highest-scoring path under BlinkFill's untuned score (1.5*len^2 vs 0.1*len^2).
--}
 synthesizeBankConcatDAG ::
     DataFrame ->
     [T.Text] ->
@@ -560,7 +553,7 @@ synthesizeBankConcatDAG df inputCols labelled bankEntries
         Col _ -> False
         _ -> and (foldChildren (\child -> [isLitExpr child]) e)
 
-    -- Input-derived bank entries that appear as non-empty substrings in every output.
+    -- Bank entries that appear as non-empty substrings in every output.
     bankComps :: [(Int, Expr T.Text, [T.Text])]
     bankComps =
         [ (beCost b, beExpr b, vals)
@@ -572,7 +565,7 @@ synthesizeBankConcatDAG df inputCols labelled bankEntries
         , all (\(v, o) -> not (T.null v) && T.isInfixOf v o) (zip vals outs)
         ]
 
-    -- Augment with per-column typed Number/DateTime formatted components that appear in every output.
+    -- Add typed Number/DateTime components appearing in every output.
     typedComps :: [(Int, Expr T.Text, [T.Text])]
     typedComps = concatMap typedForCol inputCols
     typedForCol nm = case getColumn nm df of
@@ -637,7 +630,7 @@ synthesizeBankConcatDAG df inputCols labelled bankEntries
             Left _ -> []
         Nothing -> []
 
-    -- Deduplicate components by their labelled output tuple, keeping lowest cost.
+    -- Deduplicate components by output tuple, keeping lowest cost.
     comps :: [(Expr T.Text, [T.Text])]
     comps =
         map (\(_, e, vs) -> (e, vs))
@@ -655,7 +648,7 @@ synthesizeBankConcatDAG df inputCols labelled bankEntries
 
     lcp a b = T.pack (map fst (takeWhile (uncurry (==)) (T.zip a b)))
 
-    -- Topological DP ordered by (sum pos, pos) so each DAG state is expanded once.
+    -- Topological DP by (sum pos, pos) so each DAG state expands once.
     finalBest =
         go
             0
@@ -694,7 +687,7 @@ synthesizeBankConcatDAG df inputCols labelled bankEntries
                                         (rem0 : _)
                                             | not (T.null commonC) ->
                                                 let cLen = T.length commonC
-                                                    -- Split at full common prefix and at any position where a bank component can start.
+                                                    -- Split at prefix/bank.
                                                     alignPts =
                                                         S.toList . S.fromList $
                                                             cLen
@@ -726,9 +719,6 @@ synthesizeBankConcatDAG df inputCols labelled bankEntries
                 , M.insert pos' (sc', nP', revEs') bm
                 )
 
-{- | E9: Predictive text splitting by joint delimiter alignment from inputs alone
-(Raza & Gulwani, AAAI 2017 [23]). Produces one tiling per line with concat == line.
--}
 alignSplitLines :: [T.Text] -> [[T.Text]]
 alignSplitLines [] = []
 alignSplitLines ls =
@@ -737,7 +727,7 @@ alignSplitLines ls =
         _ -> snd (L.maximumBy (\a b -> compare (fst a) (fst b)) candidates)
   where
     sample = take 40 ls
-    -- Candidate 1: Single uniform delimiter occurring the exact same count >= 1 on every line.
+    -- Candidate 1: uniform delimiter with same count >= 1 on every line.
     uniformDelimCands =
         [ (scoreTiling tiled + (if d == " " then 0.0 else 0.6), tiled)
         | d <- [", ", ": ", "; ", " - ", ",", "\t", "|", ";", ":", "=", "/", ".", " "]
@@ -747,7 +737,7 @@ alignSplitLines ls =
             [] -> False
         , let tiled = map (splitKeepDelim d) ls
         ]
-    -- Candidate 2: Heterogeneous aligned separator sequence (punctuation + optional spaces, or spaces).
+    -- Candidate 2: aligned separator sequence (punctuation or spaces).
     sepSeqCands =
         concatMap sepCandsFor [True, False]
       where
@@ -768,7 +758,7 @@ alignSplitLines ls =
                             _ -> Nothing
                 punctOnly = filter (\(_, isWs) -> not isWs) commonSeps
              in catMaybes [trySeq commonSeps, trySeq punctOnly]
-    -- Candidate 3: Character-class boundary splits (digits<->alpha, currency<->digits, CamelCase).
+    -- Candidate 3: character-class boundaries (digits/alpha/CamelCase).
     classCands =
         let tryFn fn =
                 let tiled = map fn ls
@@ -782,7 +772,7 @@ alignSplitLines ls =
                 [ tryFn splitCharClasses
                 , tryFn splitCamelCase
                 ]
-    -- Candidate 4: Fixed-width aligned column starts when all lines share the same length.
+    -- Candidate 4: fixed-width column starts on equal-length lines.
     fixedWidthCands =
         let lens = map T.length ls
          in case lens of
@@ -808,8 +798,7 @@ alignSplitLines ls =
     countOcc d t = length (T.splitOn d t) - 1
     splitKeepDelim d t = L.intersperse d (T.splitOn d t)
 
-    -- Extract separator tokens: (exact punct/symbol text or "" for WS, isWhitespaceOnly).
-    -- Keep '-' and '.' attached to adjacent digits (negative signs / decimals).
+    -- Extract separator tokens (punct text or "" for whitespace).
     extractSeps :: Bool -> T.Text -> [(T.Text, Bool)]
     extractSeps keepDotDash t =
         [ if T.all Char.isSpace g then ("", True) else (T.strip g, False)
@@ -824,7 +813,7 @@ alignSplitLines ls =
         groupWithContext = T.groupBy (\a b -> isSepChar a == isSepChar b)
 
     lcsSeps :: (Eq a) => [a] -> [a] -> [a]
-    lcsSeps xs ys = go xs ys
+    lcsSeps = go
       where
         go [] _ = []
         go _ [] = []
