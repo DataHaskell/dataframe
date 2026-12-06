@@ -194,6 +194,7 @@ sketchHoleSpecs = dedup S.empty . collect
     collect (SBinary _ l r) = collect l ++ collect r
     collect (SIf c l r) = collect c ++ collect l ++ collect r
     collect (SNode _ _ kids _) = concat [collect k | SomeSketch k <- kids]
+    dedup :: S.Set T.Text -> [HoleSpec] -> [HoleSpec]
     dedup _ [] = []
     dedup seen (h@(HoleSpec n _) : hs)
         | S.member n seen = dedup seen hs
