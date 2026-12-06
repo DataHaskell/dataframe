@@ -43,6 +43,7 @@ import DataFrame.Typed.Schema (
     AssertPresent,
     SafeLookup,
     SetColumnType,
+    SetColumnTypes,
     Snoc,
     symbolVals,
  )
@@ -106,14 +107,18 @@ safeApply f (TDF df) = fmap unsafeFreeze (D.safeApply f colName df)
   where
     colName = T.pack (symbolVal (Proxy @name))
 
--- | Apply a type-preserving function to several columns at once.
+-- | Map a function over several columns at once, rewriting their element types from @a@ to @b@.
 applyMany ::
-    forall (names :: [Symbol]) a cols.
-    (AllKnownSymbol names, Columnable a, AssertAllColumnsHaveType names a cols) =>
-    (a -> a) ->
+    forall (names :: [Symbol]) a b cols.
+    ( AllKnownSymbol names
+    , Columnable a
+    , Columnable b
+    , AssertAllColumnsHaveType names a cols
+    ) =>
+    (a -> b) ->
     TypedDataFrame cols ->
-    TypedDataFrame cols
-applyMany f (TDF df) = TDF (D.applyMany f (symbolVals @names) df)
+    TypedDataFrame (SetColumnTypes names b cols)
+applyMany f (TDF df) = unsafeFreeze (D.applyMany f (symbolVals @names) df)
 
 -- | Apply a function to a target column on rows passing a condition.
 applyWhere ::

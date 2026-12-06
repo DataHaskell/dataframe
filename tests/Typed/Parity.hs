@@ -157,6 +157,20 @@ applyParity =
                 (DT.thaw (DT.applyMany @'["x"] (+ (1 :: Int)) tdf))
             )
         , TestCase
+            ( let tdf2 = DT.derive @"z" (DT.col @"x" DT..+. DT.lit (10 :: Int)) tdf
+                  df2 = DT.thaw tdf2
+                  res = DT.applyMany @'["x", "z"] (show :: Int -> String) tdf2
+               in do
+                    assertEqual
+                        "applyMany type-change parity"
+                        (D.applyMany (show :: Int -> String) ["x", "z"] df2)
+                        (DT.thaw res)
+                    assertEqual
+                        "applyMany type-change schema"
+                        (["1", "2", "3", "4", "5", "6"], ["11", "12", "13", "14", "15", "16"])
+                        (DT.columnAsList @"x" res, DT.columnAsList @"z" res)
+            )
+        , TestCase
             ( assertEqual
                 "valueCounts"
                 (D.valueCounts (F.text "g") baseDF)

@@ -21,6 +21,7 @@ module DataFrame.Typed.Schema (
     RemoveColumn,
     Impute,
     SetColumnType,
+    SetColumnTypes,
     SubsetSchema,
     ExcludeSchema,
     RenameInSchema,
@@ -131,6 +132,14 @@ type family
         col ': SetColumnTypeGo name b rest allCols
     SetColumnTypeGo name b '[] allCols =
         TypeError (ColumnNotFoundMessage name allCols)
+
+-- | Update the element type of multiple columns in a schema.
+type family
+    SetColumnTypes (names :: [Symbol]) (b :: Type) (cols :: [(Symbol, Type)]) ::
+        [(Symbol, Type)]
+    where
+    SetColumnTypes '[] _ cols = cols
+    SetColumnTypes (n ': ns) b cols = SetColumnTypes ns b (SetColumnType n b cols)
 
 -- | Add type to the end of a list.
 type family Snoc (xs :: [k]) (x :: k) :: [k] where

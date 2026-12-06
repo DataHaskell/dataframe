@@ -86,6 +86,16 @@ fromCsvSingleColumn = TestLabel "fromCsv_single_column" $ TestCase $ do
             assertEqual "rows" 3 (D.nRows df)
             assertEqual "columns" 1 (D.nColumns df)
 
+-- | Issue #242: Double precision must not be lost when importing CSV.
+fromCsvBytesDoublePrecision :: Test
+fromCsvBytesDoublePrecision =
+    TestLabel "fromCsvBytes_double_precision" $ TestCase $ do
+        df <- fromCsvBytes "a\n0.22205470678050226\n"
+        let expected =
+                D.fromColumns
+                    [("a", DI.fromList @Double [0.22205470678050226])]
+        assertEqual "exact Double preserved" expected df
+
 tests :: [Test]
 tests =
     [ fromCsvHappyPath
@@ -94,4 +104,5 @@ tests =
     , fromCsvRoundTrip
     , fromCsvBytesRoundTrip
     , fromCsvSingleColumn
+    , fromCsvBytesDoublePrecision
     ]

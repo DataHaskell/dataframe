@@ -658,9 +658,15 @@ applyDouble ::
 applyDouble = apply @name
 
 applyMany ::
-    forall (names :: [Symbol]) a cols.
-    (AllKnownSymbol names, C.Columnable a, AssertAllColumnsHaveType names a cols) =>
-    (a -> a) -> TypedLazyDataFrame cols -> TypedLazyDataFrame cols
+    forall (names :: [Symbol]) a b cols.
+    ( AllKnownSymbol names
+    , C.Columnable a
+    , C.Columnable b
+    , AssertAllColumnsHaveType names a cols
+    ) =>
+    (a -> b) ->
+    TypedLazyDataFrame cols ->
+    TypedLazyDataFrame (SetColumnTypes names b cols)
 applyMany f (TLD ldf) = TLD (L.applyMany f (symbolVals @names) ldf)
 
 applyWhere ::

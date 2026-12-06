@@ -1,0 +1,397 @@
+{-# LANGUAGE DataKinds #-}
+
+module DataFrame.Typed.Base (
+    -- * Core types and constraints
+    TypedDataFrame,
+    TypedGrouped,
+    These (..),
+    Columnable,
+    Columnable',
+
+    -- * Typed expressions (combinators live in "DataFrame.Typed.Functions")
+    TExpr (..),
+    col,
+    lit,
+    ifThenElse,
+    caseWhen,
+    orElse,
+
+    -- * Same-type comparison operators
+    (.==.),
+    (./=.),
+    (.<.),
+    (.<=.),
+    (.>=.),
+    (.>.),
+
+    -- * Same-type arithmetic operators
+    (.+.),
+    (.-.),
+    (.*.),
+    (./.),
+    (.^^.),
+    (.^.),
+
+    -- * Nullable-aware arithmetic operators
+    (.+),
+    (.-),
+    (.*),
+    (./),
+    (.^^),
+    (.^),
+
+    -- * Nullable-aware comparison operators (three-valued logic)
+    (.==),
+    (./=),
+    (.<),
+    (.<=),
+    (.>=),
+    (.>),
+
+    -- * Logical operators
+    (.&&.),
+    (.||.),
+    (.&&),
+    (.||),
+
+    -- * Typed sort orders
+    TSortOrder (..),
+
+    -- * Freeze / thaw boundary
+    freeze,
+    freezeWithError,
+    freezeOrThrow,
+    thaw,
+    unsafeFreeze,
+    ToDataFrame (..),
+
+    -- * Typed column access
+    columnAsVector,
+    columnAsList,
+    columnAsIntVector,
+    columnAsDoubleVector,
+    columnAsFloatVector,
+    columnAsUnboxedVector,
+    toDoubleMatrix,
+    toFloatMatrix,
+    toIntMatrix,
+
+    -- * Schema-preserving operations
+    filter,
+    filterBy,
+    filterAllJust,
+    filterJust,
+    filterNothing,
+    filterAllNothing,
+    sortBy,
+    topBy,
+    take,
+    takeLast,
+    drop,
+    dropLast,
+    range,
+    cube,
+    distinct,
+    sample,
+    shuffle,
+
+    -- * Schema-modifying operations
+    derive,
+    deriveMany,
+    impute,
+    select,
+    exclude,
+    rename,
+    renameMany,
+    insert,
+    insertColumn,
+    insertVector,
+    cloneColumn,
+    dropColumn,
+    replaceColumn,
+
+    -- * Construction and folds
+    empty,
+    null,
+    fold,
+    (|>),
+
+    -- * Metadata
+    dimensions,
+    nRows,
+    nColumns,
+    columnNames,
+
+    -- * Vertical merge
+    append,
+
+    -- * Set algebra (topos operations)
+    union,
+    intersect,
+    difference,
+    symmetricDifference,
+
+    -- * Joins
+    JoinType (..),
+    join,
+    joinOn,
+    innerJoin,
+    leftJoin,
+    rightJoin,
+    fullOuterJoin,
+
+    -- * GroupBy and Aggregation
+    groupBy,
+    as,
+    aggregate,
+    aggregateUntyped,
+
+    -- * Column transformations
+    apply,
+    applyInt,
+    applyDouble,
+    applyMany,
+    applyWhere,
+    applyAtIndex,
+    safeApply,
+    deriveWithExpr,
+    insertWithDefault,
+    insertVectorWithDefault,
+    insertUnboxedVector,
+    (|||),
+
+    -- * Sampling and splitting
+    randomSplit,
+    kFolds,
+    selectRows,
+    stratifiedSample,
+    stratifiedSplit,
+
+    -- * Frequencies
+    valueCounts,
+    valueProportions,
+
+    -- * Statistics
+    mean,
+    meanMaybe,
+    median,
+    medianMaybe,
+    percentile,
+    genericPercentile,
+    standardDeviation,
+    skewness,
+    variance,
+    interQuartileRange,
+    sum,
+    correlation,
+    frequencies,
+    imputeWith,
+    summarize,
+    describeColumns,
+
+    -- * Record bridge (ADT <-> TypedDataFrame)
+    HasSchema (..),
+    fromRecords,
+    toRecords,
+
+    -- * Display and pure rendering
+    DisplayOptions (..),
+    defaultDisplayOptions,
+    prettyPrint,
+    toMarkdown,
+    toMarkdown',
+    toCsv,
+    toCsv',
+    toSeparated,
+
+    -- * Generics opt-in for schema derivation
+    SchemaOf,
+    SchemaOfRaw,
+    NameCase (..),
+    genericToColumns,
+    genericFromColumns,
+
+    -- * Schema type families (for advanced use)
+    Lookup,
+    SafeLookup,
+    HasName,
+    SubsetSchema,
+    ExcludeSchema,
+    RenameInSchema,
+    RenameManyInSchema,
+    RemoveColumn,
+    Impute,
+    SetColumnType,
+    SetColumnTypes,
+    Append,
+    Reverse,
+    StripAllMaybe,
+    StripMaybeAt,
+    GroupKeyColumns,
+    InnerJoinSchema,
+    LeftJoinSchema,
+    RightJoinSchema,
+    FullOuterJoinSchema,
+    AssertAbsent,
+    AssertAllPresent,
+    AssertPresent,
+    AssertDisjoint,
+    AssertRealColumn,
+    AllColumnsReal,
+    IsRealType,
+
+    -- * Constraints
+    KnownSchema (..),
+    schemaColumnNames,
+    AllKnownSymbol (..),
+) where
+
+import Prelude hiding (drop, filter, null, sum, take)
+
+import DataFrame.Operations.Join (JoinType (..))
+import DataFrame.Typed.Access (
+    columnAsDoubleVector,
+    columnAsFloatVector,
+    columnAsIntVector,
+    columnAsList,
+    columnAsUnboxedVector,
+    columnAsVector,
+    toDoubleMatrix,
+    toFloatMatrix,
+    toIntMatrix,
+ )
+import DataFrame.Typed.Aggregate (
+    aggregate,
+    aggregateUntyped,
+    as,
+    groupBy,
+ )
+import DataFrame.Typed.Apply (
+    apply,
+    applyAtIndex,
+    applyDouble,
+    applyInt,
+    applyMany,
+    applyWhere,
+    deriveWithExpr,
+    insertUnboxedVector,
+    insertVectorWithDefault,
+    insertWithDefault,
+    safeApply,
+    (|||),
+ )
+import DataFrame.Typed.Core
+import DataFrame.Typed.Expr (
+    caseWhen,
+    col,
+    ifThenElse,
+    lit,
+    orElse,
+    (.&&),
+    (.&&.),
+    (.*),
+    (.*.),
+    (.+),
+    (.+.),
+    (.-),
+    (.-.),
+    (./),
+    (./.),
+    (./=),
+    (./=.),
+    (.<),
+    (.<.),
+    (.<=),
+    (.<=.),
+    (.==),
+    (.==.),
+    (.>),
+    (.>.),
+    (.>=),
+    (.>=.),
+    (.^),
+    (.^.),
+    (.^^),
+    (.^^.),
+    (.||),
+    (.||.),
+ )
+import DataFrame.Typed.Join (
+    fullOuterJoin,
+    innerJoin,
+    join,
+    joinOn,
+    leftJoin,
+    rightJoin,
+ )
+import DataFrame.Typed.Operations (
+    append,
+    cloneColumn,
+    columnNames,
+    cube,
+    derive,
+    deriveMany,
+    difference,
+    dimensions,
+    distinct,
+    drop,
+    dropColumn,
+    dropLast,
+    empty,
+    exclude,
+    filter,
+    filterAllJust,
+    filterAllNothing,
+    filterBy,
+    filterJust,
+    filterNothing,
+    fold,
+    impute,
+    insert,
+    insertColumn,
+    insertVector,
+    intersect,
+    nColumns,
+    nRows,
+    null,
+    range,
+    rename,
+    renameMany,
+    replaceColumn,
+    sample,
+    select,
+    shuffle,
+    sortBy,
+    symmetricDifference,
+    take,
+    takeLast,
+    topBy,
+    union,
+    valueCounts,
+    valueProportions,
+ )
+import DataFrame.Typed.Sampling (
+    kFolds,
+    randomSplit,
+    selectRows,
+    stratifiedSample,
+    stratifiedSplit,
+ )
+import DataFrame.Typed.Statistics (
+    correlation,
+    describeColumns,
+    frequencies,
+    genericPercentile,
+    imputeWith,
+    interQuartileRange,
+    mean,
+    meanMaybe,
+    median,
+    medianMaybe,
+    percentile,
+    skewness,
+    standardDeviation,
+    sum,
+    summarize,
+    variance,
+ )

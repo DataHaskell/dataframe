@@ -53,6 +53,7 @@ library
                         DataFrame.Typed.Access
                         DataFrame.Typed.Aggregate
                         DataFrame.Typed.Apply
+                        DataFrame.Typed.Base
                         DataFrame.Typed.Expr
                         DataFrame.Typed.Expr.Extra
                         DataFrame.Typed.Functions
