@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -26,8 +27,10 @@ module DataFrame.Typed.TH.Records (
 ) where
 
 import Control.Monad (when)
+import Data.Data (Data, cast, gmapQ, gmapT)
 import qualified Data.List as L
 import qualified Data.Map as M
+import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import qualified Data.Vector as VB
 
@@ -126,14 +129,18 @@ deriveSchemaFromType = deriveSchemaFromTypeWith defaultSchemaOptions
 deriveSchemaFromTypeWith :: SchemaOptions -> Name -> DecsQ
 deriveSchemaFromTypeWith opts tyName = do
     info <- reify tyName
-    (conName, vbts) <- extractRecord tyName info
+    (rawTvbs, conName, vbts) <- extractRecord tyName info
     when (Prelude.null vbts) $
         fail $
             "deriveSchemaFromType: record "
                 ++ show tyName
                 ++ " has no fields"
-    let fields =
-            [ (nameTransform opts (nameBase fName), fName, ty)
+    let origTyVarNames = map tyVarBndrName rawTvbs
+        tyVarNames = map (mkName . nameBase) origTyVarNames
+        tyVarEnv = zip origTyVarNames tyVarNames
+        tvbs = map (renameTyVarBndr tyVarEnv) rawTvbs
+        fields =
+            [ (nameTransform opts (nameBase fName), fName, substTypeVars tyVarEnv ty)
             | (fName, _bang, ty) <- vbts
             ]
         colNames = [c | (c, _, _) <- fields]
@@ -156,17 +163,53 @@ deriveSchemaFromTypeWith opts tyName = do
                 (\t acc -> PromotedConsT `AppT` t `AppT` acc)
                 PromotedNilT
                 columnTypes
-        synDec = TySynD synName [] schemaType
+        synDec = TySynD synName tvbs schemaType
     if generateInstance opts
         then do
-            inst <- mkHasSchemaInstance tyName schemaType conName fields
+            inst <- mkHasSchemaInstance tyName tyVarNames synName conName fields
             pure [synDec, inst]
         else pure [synDec]
 
-extractRecord :: Name -> Info -> Q (Name, [VarBangType])
+#if MIN_VERSION_template_haskell(2,21,0)
+type DataTyVarBndr = TyVarBndr BndrVis
+#else
+type DataTyVarBndr = TyVarBndr ()
+#endif
+
+tyVarBndrName :: TyVarBndr flag -> Name
+tyVarBndrName (PlainTV n _) = n
+tyVarBndrName (KindedTV n _ _) = n
+
+renameTyVarBndr :: [(Name, Name)] -> TyVarBndr flag -> TyVarBndr flag
+renameTyVarBndr env (PlainTV n flag) =
+    PlainTV (fromMaybe n (lookup n env)) flag
+renameTyVarBndr env (KindedTV n flag k) =
+    KindedTV (fromMaybe n (lookup n env)) flag (substTypeVars env k)
+
+substTypeVars :: [(Name, Name)] -> Type -> Type
+substTypeVars [] = id
+substTypeVars env = go
+  where
+    go :: (Data a) => a -> a
+    go x = case cast x :: Maybe Type of
+        Just (VarT n) -> case lookup n env of
+            Just n' -> fromMaybe x (cast (VarT n'))
+            Nothing -> x
+        _ -> gmapT go x
+
+typeMentionsAny :: [Name] -> Type -> Bool
+typeMentionsAny [] _ = False
+typeMentionsAny vars t = go t
+  where
+    go :: (Data a) => a -> Bool
+    go x = case cast x :: Maybe Type of
+        Just (VarT n) -> n `elem` vars
+        _ -> or (gmapQ go x)
+
+extractRecord :: Name -> Info -> Q ([DataTyVarBndr], Name, [VarBangType])
 extractRecord _ (TyConI dec) = case dec of
-    DataD _ _ _ _ [RecC conName fs] _ -> pure (conName, fs)
-    NewtypeD _ _ _ _ (RecC conName fs) _ -> pure (conName, fs)
+    DataD _ _ tvbs _ [RecC conName fs] _ -> pure (tvbs, conName, fs)
+    NewtypeD _ _ tvbs _ (RecC conName fs) _ -> pure (tvbs, conName, fs)
     DataD _ name _ _ _ _ ->
         fail $
             "deriveSchemaFromType: "
@@ -185,18 +228,27 @@ extractRecord tyName _ =
         "deriveSchemaFromType: " ++ show tyName ++ " is not a data/newtype declaration"
 
 mkHasSchemaInstance ::
-    Name -> Type -> Name -> [(String, Name, Type)] -> Q Dec
-mkHasSchemaInstance tyName schemaType conName fields = do
+    Name -> [Name] -> Name -> Name -> [(String, Name, Type)] -> Q Dec
+mkHasSchemaInstance tyName tyVarNames synName conName fields = do
     toClause <- mkToColumnsClause fields
     fromClause <- mkFromColumnsClause conName fields
-    let instType = ConT ''HasSchema `AppT` ConT tyName
+    let appliedType = foldl (\acc n -> AppT acc (VarT n)) (ConT tyName) tyVarNames
+        appliedSyn = foldl (\acc n -> AppT acc (VarT n)) (ConT synName) tyVarNames
+        polyFieldTys =
+            L.nub
+                [ ty
+                | (_, _, ty) <- fields
+                , typeMentionsAny tyVarNames ty
+                ]
+        cxt = [ConT ''C.Columnable `AppT` ty | ty <- polyFieldTys]
+        instType = ConT ''HasSchema `AppT` appliedType
         schemaInst =
             TySynInstD
-                (TySynEqn Nothing (ConT ''Schema `AppT` ConT tyName) schemaType)
+                (TySynEqn Nothing (ConT ''Schema `AppT` appliedType) appliedSyn)
     pure $
         InstanceD
             Nothing
-            []
+            cxt
             instType
             [ schemaInst
             , FunD 'recordsToColumns [toClause]
@@ -225,14 +277,11 @@ mkFromColumnsClause conName fields = do
     iN <- newName "i"
     nN <- newName "n"
     vNames <- mapM (\k -> newName ("v" ++ show (k :: Int))) [0 .. length fields - 1]
-    let mkBind v (colName, _, ty) =
+    let mkBind v (colName, _, _ty) =
             let nameE = AppE (VarE 'T.pack) (LitE (StringL colName))
                 callE =
                     AppE
-                        ( AppE
-                            (AppTypeE (VarE 'requireColumn) ty)
-                            nameE
-                        )
+                        (AppE (VarE 'requireColumn) nameE)
                         (VarE df)
              in BindS (VarP v) callE
         binds = zipWith mkBind vNames fields

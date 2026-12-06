@@ -100,6 +100,46 @@ data Wide = Wide
 $(DT.deriveSchemaFromType ''Wide)
 $(D.deriveSchemaValues ''Wide)
 
+-- Polymorphic record with a single type parameter.
+data Box a = Box
+    { boxValue :: a
+    , boxLabel :: T.Text
+    }
+    deriving (Show, Eq)
+
+$(DT.deriveSchemaFromType ''Box)
+
+-- Polymorphic record whose field wraps the type variable in a type constructor,
+-- matching the HDToken / HDTokenContent pattern.
+data Token a = Token
+    { token :: Maybe a
+    , global :: Bool
+    }
+    deriving (Show, Eq)
+
+$( DT.deriveSchemaFromTypeWith
+    DT.defaultSchemaOptions{DT.nameTransform = id}
+    ''Token
+ )
+
+-- Multi-parameter polymorphic record + duplicate polymorphic field types.
+data Pair a b = Pair
+    { pairLeft :: a
+    , pairRight :: a
+    , pairMeta :: b
+    }
+    deriving (Show, Eq)
+
+$(DT.deriveSchemaFromType ''Pair)
+
+-- Polymorphic newtype record.
+newtype Wrapped a = Wrapped
+    { unwrapped :: a
+    }
+    deriving (Show, Eq)
+
+$(DT.deriveSchemaFromType ''Wrapped)
+
 -- Generics opt-in: derive the schema via Generic, not TH.
 data Foo = Foo
     { fooId :: Int64
@@ -431,6 +471,54 @@ deriveSchemaValuesFromParquetAccessors = TestCase $ do
         (D.columnAsList (D.text "date_string_col") df)
         (D.columnAsList alltypesDateStringCol df)
 
+polyBoxRoundTrip :: Test
+polyBoxRoundTrip = TestCase $ do
+    let intBoxes = [Box (1 :: Int) "a", Box 2 "b"]
+        dfInt :: DT.TypedDataFrame (BoxSchema Int)
+        dfInt = DT.fromRecords intBoxes
+    case DT.toRecords dfInt of
+        Left e -> assertFailure (T.unpack e)
+        Right ys -> assertEqual "polymorphic Box Int round-trip" intBoxes ys
+    let txtBoxes = [Box ("x" :: T.Text) "a", Box "y" "b"]
+        dfTxt :: DT.TypedDataFrame (BoxSchema T.Text)
+        dfTxt = DT.fromRecords txtBoxes
+    case DT.toRecords dfTxt of
+        Left e -> assertFailure (T.unpack e)
+        Right ys -> assertEqual "polymorphic Box Text round-trip" txtBoxes ys
+
+polyNestedFieldRoundTrip :: Test
+polyNestedFieldRoundTrip = TestCase $ do
+    let toks = [Token (Just (10 :: Int)) True, Token Nothing False]
+        df :: DT.TypedDataFrame (TokenSchema Int)
+        df = DT.fromRecords toks
+    case DT.toRecords df of
+        Left e -> assertFailure (T.unpack e)
+        Right ys -> assertEqual "polymorphic nested field round-trip" toks ys
+    -- Verify SetColumnType works on the parameterized schema synonym (HDToken pattern).
+    let dfOverridden :: DT.TypedDataFrame (DT.SetColumnType "token" (Maybe Int) (TokenSchema ()))
+        dfOverridden = DT.fromRecords toks
+    case DT.toRecords dfOverridden of
+        Left e -> assertFailure (T.unpack e)
+        Right ys -> assertEqual "SetColumnType on polymorphic schema round-trip" toks ys
+
+polyMultiParamRoundTrip :: Test
+polyMultiParamRoundTrip = TestCase $ do
+    let pairs = [Pair (1 :: Int) 2 ("ok" :: T.Text), Pair 3 4 "done"]
+        df :: DT.TypedDataFrame (PairSchema Int T.Text)
+        df = DT.fromRecords pairs
+    case DT.toRecords df of
+        Left e -> assertFailure (T.unpack e)
+        Right ys -> assertEqual "polymorphic Pair round-trip" pairs ys
+
+polyNewtypeRoundTrip :: Test
+polyNewtypeRoundTrip = TestCase $ do
+    let xs = [Wrapped (1.5 :: Double), Wrapped 2.5]
+        df :: DT.TypedDataFrame (WrappedSchema Double)
+        df = DT.fromRecords xs
+    case DT.toRecords df of
+        Left e -> assertFailure (T.unpack e)
+        Right ys -> assertEqual "polymorphic newtype round-trip" xs ys
+
 tests :: [Test]
 tests =
     [ TestLabel "basicTypedRoundTrip" basicTypedRoundTrip
@@ -459,4 +547,8 @@ tests =
     , TestLabel
         "deriveSchemaValuesFromParquetAccessors"
         deriveSchemaValuesFromParquetAccessors
+    , TestLabel "polyBoxRoundTrip" polyBoxRoundTrip
+    , TestLabel "polyNestedFieldRoundTrip" polyNestedFieldRoundTrip
+    , TestLabel "polyMultiParamRoundTrip" polyMultiParamRoundTrip
+    , TestLabel "polyNewtypeRoundTrip" polyNewtypeRoundTrip
     ]
