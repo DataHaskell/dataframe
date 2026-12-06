@@ -770,8 +770,10 @@ letters = liftBuiltin ULetters (T.filter Char.isAlpha) Nothing
 charShape :: Expr T.Text -> Expr T.Text
 charShape = liftBuiltin UCharShape shapeOf Nothing
   where
-    shapeOf = T.pack . foldr (once . classOf) [] . T.unpack
-    once c rest = if take 1 rest == [c] then rest else c : rest
+    shapeOf = T.pack . foldr addClass [] . T.unpack
+    addClass c rest =
+        let cl = classOf c
+         in if take 1 rest == [cl] then rest else cl : rest
     classOf c
         | Char.isAlpha c = 'a'
         | Char.isDigit c = '9'

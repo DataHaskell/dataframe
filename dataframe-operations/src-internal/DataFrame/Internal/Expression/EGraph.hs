@@ -1277,6 +1277,7 @@ reifyPrim _ tr pid = case pid of
          in T.take (e' - s') (T.drop s' t)
     elemReps :: [ColDict]
     elemReps = M.elems baseColDicts
+    matchFilter :: SomeTypeRep -> Maybe AnyExpr
     matchFilter target =
         L.foldr
             ( \(ColDict (_ :: TypeRep a)) acc ->
@@ -1287,6 +1288,7 @@ reifyPrim _ tr pid = case pid of
             )
             Nothing
             elemReps
+    matchMap :: SomeTypeRep -> Maybe AnyExpr
     matchMap target =
         L.foldr
             ( \(ColDict (_ :: TypeRep a), ColDict (_ :: TypeRep b)) acc ->
@@ -1297,6 +1299,7 @@ reifyPrim _ tr pid = case pid of
             )
             Nothing
             [(a, b) | a <- elemReps, b <- elemReps]
+    matchFoldl :: SomeTypeRep -> Maybe AnyExpr
     matchFoldl target =
         L.foldr
             ( \(ColDict (_ :: TypeRep a), ColDict (_ :: TypeRep b)) acc ->
@@ -1307,6 +1310,7 @@ reifyPrim _ tr pid = case pid of
             )
             Nothing
             [(a, b) | a <- elemReps, b <- elemReps]
+    matchFoldr :: SomeTypeRep -> Maybe AnyExpr
     matchFoldr target =
         L.foldr
             ( \(ColDict (_ :: TypeRep a), ColDict (_ :: TypeRep b)) acc ->
@@ -1377,8 +1381,10 @@ foldUnOp _ op lv = case (op, lv) of
         T.concat
             . map (\r -> if T.any Char.isSpace r then " " else r)
             . T.groupBy (\x y -> Char.isSpace x == Char.isSpace y)
-    charShapeText = T.pack . foldr (once . classOf) [] . T.unpack
-    once c rest = if take 1 rest == [c] then rest else c : rest
+    charShapeText = T.pack . foldr addClass [] . T.unpack
+    addClass c rest =
+        let cl = classOf c
+         in if take 1 rest == [cl] then rest else cl : rest
     classOf c
         | Char.isAlpha c = 'a'
         | Char.isDigit c = '9'
