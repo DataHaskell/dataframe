@@ -139,7 +139,7 @@ sampledSearchStaysParsimonious = TestCase $ do
 -- | Chipotle: three labelled prices give a program right on all 4,622 rows.
 chipotlePrices :: Test
 chipotlePrices = TestCase $ do
-    chipotle <- D.readTsv "data/chipotle.tsv"
+    chipotle <- D.readTsv "tests/data/chipotle.tsv"
     let labelled =
             D.fromColumns
                 [ ("item_price", D.fromList ["$2.39 ", "$3.39 ", "$16.98 " :: T.Text])
@@ -213,7 +213,7 @@ titanicHonorific = TestCase $ do
 -- | Housing: auditing a plausible rule returns the rows that break it.
 housingAudit :: Test
 housingAudit = TestCase $ do
-    housing <- D.readCsv "data/housing.csv"
+    housing <- D.readCsv "tests/data/housing.csv"
     let rule (_ :: D.Expr Bool) =
             D.col @Double "population" D..>=. D.col @Double "households"
         spec = checkedOn (Rows housing) (satisfying rule)
@@ -228,7 +228,7 @@ housingAudit = TestCase $ do
 -- | Housing: every discovered invariant holds on every row.
 housingInvariants :: Test
 housingInvariants = TestCase $ do
-    housing <- D.readCsv "data/housing.csv"
+    housing <- D.readCsv "tests/data/housing.csv"
     let cols = D.select ["total_rooms", "households", "population"] housing
         laws = discoverInvariants defaultSynthesisConfig (comparisons @Double) cols
         holds :: D.Expr Bool -> Bool
@@ -239,7 +239,7 @@ housingInvariants = TestCase $ do
 -- | Employees: department then salary, inferred from five row preferences.
 employeeSortKey :: Test
 employeeSortKey = TestCase $ do
-    employees <- D.readCsv "data/employees.csv"
+    employees <- D.readCsv "tests/data/employees.csv"
     let prefs = [(5, 0), (0, 2), (2, 3), (3, 4), (4, 1)]
     c <-
         solved
