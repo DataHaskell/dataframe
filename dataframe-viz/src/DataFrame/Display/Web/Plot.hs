@@ -185,9 +185,16 @@ histogram spec df = do
     let values = extractNumericColumn spec.x df
         (lo, hi) = if null values then (0, 1) else (minimum values, maximum values)
         binWidth = (hi - lo) / fromIntegral spec.bins
-        binStarts = [lo + fromIntegral i * binWidth | i <- [0 .. spec.bins - 1]]
-        countBin b = length [v | v <- values, v >= b && v < b + binWidth]
-        counts = map (fromIntegral . countBin) binStarts
+        -- Correctly rounded starts, so a value on a boundary opens its bin.
+        exactWidth = (toRational hi - toRational lo) / fromIntegral spec.bins
+        binStarts =
+            [ fromRational (toRational lo + fromIntegral i * exactWidth)
+            | i <- [0 .. spec.bins - 1]
+            ]
+        -- A bin's count: values at or above its start minus the next bin's.
+        atOrAbove = [length (filter (>= b) values) | b <- binStarts]
+        counts =
+            map fromIntegral (zipWith (-) atOrAbove (drop 1 atOrAbove ++ [0]))
         precision = max 0 $ ceiling (negate $ logBase 10 (max 1e-12 binWidth))
         binLabels =
             [T.pack (showFFloat (Just precision) b "") | b <- binStarts]

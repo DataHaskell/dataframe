@@ -6,17 +6,31 @@
 {-# LANGUAGE TypeApplications #-}
 
 -- | Tests for the Vega-Lite plotting backend, including typed parity.
-module Plotting (tests) where
+module Plotting (tests, props) where
 
-import Data.Aeson (Value (Array, Null, Object, String), toJSON)
+import Data.Aeson (Value (Array, Null, Number, Object, String), decode, toJSON)
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
+import qualified Data.ByteString.Lazy as BL
 import Data.Function ((&))
 import qualified Data.List as L
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
 import Test.HUnit
+import Test.QuickCheck (
+    Gen,
+    Property,
+    arbitrary,
+    choose,
+    forAll,
+    ioProperty,
+    listOf1,
+    oneof,
+    suchThat,
+    (===),
+ )
 
 import qualified DataFrame as D
 import DataFrame.Functions (col)
@@ -54,6 +68,24 @@ dataValues :: Value -> V.Vector Value
 dataValues spec = case jpath ["data", "values"] spec of
     Just (Array xs) -> xs
     _ -> V.empty
+
+-- | The Vega-Lite spec in the HTML of a "DataFrame.Display.Web.Plot" function.
+htmlSpec :: String -> Value
+htmlSpec html =
+    let call = snd (T.breakOn "vegaEmbed(" (T.pack html))
+        json = fst (T.breakOn ");" (T.drop 3 (snd (T.breakOn "', " call))))
+     in fromMaybe Null (decode (BL.fromStrict (TE.encodeUtf8 json)))
+
+histogramCounts :: String -> [Value]
+histogramCounts html = map count (V.toList (dataValues (htmlSpec html)))
+  where
+    count row = fromMaybe Null (lookupKey "count" row)
+
+histogramOf :: Int -> [Double] -> IO [Value]
+histogramOf b vs = histogramCounts <$> P.histogram spec frame
+  where
+    spec = (P.mkHistogram "v"){P.bins = b}
+    frame = D.fromColumns [("v", D.fromList vs)]
 
 fieldTypeInference :: Test
 fieldTypeInference = TestCase $ do
@@ -209,6 +241,61 @@ lineFitsAxesByDefault = TestCase $ do
         "line axes fit the data by default"
         ("\"zero\":false" `L.isInfixOf` html)
 
+histogramBins :: Test
+histogramBins = TestCase $ do
+    html <- P.histogram (P.mkHistogram "a") numFrame
+    assertEqual
+        "1, 2, 3 and 4 land in bins 0, 10, 20 and the last one"
+        [ Number (if i `elem` [0, 10, 20, 29] then 1 else 0)
+        | i <- [0 .. 29 :: Int]
+        ]
+        (histogramCounts html)
+    let equal = D.fromColumns [("c", D.fromList ([5.0, 5.0, 5.0] :: [Double]))]
+    equalHtml <- P.histogram (P.mkHistogram "c") equal
+    assertEqual
+        "a column of equal values is counted"
+        3
+        (sum [n | Number n <- histogramCounts equalHtml])
+    let tenths = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+        tenthsFrame = D.fromColumns [("t", D.fromList (tenths :: [Double]))]
+    tenthsHtml <- P.histogram ((P.mkHistogram "t"){P.bins = 10}) tenthsFrame
+    assertEqual
+        "a value on a boundary goes in the bin starting there"
+        (map Number (replicate 9 1 ++ [2]))
+        (histogramCounts tenthsHtml)
+
+-- | Every finite value is counted once, whatever the data and bin count.
+prop_histogramCountsEveryValue :: Property
+prop_histogramCountsEveryValue =
+    forAll (choose (1, 60)) $ \b ->
+        forAll (listOf1 value) $ \vs -> ioProperty $ do
+            counts <- histogramOf b vs
+            pure $
+                (length counts, sum [n | Number n <- counts])
+                    === (b, fromIntegral (length vs))
+  where
+    -- Arbitrary doubles, and decimals with two places as in a CSV file.
+    value =
+        oneof [arbitrary, (/ 100) . fromInteger <$> arbitrary]
+            `suchThat` (\x -> not (isNaN x || isInfinite x))
+
+-- | Each boundary value starts a bin; the maximum joins the last one.
+prop_histogramBoundariesStartBins :: Property
+prop_histogramBoundariesStartBins =
+    forAll ends $ \(lo, width) ->
+        forAll (choose (1, 60)) $ \b -> ioProperty $ do
+            let boundary :: Int -> Double
+                boundary i =
+                    fromRational (lo + width * fromIntegral i / fromIntegral b)
+            counts <- histogramOf b (map boundary [0 .. b])
+            pure (counts === map Number (replicate (b - 1) 1 ++ [2]))
+  where
+    ends :: Gen (Rational, Rational)
+    ends =
+        (,) . fromInteger
+            <$> choose (-1000000, 1000000)
+            <*> (fromInteger <$> choose (1, 1000000))
+
 typedParity :: Test
 typedParity = TestCase $ do
     let tdf =
@@ -263,5 +350,12 @@ tests =
     , TestLabel "Plotting.includeZeroMergesWithLog" includeZeroMergesWithLog
     , TestLabel "Plotting.scatterFitsAxesByDefault" scatterFitsAxesByDefault
     , TestLabel "Plotting.lineFitsAxesByDefault" lineFitsAxesByDefault
+    , TestLabel "Plotting.histogramBins" histogramBins
     , TestLabel "Plotting.typedParity" typedParity
+    ]
+
+props :: [Property]
+props =
+    [ prop_histogramCountsEveryValue
+    , prop_histogramBoundariesStartBins
     ]
