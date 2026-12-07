@@ -45,9 +45,13 @@ module DataFrame.Display.Web.Chart (
     box,
 ) where
 
-import Data.Aeson (Value)
+import Data.Aeson (Value, encode)
+import Data.Bits (xor)
+import qualified Data.ByteString.Lazy as BL
 import Data.Function ((&))
 import qualified Data.Text as T
+import Data.Word (Word64)
+import Numeric (showHex)
 
 import DataFrame.Display.Internal.Common (Agg (..))
 import DataFrame.Display.Internal.VegaLite (
@@ -198,7 +202,22 @@ toVegaSpec c = specToValue (allFields c) (toVLSpec c)
 
 -- | A self-contained HTML snippet embedding the chart.
 toHtml :: Chart -> String
-toHtml c = T.unpack (specHtml "vis" (allFields c) (toVLSpec c))
+toHtml c = T.unpack (specHtml (elementId c) (allFields c) (toVLSpec c))
+
+-- | An id hashed from the spec, so each chart on a page gets its own element.
+elementId :: Chart -> T.Text
+elementId =
+    T.pack . ("chart_" <>) . hex64 . fnv1a64 . encode . toVegaSpec
+
+fnv1a64 :: BL.ByteString -> Word64
+fnv1a64 = BL.foldl' step 0xcbf29ce484222325
+  where
+    step h b = (h `xor` fromIntegral b) * 0x100000001b3
+
+hex64 :: Word64 -> String
+hex64 n = replicate (16 - length hex) '0' <> hex
+  where
+    hex = showHex n ""
 
 -- | Render the chart to a temp file and open it in the default browser.
 showChart :: Chart -> IO ()
