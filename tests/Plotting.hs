@@ -92,6 +92,15 @@ legacyBoxIsBoxplot = TestCase $ do
         "legacy box HTML no longer claims 'showing medians'"
         (not ("showing medians" `L.isInfixOf` html))
 
+plotLoadsVegaInOneScript :: Test
+plotLoadsVegaInOneScript = TestCase $ do
+    html <- P.bar (P.mkBar "g") mixedFrame
+    assertEqual
+        "one script, no <script src> tags that notebooks may run out of order"
+        1
+        (length (T.breakOnAll "<script" (T.pack html)))
+    assertBool "the script draws the chart" ("vegaEmbed('#" `L.isInfixOf` html)
+
 nanBecomesNull :: Test
 nanBecomesNull = TestCase $ do
     let df = D.fromColumns [("a", D.fromList ([0 / 0, 1.0] :: [Double]))]
@@ -254,6 +263,7 @@ tests =
     [ TestLabel "Plotting.fieldTypeInference" fieldTypeInference
     , TestLabel "Plotting.boxIsBoxplot" boxIsBoxplot
     , TestLabel "Plotting.legacyBoxIsBoxplot" legacyBoxIsBoxplot
+    , TestLabel "Plotting.plotLoadsVegaInOneScript" plotLoadsVegaInOneScript
     , TestLabel "Plotting.nanBecomesNull" nanBecomesNull
     , TestLabel "Plotting.nullableBecomesNull" nullableBecomesNull
     , TestLabel "Plotting.escapingSafe" escapingSafe

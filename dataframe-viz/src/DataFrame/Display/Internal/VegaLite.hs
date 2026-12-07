@@ -344,7 +344,7 @@ inlineRows fields =
         row i = object [K.fromText nm .= fromMaybe Null (vs V.!? i) | (nm, vs) <- vecs]
      in toJSON [row i | i <- [0 .. n - 1]]
 
--- | Render a spec to a self-contained HTML snippet with inlined data.
+-- | A div and one script that loads Vega in order, then draws the chart.
 specHtml :: T.Text -> [ResolvedField] -> VLSpec -> T.Text
 specHtml chartId fields spec =
     let specJson = TL.toStrict (encodeToLazyText (specToValue fields spec))
@@ -352,15 +352,64 @@ specHtml chartId fields spec =
             [ "<div id=\""
             , chartId
             , "\"></div>\n"
-            , "<script src=\"https://cdn.jsdelivr.net/npm/vega@5\"></script>\n"
-            , "<script src=\"https://cdn.jsdelivr.net/npm/vega-lite@5\"></script>\n"
-            , "<script src=\"https://cdn.jsdelivr.net/npm/vega-embed@6\"></script>\n"
-            , "<script>vegaEmbed('#"
+            , "<script>\n"
+            , "(function () {\n"
+            , "  function draw(vegaEmbed) {\n"
+            , "    vegaEmbed('#"
             , chartId
             , "', "
             , specJson
-            , ");</script>\n"
+            , ");\n"
+            , "  }\n"
+            , vegaLoader
+            , "})();\n"
+            , "</script>\n"
             ]
+
+-- | Loads vega, vega-lite and vega-embed once per page, then calls @draw@.
+vegaLoader :: T.Text
+vegaLoader = T.unlines (vegaUrls <> loadViaRequireJs <> loadInOrder)
+
+vegaUrls :: [T.Text]
+vegaUrls =
+    [ "  var urls = {"
+    , "    'vega': 'https://cdn.jsdelivr.net/npm/vega@5',"
+    , "    'vega-lite': 'https://cdn.jsdelivr.net/npm/vega-lite@5',"
+    , "    'vega-embed': 'https://cdn.jsdelivr.net/npm/vega-embed@6'"
+    , "  };"
+    ]
+
+-- | The classic Notebook has RequireJS, which the libraries register with.
+loadViaRequireJs :: [T.Text]
+loadViaRequireJs =
+    [ "  if (typeof define === 'function' && define.amd) {"
+    , "    var paths = {};"
+    , "    for (var name in urls) { paths[name] = urls[name] + '?noext'; }"
+    , "    requirejs.config({ paths: paths });"
+    , "    require(['vega-embed'], draw);"
+    , "    return;"
+    , "  }"
+    ]
+
+-- | Otherwise one script tag after another, shared by all charts on a page.
+loadInOrder :: [T.Text]
+loadInOrder =
+    [ "  function load(url) {"
+    , "    return new Promise(function (resolve, reject) {"
+    , "      var script = document.createElement('script');"
+    , "      script.src = url;"
+    , "      script.onload = resolve;"
+    , "      script.onerror = reject;"
+    , "      document.head.appendChild(script);"
+    , "    });"
+    , "  }"
+    , "  window.dataframeVizVega = window.dataframeVizVega ||"
+    , "    load(urls['vega'])"
+    , "      .then(function () { return load(urls['vega-lite']); })"
+    , "      .then(function () { return load(urls['vega-embed']); })"
+    , "      .then(function () { return window.vegaEmbed; });"
+    , "  window.dataframeVizVega.then(draw);"
+    ]
 
 -- | Warn on stderr when a large number of rows is being inlined.
 rowCountWarning :: [ResolvedField] -> IO ()
