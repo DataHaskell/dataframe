@@ -8,6 +8,7 @@ module Synthesis.Strings (tests) where
 import qualified Data.Text as T
 import Test.HUnit
 
+import Data.Char (isDigit)
 import DataFrame.Internal.Column (Columnable)
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.DataFrame (fromColumns)
