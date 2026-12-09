@@ -4,6 +4,7 @@
 module Operations.Window where
 
 import qualified Data.Text as T
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Internal.Column as DI
@@ -17,13 +18,10 @@ import Test.HUnit
 purchases :: D.DataFrame
 purchases =
     D.fromColumns
-        [
-            ( "country"
-            , DI.fromList
-                (["US", "US", "US", "UK", "UK", "UK", "France", "France", "France"] :: [T.Text])
-            )
-        , ("amount", DI.fromList ([100, 200, 5000, 50, 60, 800, 30, 40, 35] :: [Double]))
-        , ("discount", DI.fromList ([5, 10, 0, 2, 3, 0, 1, 2, 1] :: [Double]))
+        [ "country"
+            =: (["US", "US", "US", "UK", "UK", "UK", "France", "France", "France"] :: [T.Text])
+        , "amount" =: ([100, 200, 5000, 50, 60, 800, 30, 40, 35] :: [Double])
+        , "discount" =: ([5, 10, 0, 2, 3, 0, 1, 2, 1] :: [Double])
         ]
 
 globalFilterTest :: Test
@@ -58,12 +56,10 @@ overMedianFilterTest =
             & D.sortBy [D.Asc (F.text "country"), D.Asc (F.double "amount")]
     expected =
         D.fromColumns
-            [
-                ( "country"
-                , DI.fromList (["France", "France", "France", "UK", "UK", "US", "US"] :: [T.Text])
-                )
-            , ("amount", DI.fromList ([30, 35, 40, 50, 60, 100, 200] :: [Double]))
-            , ("discount", DI.fromList ([1, 1, 2, 2, 3, 5, 10] :: [Double]))
+            [ "country"
+                =: (["France", "France", "France", "UK", "UK", "US", "US"] :: [T.Text])
+            , "amount" =: ([30, 35, 40, 50, 60, 100, 200] :: [Double])
+            , "discount" =: ([1, 1, 2, 2, 3, 5, 10] :: [Double])
             ]
 
 globalVsOverDifferentResults :: Test
@@ -100,8 +96,8 @@ overMeanDeriveTest =
   where
     simpleData =
         D.fromColumns
-            [ ("group", DI.fromList (["A", "A", "B", "B", "B"] :: [T.Text]))
-            , ("value", DI.fromList ([10, 20, 30, 60, 90] :: [Double]))
+            [ "group" =: (["A", "A", "B", "B", "B"] :: [T.Text])
+            , "value" =: ([10, 20, 30, 60, 90] :: [Double])
             ]
     result =
         simpleData
@@ -124,8 +120,8 @@ overSumTest =
   where
     simpleData =
         D.fromColumns
-            [ ("group", DI.fromList (["X", "X", "Y", "Y"] :: [T.Text]))
-            , ("value", DI.fromList ([10, 20, 100, 200] :: [Int]))
+            [ "group" =: (["X", "X", "Y", "Y"] :: [T.Text])
+            , "value" =: ([10, 20, 100, 200] :: [Int])
             ]
     result =
         simpleData
@@ -147,8 +143,8 @@ overCountTest =
   where
     simpleData =
         D.fromColumns
-            [ ("group", DI.fromList (["A", "A", "A", "B", "B"] :: [T.Text]))
-            , ("value", DI.fromList ([1, 2, 3, 4, 5] :: [Int]))
+            [ "group" =: (["A", "A", "A", "B", "B"] :: [T.Text])
+            , "value" =: ([1, 2, 3, 4, 5] :: [Int])
             ]
     result =
         simpleData
@@ -170,8 +166,8 @@ mixedGlobalAndOverTest =
   where
     simpleData =
         D.fromColumns
-            [ ("group", DI.fromList (["A", "A", "B", "B"] :: [T.Text]))
-            , ("value", DI.fromList ([10.0, 20.0, 100.0, 200.0] :: [Double]))
+            [ "group" =: (["A", "A", "B", "B"] :: [T.Text])
+            , "value" =: ([10.0, 20.0, 100.0, 200.0] :: [Double])
             ]
     result =
         simpleData
@@ -205,8 +201,8 @@ blogPostExampleGlobal =
     -- Global median 60 and threshold 600 remove 5000 and 800.
     expected =
         D.fromColumns
-            [ ("country", DI.fromList (["France", "UK", "US"] :: [T.Text]))
-            , ("total", DI.fromList ([101, 105, 285] :: [Double]))
+            [ "country" =: (["France", "UK", "US"] :: [T.Text])
+            , "total" =: ([101, 105, 285] :: [Double])
             ]
 
 blogPostExampleOver :: Test
@@ -228,8 +224,8 @@ blogPostExampleOver =
             & D.sortBy [D.Asc (F.text "country")]
     expected =
         D.fromColumns
-            [ ("country", DI.fromList (["France", "UK", "US"] :: [T.Text]))
-            , ("total", DI.fromList ([101, 105, 285] :: [Double]))
+            [ "country" =: (["France", "UK", "US"] :: [T.Text])
+            , "total" =: ([101, 105, 285] :: [Double])
             ]
 
 tests :: [Test]

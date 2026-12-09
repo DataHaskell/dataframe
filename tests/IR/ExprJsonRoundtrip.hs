@@ -12,11 +12,11 @@ import Data.Either (fromRight, isLeft)
 import Test.HUnit
 
 import qualified Data.Vector.Unboxed as VU
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Expression.Operators (ifThenElse, (.>.))
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (Columnable, TypedColumn (..), toVector)
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (Expr, SomeExpr (..))
 import DataFrame.Internal.Interpreter (interpret)
 
@@ -49,14 +49,14 @@ close :: [Double] -> [Double] -> Bool
 close a b = length a == length b && and (zipWith (\x y -> abs (x - y) <= 1e-9) a b)
 
 df3 :: D.DataFrame
-df3 = D.fromColumns [("x", DI.fromList [1, 2, 3 :: Double])]
+df3 = D.fromColumns ["x" =: [1, 2, 3 :: Double]]
 
 regDF :: D.DataFrame
 regDF =
     D.fromColumns
-        [ ("x1", DI.fromList xs1)
-        , ("x2", DI.fromList xs2)
-        , ("y", DI.fromList [2 * a - 3 * b + 1 | (a, b) <- zip xs1 xs2])
+        [ "x1" =: xs1
+        , "x2" =: xs2
+        , "y" =: [2 * a - 3 * b + 1 | (a, b) <- zip xs1 xs2]
         ]
   where
     xs1 = [1, 2, 3, 4, 5, 6, 7, 8] :: [Double]

@@ -65,9 +65,9 @@ Suppose you want to track a week of Seattle temperatures (a legitimate non-small
 
 ```haskell
 weather = D.fromColumns
-    [ ("Day",                      D.fromList ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday" :: T.Text])
-    , ("High Temperature (C)",     D.fromList [24, 20, 22, 23, 25, 26, 26 :: Double])
-    , ("Low Temperature (C)",      D.fromList [14, 13, 13, 13, 14, 15, 15 :: Double])
+    [ "Day" =: ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday" :: T.Text]
+    , "High Temperature (C)" =: [24, 20, 22, 23, 25, 26, 26 :: Double]
+    , "Low Temperature (C)" =: [14, 13, 13, 13, 14, 15, 15 :: Double]
     ]
 
 TIO.putStrLn $ D.toMarkdown weather
@@ -298,9 +298,9 @@ Potentially-missing values are represented by `Maybe`. `Just x` means the value 
 
 ```haskell
 messy = D.fromColumns
-    [ ("id",    D.fromList [Just 1, Just 2, Nothing, Nothing  :: Maybe Int])
-    , ("score", D.fromList [Just 6.5, Nothing, Nothing, Just 6.5 :: Maybe Double])
-    , ("rate",  D.fromList [Just 3.0, Nothing, Nothing, Just 3.0 :: Maybe Double])
+    [ "id" =: [Just 1, Just 2, Nothing, Nothing  :: Maybe Int]
+    , "score" =: [Just 6.5, Nothing, Nothing, Just 6.5 :: Maybe Double]
+    , "rate" =: [Just 3.0, Nothing, Nothing, Just 3.0 :: Maybe Double]
     ]
 
 TIO.putStrLn $ D.toMarkdown messy
@@ -408,8 +408,8 @@ TIO.putStrLn $ D.toMarkdown $ D.take 10
 
 ```haskell
 dupData = D.fromColumns
-    [ ("k1", D.fromList (take 6 (cycle ["one","two"]) ++ ["two"]))
-    , ("k2", D.fromList [1, 1, 2, 3, 3, 4, 4 :: Int])
+    [ "k1" =: (take 6 (cycle ["one","two"]) ++ ["two"])
+    , "k2" =: [1, 1, 2, 3, 3, 4, 4 :: Int]
     ]
 
 TIO.putStrLn $ D.toMarkdown (D.distinct dupData)
@@ -466,8 +466,8 @@ foodOptions  = ["bacon","pulled pork","bacon","pastrami","corned beef","bacon","
 measurements = [4, 3, 12, 6, 7.5, 8, 3, 5, 6 :: Double]
 
 meat = D.fromColumns
-    [ ("food",   D.fromList foodOptions)
-    , ("ounces", D.fromList measurements)
+    [ "food" =: foodOptions
+    , "ounces" =: measurements
     ]
 
 TIO.putStrLn $ D.toMarkdown meat
@@ -936,7 +936,7 @@ Three functions handle column re-typing with different failure modes:
 
 ```haskell
 messyNums = D.fromColumns
-    [ ("raw", D.fromList ["1.5", "2.0", "bad", "3.7", "" :: T.Text]) ]
+    [ "raw" =: ["1.5", "2.0", "bad", "3.7", "" :: T.Text] ]
 
 withCast = D.derive "as_double" (F.cast @Double "raw") messyNums
 
@@ -979,7 +979,7 @@ Three functions manipulate `Text` columns inside expressions.
 
 ```haskell
 emails = D.fromColumns
-    [ ("email", D.fromList ["alice@example.com", "bob@haskell.org", "cara@data.io" :: T.Text]) ]
+    [ "email" =: ["alice@example.com", "bob@haskell.org", "cara@data.io" :: T.Text] ]
 
 emailParts = D.derive "parts" (F.splitOn "@" (F.text "email")) emails
 
@@ -1022,8 +1022,8 @@ TIO.putStrLn $ D.toMarkdown withWords
 import Data.Time (Day)
 
 events = D.fromColumns
-    [ ("name",       D.fromList ["release","conference","deadline" :: T.Text])
-    , ("date_text",  D.fromList ["2025-03-01","2025-06-15","2025-09-30" :: T.Text])
+    [ "name" =: ["release","conference","deadline" :: T.Text]
+    , "date_text" =: ["2025-03-01","2025-06-15","2025-09-30" :: T.Text]
     ]
 
 withDates = D.derive "date" (F.parseDate @Day "%Y-%m-%d" (F.text "date_text")) events
@@ -1111,15 +1111,15 @@ Joins combine rows from two tables based on a shared key.
 
 ```haskell
 customers = D.fromColumns
-    [ ("customer_id", D.fromList [1, 2, 3, 4 :: Int])
-    , ("name",        D.fromList ["Alice","Bob","Cara","Dave" :: T.Text])
-    , ("city",        D.fromList ["Seattle","Portland","Austin","Denver" :: T.Text])
+    [ "customer_id" =: [1, 2, 3, 4 :: Int]
+    , "name" =: ["Alice","Bob","Cara","Dave" :: T.Text]
+    , "city" =: ["Seattle","Portland","Austin","Denver" :: T.Text]
     ]
 
 orders = D.fromColumns
-    [ ("customer_id", D.fromList [1, 2, 2, 3, 5 :: Int])
-    , ("product",     D.fromList ["laptop","keyboard","mouse","monitor","tablet" :: T.Text])
-    , ("amount",      D.fromList [1200.0, 85.0, 30.0, 350.0, 600.0 :: Double])
+    [ "customer_id" =: [1, 2, 2, 3, 5 :: Int]
+    , "product" =: ["laptop","keyboard","mouse","monitor","tablet" :: T.Text]
+    , "amount" =: [1200.0, 85.0, 30.0, 350.0, 600.0 :: Double]
     ]
 ```
 

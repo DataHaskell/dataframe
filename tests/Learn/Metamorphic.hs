@@ -8,10 +8,10 @@ import qualified Data.Text as T
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (TypedColumn (..), toVector)
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (Expr, getColumns)
 import DataFrame.Internal.Interpreter (interpret)
 
@@ -39,7 +39,7 @@ closeList tol as bs = length as == length bs && and (zipWith (close tol) as bs)
 mkRegDF :: [(T.Text, [Double])] -> [Double] -> D.DataFrame
 mkRegDF feats ys =
     D.fromColumns
-        ([(n, DI.fromList vs) | (n, vs) <- feats] ++ [("y", DI.fromList ys)])
+        ([n =: vs | (n, vs) <- feats] ++ ["y" =: ys])
 
 -- Base design: a noiseless linear target so OLS recovers a unique solution.
 baseX1, baseX2, baseY :: [Double]
@@ -274,9 +274,9 @@ testTargetNeverAFeature = TestCase $ do
     let n = 40 :: Int
         leakDF =
             D.fromColumns
-                [ ("y", DI.fromList [if even i then 1.0 else 0.0 :: Double | i <- [0 .. n - 1]])
-                , ("a", DI.fromList [fromIntegral (i `div` 4) :: Double | i <- [0 .. n - 1]])
-                , ("b", DI.fromList [fromIntegral (i `mod` 3) :: Double | i <- [0 .. n - 1]])
+                [ "y" =: [if even i then 1.0 else 0.0 :: Double | i <- [0 .. n - 1]]
+                , "a" =: [fromIntegral (i `div` 4) :: Double | i <- [0 .. n - 1]]
+                , "b" =: [fromIntegral (i `mod` 3) :: Double | i <- [0 .. n - 1]]
                 ]
         assertNoTarget name expr =
             assertBool

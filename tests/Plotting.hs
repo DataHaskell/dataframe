@@ -32,6 +32,7 @@ import Test.QuickCheck (
     (===),
  )
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Functions (col)
 import qualified DataFrame.Typed as DT
@@ -46,15 +47,15 @@ import DataFrame.Display.Web.Plot (Scatter (includeZero))
 numFrame :: D.DataFrame
 numFrame =
     D.fromColumns
-        [ ("a", D.fromList ([1.0, 2.0, 3.0, 4.0] :: [Double]))
-        , ("b", D.fromList ([10.0, 20.0, 30.0, 40.0] :: [Double]))
+        [ "a" =: ([1.0, 2.0, 3.0, 4.0] :: [Double])
+        , "b" =: ([10.0, 20.0, 30.0, 40.0] :: [Double])
         ]
 
 mixedFrame :: D.DataFrame
 mixedFrame =
     D.fromColumns
-        [ ("a", D.fromList ([1.0, 2.0, 3.0] :: [Double]))
-        , ("g", D.fromList (["x", "y", "x"] :: [T.Text]))
+        [ "a" =: ([1.0, 2.0, 3.0] :: [Double])
+        , "g" =: (["x", "y", "x"] :: [T.Text])
         ]
 
 lookupKey :: T.Text -> Value -> Maybe Value
@@ -85,7 +86,7 @@ histogramOf :: Int -> [Double] -> IO [Value]
 histogramOf b vs = histogramCounts <$> P.histogram spec frame
   where
     spec = (P.mkHistogram "v"){P.bins = b}
-    frame = D.fromColumns [("v", D.fromList vs)]
+    frame = D.fromColumns ["v" =: vs]
 
 fieldTypeInference :: Test
 fieldTypeInference = TestCase $ do
@@ -126,7 +127,7 @@ legacyBoxIsBoxplot = TestCase $ do
 
 nanBecomesNull :: Test
 nanBecomesNull = TestCase $ do
-    let df = D.fromColumns [("a", D.fromList ([0 / 0, 1.0] :: [Double]))]
+    let df = D.fromColumns ["a" =: ([0 / 0, 1.0] :: [Double])]
         spec = C.toVegaSpec (C.chart df & C.enc C.Y (col @Double "a"))
         firstA = lookupKey "a" (fromMaybe Null (dataValues spec V.!? 0))
     assertEqual "NaN inlines as null" (Just Null) firstA
@@ -134,7 +135,7 @@ nanBecomesNull = TestCase $ do
 escapingSafe :: Test
 escapingSafe = TestCase $ do
     let weird = "we\"ir\\d"
-        df = D.fromColumns [(weird, D.fromList ([1.0, 2.0] :: [Double]))]
+        df = D.fromColumns [weird =: ([1.0, 2.0] :: [Double])]
         spec = C.toVegaSpec (C.chart df & C.enc C.X (col @Double weird))
         row0 = fromMaybe Null (dataValues spec V.!? 0)
     assertBool
@@ -150,8 +151,8 @@ dottedFieldName = TestCase $ do
     let name = "sepal.length"
         df =
             D.fromColumns
-                [ (name, D.fromList ([5.1, 4.9] :: [Double]))
-                , ("variety", D.fromList (["a", "b"] :: [T.Text]))
+                [ name =: ([5.1, 4.9] :: [Double])
+                , "variety" =: (["a", "b"] :: [T.Text])
                 ]
         spec =
             C.toVegaSpec
@@ -250,14 +251,14 @@ histogramBins = TestCase $ do
         | i <- [0 .. 29 :: Int]
         ]
         (histogramCounts html)
-    let equal = D.fromColumns [("c", D.fromList ([5.0, 5.0, 5.0] :: [Double]))]
+    let equal = D.fromColumns ["c" =: ([5.0, 5.0, 5.0] :: [Double])]
     equalHtml <- P.histogram (P.mkHistogram "c") equal
     assertEqual
         "a column of equal values is counted"
         3
         (sum [n | Number n <- histogramCounts equalHtml])
     let tenths = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
-        tenthsFrame = D.fromColumns [("t", D.fromList (tenths :: [Double]))]
+        tenthsFrame = D.fromColumns ["t" =: (tenths :: [Double])]
     tenthsHtml <- P.histogram ((P.mkHistogram "t"){P.bins = 10}) tenthsFrame
     assertEqual
         "a value on a boundary goes in the bin starting there"
@@ -321,8 +322,8 @@ nullableBecomesNull :: Test
 nullableBecomesNull = TestCase $ do
     let df =
             D.fromColumns
-                [ ("g", D.fromList ([Just "a", Nothing, Just "b"] :: [Maybe T.Text]))
-                , ("n", D.fromList ([Just 1, Nothing, Just 3] :: [Maybe Double]))
+                [ "g" =: ([Just "a", Nothing, Just "b"] :: [Maybe T.Text])
+                , "n" =: ([Just 1, Nothing, Just 3] :: [Maybe Double])
                 ]
         spec =
             C.toVegaSpec

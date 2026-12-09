@@ -11,6 +11,7 @@ import qualified Data.Text as T
 import System.IO (hClose)
 import System.IO.Temp (withSystemTempFile)
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Errors (DataFrameException)
 import qualified DataFrame.Internal.Column as DI
@@ -29,9 +30,9 @@ type S =
 sampleDF :: D.DataFrame
 sampleDF =
     D.fromColumns
-        [ ("x", DI.fromList [1, 2, 3 :: Int])
-        , ("y", DI.fromList [1.5, 2.5, 3.5 :: Double])
-        , ("g", DI.fromList ["a", "b", "c" :: T.Text])
+        [ "x" =: [1, 2, 3 :: Int]
+        , "y" =: [1.5, 2.5, 3.5 :: Double]
+        , "g" =: ["a", "b", "c" :: T.Text]
         ]
 
 roundTrip :: Test
@@ -83,7 +84,7 @@ typedReadSharesTypes = TestCase $ withSystemTempFile "typed_types.csv" $ \fp h -
         (Just (DI.fromList ["1", "2", "3" :: T.Text]))
         (getColumn "n" typed)
   where
-    digits = D.fromColumns [("n", DI.fromList [1, 2, 3 :: Int])]
+    digits = D.fromColumns ["n" =: [1, 2, 3 :: Int]]
 
 tests :: [Test]
 tests =

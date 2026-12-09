@@ -8,10 +8,10 @@ import qualified Data.Text as T
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (TypedColumn (..), toVector)
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (Expr)
 import DataFrame.Internal.Interpreter (interpret)
 
@@ -33,9 +33,9 @@ interpI frame e = case interpret @Int frame e of
 df :: D.DataFrame
 df =
     D.fromColumns
-        [ ("x1", DI.fromList xs1)
-        , ("x2", DI.fromList xs2)
-        , ("y", DI.fromList [3 + 2 * a - 0.5 * b | (a, b) <- zip xs1 xs2])
+        [ "x1" =: xs1
+        , "x2" =: xs2
+        , "y" =: [3 + 2 * a - 0.5 * b | (a, b) <- zip xs1 xs2]
         ]
   where
     xs1 = [1, 2, 3, 4, 5, 6, 7, 8] :: [Double]

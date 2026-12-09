@@ -9,10 +9,10 @@ module Learn.TypedModel (tests) where
 import Data.Maybe (fromJust)
 import qualified Data.Vector.Unboxed as VU
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (TypedColumn (..), toVector)
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (Expr)
 import DataFrame.Internal.Interpreter (interpret)
 
@@ -37,9 +37,9 @@ type Houses =
 regDF :: D.DataFrame
 regDF =
     D.fromColumns
-        [ ("x1", DI.fromList xs1)
-        , ("x2", DI.fromList xs2)
-        , ("y", DI.fromList [2 * a - 3 * b + 1 | (a, b) <- zip xs1 xs2])
+        [ "x1" =: xs1
+        , "x2" =: xs2
+        , "y" =: [2 * a - 3 * b + 1 | (a, b) <- zip xs1 xs2]
         ]
   where
     xs1 = [1, 2, 3, 4, 5, 6, 7, 8] :: [Double]

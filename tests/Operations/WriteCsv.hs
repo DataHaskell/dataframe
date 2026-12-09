@@ -1,12 +1,11 @@
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE TypeApplications #-}
 
 module Operations.WriteCsv where
 
 import qualified Data.Text as T
 import qualified Data.Text.IO.Utf8 as TIO
+import DataFrame ((=:))
 import qualified DataFrame as D
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.DataFrame (DataFrame (..), toCsv, toSeparated)
 import System.Directory (getTemporaryDirectory)
 import Test.HUnit
@@ -16,8 +15,8 @@ toCsvBasic :: Test
 toCsvBasic = TestLabel "toCsv_basic" $ TestCase $ do
     let df =
             D.fromColumns
-                [ ("name", DI.fromList @T.Text ["Alice", "Bob", "Charlie"])
-                , ("age", DI.fromList @Int [30, 25, 35])
+                [ "name" =: (["Alice", "Bob", "Charlie"] :: [T.Text])
+                , "age" =: ([30, 25, 35] :: [Int])
                 ]
         expected = "name,age\nAlice,30\nBob,25\nCharlie,35\n"
     assertEqual "basic toCsv" expected (toCsv df)
@@ -26,11 +25,9 @@ toCsvWithNulls :: Test
 toCsvWithNulls = TestLabel "toCsv_withNulls" $ TestCase $ do
     let df =
             D.fromColumns
-                [
-                    ( "name"
-                    , DI.fromList @(Maybe T.Text) [Nothing, Just "Alice", Just "Bob", Just "Charlie"]
-                    )
-                , ("age", DI.fromList @(Maybe Int) [Just 30, Nothing, Just 25, Just 35])
+                [ "name"
+                    =: ([Nothing, Just "Alice", Just "Bob", Just "Charlie"] :: [Maybe T.Text])
+                , "age" =: ([Just 30, Nothing, Just 25, Just 35] :: [Maybe Int])
                 ]
         expected = "name,age\nnull,30\nAlice,null\nBob,25\nCharlie,35\n"
     assertEqual "toCsv with nulls" expected (toCsv df)
@@ -47,8 +44,8 @@ toSeparatedTab :: Test
 toSeparatedTab = TestLabel "toSeparated_tab" $ TestCase $ do
     let df =
             D.fromColumns
-                [ ("x", DI.fromList @Int [1, 2])
-                , ("y", DI.fromList @Int [3, 4])
+                [ "x" =: ([1, 2] :: [Int])
+                , "y" =: ([3, 4] :: [Int])
                 ]
         expected = "x\ty\n1\t3\n2\t4\n"
     assertEqual "tab separated" expected (toSeparated '\t' df)
@@ -58,7 +55,7 @@ toCsvDouble :: Test
 toCsvDouble = TestLabel "toCsv_double" $ TestCase $ do
     let df =
             D.fromColumns
-                [ ("value", DI.fromList @Double [1.5, 2.0, 2.5])
+                [ "value" =: ([1.5, 2.0, 2.5] :: [Double])
                 ]
         expected = "value\n1.5\n2.0\n2.5\n"
     assertEqual "double toCsv" expected (toCsv df)
@@ -68,7 +65,7 @@ toCsvSingleColumn :: Test
 toCsvSingleColumn = TestLabel "toCsv_single_column" $ TestCase $ do
     let df =
             D.fromColumns
-                [ ("id", DI.fromList @Int [10, 20, 30])
+                [ "id" =: ([10, 20, 30] :: [Int])
                 ]
         expected = "id\n10\n20\n30\n"
     assertEqual "single column toCsv" expected (toCsv df)
@@ -78,8 +75,8 @@ toCsvRoundTrip :: Test
 toCsvRoundTrip = TestLabel "toCsv_roundTrip" $ TestCase $ do
     let df =
             D.fromColumns
-                [ ("a", DI.fromList @Int [1, 2, 3])
-                , ("b", DI.fromList @T.Text ["hello", "world", "test"])
+                [ "a" =: ([1, 2, 3] :: [Int])
+                , "b" =: (["hello", "world", "test"] :: [T.Text])
                 ]
     let csvText = toCsv df
     tmpDir <- getTemporaryDirectory

@@ -7,6 +7,7 @@ module Operations.Join where
 import Assertions (assertExpectException)
 import Control.Exception (evaluate)
 import Data.Text (Text, unpack)
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import DataFrame.Operations.Join
@@ -18,15 +19,15 @@ import Test.HUnit
 df1 :: D.DataFrame
 df1 =
     D.fromColumns
-        [ ("key", D.fromList ["K0" :: Text, "K1", "K2", "K3", "K4", "K5"])
-        , ("A", D.fromList ["A0" :: Text, "A1", "A2", "A3", "A4", "A5"])
+        [ "key" =: ["K0" :: Text, "K1", "K2", "K3", "K4", "K5"]
+        , "A" =: ["A0" :: Text, "A1", "A2", "A3", "A4", "A5"]
         ]
 
 df2 :: D.DataFrame
 df2 =
     D.fromColumns
-        [ ("key", D.fromList ["K0" :: Text, "K1", "K2"])
-        , ("B", D.fromList ["B0" :: Text, "B1", "B2"])
+        [ "key" =: ["K0" :: Text, "K1", "K2"]
+        , "B" =: ["B0" :: Text, "B1", "B2"]
         ]
 
 assertMissingJoinColumns :: String -> [Text] -> D.DataFrame -> Assertion
@@ -50,9 +51,9 @@ testInnerJoin =
         ( assertEqual
             "Test inner join with single key"
             ( D.fromColumns
-                [ ("key", D.fromList ["K0" :: Text, "K1", "K2"])
-                , ("A", D.fromList ["A0" :: Text, "A1", "A2"])
-                , ("B", D.fromList ["B0" :: Text, "B1", "B2"])
+                [ "key" =: ["K0" :: Text, "K1", "K2"]
+                , "A" =: ["A0" :: Text, "A1", "A2"]
+                , "B" =: ["B0" :: Text, "B1", "B2"]
                 ]
             )
             (D.sortBy [D.Asc (F.text "key")] (innerJoin ["key"] df1 df2))
@@ -64,9 +65,9 @@ testLeftJoin =
         ( assertEqual
             "Test left join with single key"
             ( D.fromColumns
-                [ ("key", D.fromList ["K0" :: Text, "K1", "K2", "K3", "K4", "K5"])
-                , ("A", D.fromList ["A0" :: Text, "A1", "A2", "A3", "A4", "A5"])
-                , ("B", D.fromList [Just "B0", Just "B1" :: Maybe Text, Just "B2"])
+                [ "key" =: ["K0" :: Text, "K1", "K2", "K3", "K4", "K5"]
+                , "A" =: ["A0" :: Text, "A1", "A2", "A3", "A4", "A5"]
+                , "B" =: [Just "B0", Just "B1" :: Maybe Text, Just "B2"]
                 ]
             )
             (D.sortBy [D.Asc (F.text "key")] (leftJoin ["key"] df1 df2))
@@ -78,9 +79,9 @@ testRightJoin =
         ( assertEqual
             "Test right join with single key"
             ( D.fromColumns
-                [ ("key", D.fromList ["K0" :: Text, "K1", "K2"])
-                , ("A", D.fromList [Just "A0" :: Maybe Text, Just "A1", Just "A2"])
-                , ("B", D.fromList ["B0" :: Text, "B1", "B2"])
+                [ "key" =: ["K0" :: Text, "K1", "K2"]
+                , "A" =: [Just "A0" :: Maybe Text, Just "A1", Just "A2"]
+                , "B" =: ["B0" :: Text, "B1", "B2"]
                 ]
             )
             (D.sortBy [D.Asc (F.text "key")] (rightJoin ["key"] df1 df2))
@@ -98,9 +99,9 @@ testInnerJoinTyped =
         ( assertEqual
             "Test typed inner join with single key"
             ( D.fromColumns
-                [ ("key", D.fromList ["K0" :: Text, "K1", "K2"])
-                , ("A", D.fromList ["A0" :: Text, "A1", "A2"])
-                , ("B", D.fromList ["B0" :: Text, "B1", "B2"])
+                [ "key" =: ["K0" :: Text, "K1", "K2"]
+                , "A" =: ["A0" :: Text, "A1", "A2"]
+                , "B" =: ["B0" :: Text, "B1", "B2"]
                 ]
             )
             (DT.thaw $ DT.sortBy [DTF.asc (DT.col @"key")] (DT.innerJoin @'["key"] tdf1 tdf2))
@@ -112,9 +113,9 @@ testLeftJoinTyped =
         ( assertEqual
             "Test typed left join with single key"
             ( D.fromColumns
-                [ ("key", D.fromList ["K0" :: Text, "K1", "K2", "K3", "K4", "K5"])
-                , ("A", D.fromList ["A0" :: Text, "A1", "A2", "A3", "A4", "A5"])
-                , ("B", D.fromList [Just "B0", Just "B1" :: Maybe Text, Just "B2"])
+                [ "key" =: ["K0" :: Text, "K1", "K2", "K3", "K4", "K5"]
+                , "A" =: ["A0" :: Text, "A1", "A2", "A3", "A4", "A5"]
+                , "B" =: [Just "B0", Just "B1" :: Maybe Text, Just "B2"]
                 ]
             )
             (DT.thaw $ DT.sortBy [DTF.asc (DT.col @"key")] (DT.leftJoin @'["key"] tdf1 tdf2))
@@ -124,8 +125,8 @@ testLeftJoinTyped =
 dfOptional :: D.DataFrame
 dfOptional =
     D.fromColumns
-        [ ("key", D.fromList ["K0" :: Text, "K1"])
-        , ("C", D.fromList [Just 10 :: Maybe Int, Just 11])
+        [ "key" =: ["K0" :: Text, "K1"]
+        , "C" =: [Just 10 :: Maybe Int, Just 11]
         ]
 
 tdfOptional ::
@@ -139,13 +140,9 @@ testLeftJoinTypedOptional =
         ( assertEqual
             "Typed left join keeps an already-optional column single-Maybe"
             ( D.fromColumns
-                [ ("key", D.fromList ["K0" :: Text, "K1", "K2", "K3", "K4", "K5"])
-                , ("A", D.fromList ["A0" :: Text, "A1", "A2", "A3", "A4", "A5"])
-                ,
-                    ( "C"
-                    , D.fromList
-                        ([Just 10, Just 11, Nothing, Nothing, Nothing, Nothing] :: [Maybe Int])
-                    )
+                [ "key" =: ["K0" :: Text, "K1", "K2", "K3", "K4", "K5"]
+                , "A" =: ["A0" :: Text, "A1", "A2", "A3", "A4", "A5"]
+                , "C" =: ([Just 10, Just 11, Nothing, Nothing, Nothing, Nothing] :: [Maybe Int])
                 ]
             )
             (DT.thaw $ DT.sortBy [DTF.asc (DT.col @"key")] joined)
@@ -162,9 +159,9 @@ testRightJoinTyped =
         ( assertEqual
             "Test typed right join with single key"
             ( D.fromColumns
-                [ ("key", D.fromList ["K0" :: Text, "K1", "K2"])
-                , ("A", D.fromList [Just "A0" :: Maybe Text, Just "A1", Just "A2"])
-                , ("B", D.fromList ["B0" :: Text, "B1", "B2"])
+                [ "key" =: ["K0" :: Text, "K1", "K2"]
+                , "A" =: [Just "A0" :: Maybe Text, Just "A1", Just "A2"]
+                , "B" =: ["B0" :: Text, "B1", "B2"]
                 ]
             )
             (DT.thaw $ DT.sortBy [DTF.asc (DT.col @"key")] (DT.rightJoin @'["key"] tdf1 tdf2))
@@ -194,24 +191,15 @@ testFullOuterJoin =
         ( assertEqual
             "Test full outer join with single key"
             ( D.fromColumns
-                [
-                    ( "Name"
-                    , D.fromList ["James" :: Text, "Kelly", "Mike", "Sally"]
-                    )
-                ,
-                    ( "Role"
-                    , D.fromList
-                        [ Just "Grader" :: Maybe Text
-                        , Just "Director of HR"
-                        , Nothing
-                        , Just "Course liasion"
-                        ]
-                    )
-                ,
-                    ( "School"
-                    , D.fromList
-                        [Just "Business" :: Maybe Text, Nothing, Just "Law", Just "Engineering"]
-                    )
+                [ "Name" =: ["James" :: Text, "Kelly", "Mike", "Sally"]
+                , "Role"
+                    =: [ Just "Grader" :: Maybe Text
+                       , Just "Director of HR"
+                       , Nothing
+                       , Just "Course liasion"
+                       ]
+                , "School"
+                    =: [Just "Business" :: Maybe Text, Nothing, Just "Law", Just "Engineering"]
                 ]
             )
             (D.sortBy [D.Asc (F.text "Name")] (fullOuterJoin ["Name"] studentDf staffDf))
@@ -223,15 +211,9 @@ testFullOuterJoinUnboxedKey =
         ( assertEqual
             "Full outer join on an unboxed (Int) key column coalesces correctly"
             ( D.fromColumns
-                [ ("customer_id", D.fromList [1 :: Int, 2, 3, 4])
-                ,
-                    ( "amount"
-                    , D.fromList [Just 250.0 :: Maybe Double, Just 80.0, Nothing, Just 125.0]
-                    )
-                ,
-                    ( "name"
-                    , D.fromList [Just "Ada" :: Maybe Text, Just "Lin", Just "Grace", Nothing]
-                    )
+                [ "customer_id" =: [1 :: Int, 2, 3, 4]
+                , "amount" =: [Just 250.0 :: Maybe Double, Just 80.0, Nothing, Just 125.0]
+                , "name" =: [Just "Ada" :: Maybe Text, Just "Lin", Just "Grace", Nothing]
                 ]
             )
             ( D.sortBy
@@ -243,31 +225,31 @@ testFullOuterJoinUnboxedKey =
 ordersDf :: D.DataFrame
 ordersDf =
     D.fromColumns
-        [ ("customer_id", D.fromList [1 :: Int, 2, 4])
-        , ("amount", D.fromList [250.0 :: Double, 80.0, 125.0])
+        [ "customer_id" =: [1 :: Int, 2, 4]
+        , "amount" =: [250.0 :: Double, 80.0, 125.0]
         ]
 
 customersDf :: D.DataFrame
 customersDf =
     D.fromColumns
-        [ ("customer_id", D.fromList [1 :: Int, 2, 3])
-        , ("name", D.fromList ["Ada" :: Text, "Lin", "Grace"])
+        [ "customer_id" =: [1 :: Int, 2, 3]
+        , "name" =: ["Ada" :: Text, "Lin", "Grace"]
         ]
 
 dfL :: D.DataFrame
 dfL =
     D.fromColumns
-        [ ("key", D.fromList ["K0" :: Text, "K1", "K2"])
-        , ("X", D.fromList ["LX0" :: Text, "LX1", "LX2"])
-        , ("Lonly", D.fromList ["L0" :: Text, "L1", "L2"])
+        [ "key" =: ["K0" :: Text, "K1", "K2"]
+        , "X" =: ["LX0" :: Text, "LX1", "LX2"]
+        , "Lonly" =: ["L0" :: Text, "L1", "L2"]
         ]
 
 dfR :: D.DataFrame
 dfR =
     D.fromColumns
-        [ ("key", D.fromList ["K0" :: Text, "K1", "K3"])
-        , ("X", D.fromList ["RX0" :: Text, "RX1", "RX3"])
-        , ("Ronly", D.fromList [10 :: Int, 11, 13])
+        [ "key" =: ["K0" :: Text, "K1", "K3"]
+        , "X" =: ["RX0" :: Text, "RX1", "RX3"]
+        , "Ronly" =: [10 :: Int, 11, 13]
         ]
 
 testInnerJoinWithCollisions :: Test
@@ -276,10 +258,10 @@ testInnerJoinWithCollisions =
         ( assertEqual
             "Test inner join with single key"
             ( D.fromColumns
-                [ ("key", D.fromList ["K0" :: Text, "K1"])
-                , ("X", D.fromList [These "LX0" "RX0" :: These Text Text, These "LX1" "RX1"])
-                , ("Lonly", D.fromList ["L0" :: Text, "L1"])
-                , ("Ronly", D.fromList [10 :: Int, 11])
+                [ "key" =: ["K0" :: Text, "K1"]
+                , "X" =: [These "LX0" "RX0" :: These Text Text, These "LX1" "RX1"]
+                , "Lonly" =: ["L0" :: Text, "L1"]
+                , "Ronly" =: [10 :: Int, 11]
                 ]
             )
             (D.sortBy [D.Asc (F.text "key")] (innerJoin ["key"] dfL dfR))
@@ -291,13 +273,10 @@ testLeftJoinWithCollisions =
         ( assertEqual
             "Test left join with single key"
             ( D.fromColumns
-                [ ("key", D.fromList ["K0" :: Text, "K1", "K2"])
-                ,
-                    ( "X"
-                    , D.fromList [These "LX0" "RX0" :: These Text Text, These "LX1" "RX1", This "LX2"]
-                    )
-                , ("Lonly", D.fromList ["L0" :: Text, "L1", "L2"])
-                , ("Ronly", D.fromList [Just 10 :: Maybe Int, Just 11, Nothing])
+                [ "key" =: ["K0" :: Text, "K1", "K2"]
+                , "X" =: [These "LX0" "RX0" :: These Text Text, These "LX1" "RX1", This "LX2"]
+                , "Lonly" =: ["L0" :: Text, "L1", "L2"]
+                , "Ronly" =: [Just 10 :: Maybe Int, Just 11, Nothing]
                 ]
             )
             (D.sortBy [D.Asc (F.text "key")] (leftJoin ["key"] dfL dfR))
@@ -309,13 +288,10 @@ testRightJoinWithCollisions =
         ( assertEqual
             "Test right join with single key"
             ( D.fromColumns
-                [ ("key", D.fromList ["K0" :: Text, "K1", "K3"])
-                ,
-                    ( "X"
-                    , D.fromList [These "RX0" "LX0" :: These Text Text, These "RX1" "LX1", This "RX3"]
-                    )
-                , ("Ronly", D.fromList [10 :: Int, 11, 13])
-                , ("Lonly", D.fromList [Just "L0" :: Maybe Text, Just "L1", Nothing])
+                [ "key" =: ["K0" :: Text, "K1", "K3"]
+                , "X" =: [These "RX0" "LX0" :: These Text Text, These "RX1" "LX1", This "RX3"]
+                , "Ronly" =: [10 :: Int, 11, 13]
+                , "Lonly" =: [Just "L0" :: Maybe Text, Just "L1", Nothing]
                 ]
             )
             (D.sortBy [D.Asc (F.text "key")] (rightJoin ["key"] dfL dfR))
@@ -327,18 +303,15 @@ testOuterJoinWithCollisions =
         ( assertEqual
             "Test right join with single key"
             ( D.fromColumns
-                [ ("key", D.fromList ["K0" :: Text, "K1", "K2", "K3"])
-                ,
-                    ( "X"
-                    , D.fromList
-                        [ Just (These "LX0" "RX0") :: Maybe (These Text Text)
-                        , Just (These "LX1" "RX1")
-                        , Just (This "LX2")
-                        , Just (That "RX3")
-                        ]
-                    )
-                , ("Lonly", D.fromList [Just "L0" :: Maybe Text, Just "L1", Just "L2", Nothing])
-                , ("Ronly", D.fromList [Just 10 :: Maybe Int, Just 11, Nothing, Just 13])
+                [ "key" =: ["K0" :: Text, "K1", "K2", "K3"]
+                , "X"
+                    =: [ Just (These "LX0" "RX0") :: Maybe (These Text Text)
+                       , Just (These "LX1" "RX1")
+                       , Just (This "LX2")
+                       , Just (That "RX3")
+                       ]
+                , "Lonly" =: [Just "L0" :: Maybe Text, Just "L1", Just "L2", Nothing]
+                , "Ronly" =: [Just 10 :: Maybe Int, Just 11, Nothing, Just 13]
                 ]
             )
             (D.sortBy [D.Asc (F.text "key")] (fullOuterJoin ["key"] dfL dfR))
@@ -389,8 +362,8 @@ testInnerJoinMissingKeysSuggestion =
     TestCase $
         let typoDf =
                 D.fromColumns
-                    [ ("hello", D.fromList ["H" :: Text])
-                    , ("world", D.fromList ["W" :: Text])
+                    [ "hello" =: ["H" :: Text]
+                    , "world" =: ["W" :: Text]
                     ]
          in assertExpectException
                 "Inner join should report consolidated suggestions for missing join keys"
@@ -401,15 +374,15 @@ testInnerJoinMissingKeysSuggestion =
 emptyDf1 :: D.DataFrame
 emptyDf1 =
     D.fromColumns
-        [ ("key", D.fromList ([] :: [Text]))
-        , ("A", D.fromList ([] :: [Text]))
+        [ "key" =: ([] :: [Text])
+        , "A" =: ([] :: [Text])
         ]
 
 emptyDf2 :: D.DataFrame
 emptyDf2 =
     D.fromColumns
-        [ ("key", D.fromList ([] :: [Text]))
-        , ("B", D.fromList ([] :: [Text]))
+        [ "key" =: ([] :: [Text])
+        , "B" =: ([] :: [Text])
         ]
 
 testInnerJoinBothEmpty :: Test
@@ -452,15 +425,15 @@ testLeftJoinRightEmpty =
 manyLeft :: D.DataFrame
 manyLeft =
     D.fromColumns
-        [ ("key", D.fromList ["K0" :: Text, "K1", "K1"])
-        , ("A", D.fromList ["A0" :: Text, "A1", "A2"])
+        [ "key" =: ["K0" :: Text, "K1", "K1"]
+        , "A" =: ["A0" :: Text, "A1", "A2"]
         ]
 
 manyRight :: D.DataFrame
 manyRight =
     D.fromColumns
-        [ ("key", D.fromList ["K0" :: Text, "K1", "K1"])
-        , ("B", D.fromList ["B0" :: Text, "B1", "B2"])
+        [ "key" =: ["K0" :: Text, "K1", "K1"]
+        , "B" =: ["B0" :: Text, "B1", "B2"]
         ]
 
 testManyToManyInnerJoin :: Test
@@ -485,15 +458,15 @@ testManyToManyLeftJoin =
 bigLeft :: D.DataFrame
 bigLeft =
     D.fromColumns
-        [ ("key", D.fromList [0 .. 9999 :: Int])
-        , ("la", D.fromList [i * 2 | i <- [0 .. 9999 :: Int]])
+        [ "key" =: [0 .. 9999 :: Int]
+        , "la" =: [i * 2 | i <- [0 .. 9999 :: Int]]
         ]
 
 bigRight :: D.DataFrame
 bigRight =
     D.fromColumns
-        [ ("key", D.fromList [5000 .. 14999 :: Int])
-        , ("rb", D.fromList [i * 3 | i <- [5000 .. 14999 :: Int]])
+        [ "key" =: [5000 .. 14999 :: Int]
+        , "rb" =: [i * 3 | i <- [5000 .. 14999 :: Int]]
         ]
 
 testBigInnerJoinRowCount :: Test

@@ -4,6 +4,7 @@
 module Operations.Filter where
 
 import qualified Data.Text as T
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Expression.Operators ((.==.))
 import qualified DataFrame.Functions as F
@@ -15,14 +16,14 @@ import Type.Reflection (typeRep)
 
 values :: [(T.Text, DI.Column)]
 values =
-    [ ("test1", DI.fromList ([1 .. 26] :: [Int]))
-    , ("test2", DI.fromList (map show ['a' .. 'z']))
-    , ("test3", DI.fromList ([1 .. 26] :: [Int]))
-    , ("test4", DI.fromList ['a' .. 'z'])
-    , ("test5", DI.fromList ([1 .. 26] :: [Int]))
-    , ("test6", DI.fromList ['a' .. 'z'])
-    , ("test7", DI.fromList ([1 .. 26] :: [Int]))
-    , ("test8", DI.fromList ['a' .. 'z'])
+    [ "test1" =: ([1 .. 26] :: [Int])
+    , "test2" =: map show ['a' .. 'z']
+    , "test3" =: ([1 .. 26] :: [Int])
+    , "test4" =: ['a' .. 'z']
+    , "test5" =: ([1 .. 26] :: [Int])
+    , "test6" =: ['a' .. 'z']
+    , "test7" =: ([1 .. 26] :: [Int])
+    , "test8" =: ['a' .. 'z']
     ]
 
 testData :: D.DataFrame
@@ -87,11 +88,11 @@ filterJustWAI =
     TestCase
         ( assertEqual
             "Filters out Nothing and unwraps Maybe"
-            (D.fromColumns [("test", D.fromList $ replicate 5 (1 :: Int))])
+            (D.fromColumns ["test" =: replicate 5 (1 :: Int)])
             ( D.filterJust
                 "test"
                 ( D.fromColumns
-                    [("test", D.fromList $ take 10 $ cycle [Just (1 :: Int), Nothing])]
+                    ["test" =: take 10 (cycle [Just (1 :: Int), Nothing])]
                 )
             )
         )

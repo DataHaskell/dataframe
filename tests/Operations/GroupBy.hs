@@ -7,6 +7,7 @@ import qualified Data.List as L
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import qualified Data.Vector.Unboxed as VU
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Internal.Column as DI
 import qualified DataFrame.Internal.DataFrame as D
@@ -16,10 +17,10 @@ import Test.HUnit
 
 values :: [(T.Text, DI.Column)]
 values =
-    [ ("test1", DI.fromList (concatMap (replicate 10) [1 :: Int, 2, 3, 4]))
-    , ("test2", DI.fromList (take 40 $ cycle [1 :: Int, 2]))
-    , ("test3", DI.fromList [(1 :: Int) .. 40])
-    , ("test4", DI.fromList (reverse [(1 :: Int) .. 40]))
+    [ "test1" =: concatMap (replicate 10) [1 :: Int, 2, 3, 4]
+    , "test2" =: take 40 (cycle [1 :: Int, 2])
+    , "test3" =: [(1 :: Int) .. 40]
+    , "test4" =: reverse [(1 :: Int) .. 40]
     ]
 
 testData :: D.DataFrame
@@ -63,9 +64,9 @@ groupingInvariantHolds =
     -- Repeated, interleaved keys across two columns stress hash collisions.
     df =
         D.fromColumns
-            [ ("k1", DI.fromList (map (`mod` 5) [0 .. 199 :: Int]))
-            , ("k2", DI.fromList (map (\i -> (i * 7) `mod` 3) [0 .. 199 :: Int]))
-            , ("v", DI.fromList [0 .. 199 :: Int])
+            [ "k1" =: map (`mod` 5) [0 .. 199 :: Int]
+            , "k2" =: map (\i -> (i * 7) `mod` 3) [0 .. 199 :: Int]
+            , "v" =: [0 .. 199 :: Int]
             ]
 
 -- | Recompute the reference grouping by key tuple and compare the partitions.

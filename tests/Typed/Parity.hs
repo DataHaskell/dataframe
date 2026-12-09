@@ -9,6 +9,7 @@ import Data.Either (fromRight)
 import qualified Data.Text as T
 import System.Random (mkStdGen)
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Expression.Operators ((./=.))
 import qualified DataFrame.Functions as F
@@ -29,9 +30,9 @@ type S =
 baseDF :: D.DataFrame
 baseDF =
     D.fromColumns
-        [ ("x", DI.fromList [1, 2, 3, 4, 5, 6 :: Int])
-        , ("y", DI.fromList [10.0, 25.0, 30.0, 5.0, 50.0, 12.0 :: Double])
-        , ("g", DI.fromList ["a", "b", "a", "b", "a", "b" :: T.Text])
+        [ "x" =: [1, 2, 3, 4, 5, 6 :: Int]
+        , "y" =: [10.0, 25.0, 30.0, 5.0, 50.0, 12.0 :: Double]
+        , "g" =: ["a", "b", "a", "b", "a", "b" :: T.Text]
         ]
 
 tdf :: DT.TypedDataFrame S
@@ -225,10 +226,10 @@ accessParity =
 
 -- Disjoint frames for the (|||) test.
 leftDF :: D.DataFrame
-leftDF = D.fromColumns [("x", DI.fromList [1, 2 :: Int])]
+leftDF = D.fromColumns ["x" =: [1, 2 :: Int]]
 
 rightDF :: D.DataFrame
-rightDF = D.fromColumns [("y", DI.fromList [1.0, 2.0 :: Double])]
+rightDF = D.fromColumns ["y" =: [1.0, 2.0 :: Double]]
 
 leftT :: DT.TypedDataFrame '[ '("x", Int)]
 leftT = either (error . show) id (DT.freezeWithError leftDF)
@@ -240,8 +241,8 @@ rightT = either (error . show) id (DT.freezeWithError rightDF)
 numericDF :: D.DataFrame
 numericDF =
     D.fromColumns
-        [ ("x", DI.fromList [1, 2, 3 :: Int])
-        , ("y", DI.fromList [1.5, 2.5, 3.5 :: Double])
+        [ "x" =: [1, 2, 3 :: Int]
+        , "y" =: [1.5, 2.5, 3.5 :: Double]
         ]
 
 numericT :: DT.TypedDataFrame '[ '("x", Int), '("y", Double)]

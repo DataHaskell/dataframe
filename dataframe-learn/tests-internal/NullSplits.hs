@@ -25,6 +25,7 @@ import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (Expr (..))
 import DataFrame.Internal.Interpreter (interpret)
 import DataFrame.Model (Fit (..), Predict (..))
+import DataFrameApi ((=:))
 import qualified DataFrameApi as D
 
 tests :: [Test]
@@ -63,7 +64,7 @@ interpretedExpr df e = case interpret @Double df e of
     Left e -> error (show e)
 
 withTarget :: [Double] -> [(T.Text, DI.Column)] -> D.DataFrame
-withTarget y cols = D.fromColumns (("y", DI.fromList y) : cols)
+withTarget y cols = D.fromColumns (("y" =: y) : cols)
 
 maybeCol :: (DI.Columnable a) => [Maybe a] -> DI.Column
 maybeCol = DI.fromVector . V.fromList
@@ -94,7 +95,7 @@ inSampleMatchesInterpret = TestCase $ do
                 [ ("md", maybeCol md)
                 , ("mi", maybeCol mi)
                 , ("mt", maybeCol mt)
-                , ("z", DI.fromList z)
+                , "z" =: z
                 ]
         (t, inSample) = fitAll 6 df (VU.fromList y)
     assertEqual
@@ -139,7 +140,7 @@ boolFlagSplits :: Test
 boolFlagSplits = TestCase $ do
     let flag = [False, True, False, True, True, False]
         y = [if b then 1 else 0 | b <- flag]
-        df = withTarget y [("flag", DI.fromList flag)]
+        df = withTarget y ["flag" =: flag]
         (t, inSample) = fitAll 1 df (VU.fromList y)
     assertEqual "fits exactly" (VU.fromList y) inSample
     assertEqual "interpreted agrees" (VU.fromList y) (interpreted df t)

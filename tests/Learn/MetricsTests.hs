@@ -5,9 +5,9 @@ module Learn.MetricsTests (tests) where
 
 import qualified Control.Exception as E
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
-import qualified DataFrame.Internal.Column as DI
 
 import DataFrame.LinearModel
 import DataFrame.Metrics
@@ -32,11 +32,8 @@ truth3 = VU.fromList [0, 0, 1, 2, 2, 2, 1, 0]
 reg :: D.DataFrame
 reg =
     D.fromColumns
-        [ ("x", DI.fromList ([1 .. 20] :: [Double]))
-        ,
-            ( "y"
-            , DI.fromList ([2 * fromIntegral i + 1 | i <- [1 .. 20 :: Int]] :: [Double])
-            )
+        [ "x" =: ([1 .. 20] :: [Double])
+        , "y" =: ([2 * fromIntegral i + 1 | i <- [1 .. 20 :: Int]] :: [Double])
         ]
 
 testRegressionMetrics :: Test

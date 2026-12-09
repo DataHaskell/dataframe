@@ -8,6 +8,7 @@ import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.DataFrame (getColumn)
@@ -19,8 +20,8 @@ import Test.HUnit (Test (TestCase, TestLabel), assertEqual, assertFailure)
 testData :: D.DataFrame
 testData =
     D.fromColumns
-        [ ("test1", DI.fromList ([1 .. 26] :: [Int]))
-        , ("test2", DI.fromList ['a' .. 'z'])
+        [ "test1" =: ([1 .. 26] :: [Int])
+        , "test2" =: ['a' .. 'z']
         ]
 
 -- Dimensions
@@ -908,8 +909,8 @@ parseDefaultsPerColumnOverrides :: Test
 parseDefaultsPerColumnOverrides = TestCase $ do
     let df =
             D.fromColumns
-                [ ("ages", DI.fromList @T.Text ["1", "2", "3"])
-                , ("notes", DI.fromList @T.Text ["hello", "", "world"])
+                [ "ages" =: (["1", "2", "3"] :: [T.Text])
+                , "notes" =: (["hello", "", "world"] :: [T.Text])
                 ]
         opts =
             D.defaultParseOptions
@@ -944,8 +945,8 @@ parseDefaultsNoSafeReadWithMaybeOverride :: Test
 parseDefaultsNoSafeReadWithMaybeOverride = TestCase $ do
     let df =
             D.fromColumns
-                [ ("x", DI.fromList @T.Text ["1", "2", "3"])
-                , ("y", DI.fromList @T.Text ["a", "", "c"])
+                [ "x" =: (["1", "2", "3"] :: [T.Text])
+                , "y" =: (["a", "", "c"] :: [T.Text])
                 ]
         opts =
             D.defaultParseOptions
@@ -974,8 +975,8 @@ parseDefaultsEitherReadWithNoSafeOverride :: Test
 parseDefaultsEitherReadWithNoSafeOverride = TestCase $ do
     let df =
             D.fromColumns
-                [ ("nums", DI.fromList @T.Text ["10", "20", "30"])
-                , ("tags", DI.fromList @T.Text ["foo", "", "baz"])
+                [ "nums" =: (["10", "20", "30"] :: [T.Text])
+                , "tags" =: (["foo", "", "baz"] :: [T.Text])
                 ]
         opts =
             D.defaultParseOptions
@@ -1005,7 +1006,7 @@ parseDefaultsEmptyOverrides :: Test
 parseDefaultsEmptyOverrides = TestCase $ do
     let df =
             D.fromColumns
-                [("v", DI.fromList @T.Text ["1", "2", "3"])]
+                ["v" =: (["1", "2", "3"] :: [T.Text])]
         opts1 = D.defaultParseOptions{D.sampleSize = 3}
         opts2 = opts1{D.parseSafeOverrides = []}
     assertEqual
@@ -1018,7 +1019,7 @@ parseDefaultsNonExistentOverride :: Test
 parseDefaultsNonExistentOverride = TestCase $ do
     let df =
             D.fromColumns
-                [("a", DI.fromList @T.Text ["1", "2", "3"])]
+                ["a" =: (["1", "2", "3"] :: [T.Text])]
         opts =
             D.defaultParseOptions
                 { D.sampleSize = 3

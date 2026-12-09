@@ -3,11 +3,12 @@
 -- | Must NOT compile: 'impute' requires a nullable expression.
 module ImputePlain where
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 
 df :: D.DataFrame
-df = D.fromColumns [("plain", D.fromList [10 :: Int, 20, 30])]
+df = D.fromColumns ["plain" =: [10 :: Int, 20, 30]]
 
 badImpute :: D.DataFrame
 badImpute = D.impute (F.int "plain") 0 df

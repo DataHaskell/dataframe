@@ -5,7 +5,7 @@
 module Learn.NumericalRigor (tests) where
 
 import qualified DataFrame.Functions as F
-import qualified DataFrame.Internal.Column as DI
+import DataFrameApi ((=:))
 import qualified DataFrameApi as D
 
 import DataFrame.GMM
@@ -169,7 +169,7 @@ testSplitProportions :: Test
 testSplitProportions = TestCase $ do
     let nRows = 4000
         frac = 0.7 :: Double
-        df = D.fromColumns [("x", DI.fromList [1 .. nRows :: Int])]
+        df = D.fromColumns ["x" =: [1 .. nRows :: Int]]
         seeds = [1 .. 25] :: [Int]
         seFrac = sqrt (frac * (1 - frac) / fromIntegral nRows)
     mapM_
@@ -200,7 +200,7 @@ testKMeansInertiaStable = TestCase $ do
     let
         as = [0, 0.1, -0.1, 0.05, -0.05, 10, 10.1, 9.9, 10.05, 9.95] :: [Double]
         bs = [0, -0.1, 0.1, 0.05, -0.05, 10, 9.9, 10.1, 9.95, 10.05] :: [Double]
-        df = D.fromColumns [("a", DI.fromList as), ("b", DI.fromList bs)]
+        df = D.fromColumns ["a" =: as, "b" =: bs]
         fitSeed s =
             kmInertia $
                 fit
@@ -238,22 +238,16 @@ testKMeansInertiaStable = TestCase $ do
 blobsDF :: D.DataFrame
 blobsDF =
     D.fromColumns
-        [
-            ( "a"
-            , DI.fromList ([0, 0.2, -0.1, 0.1, 8, 8.1, 7.9, 8.2, 0.05, 8.05] :: [Double])
-            )
-        ,
-            ( "b"
-            , DI.fromList ([0, -0.1, 0.2, 0.0, 5, 5.2, 4.9, 5.1, 0.1, 5.05] :: [Double])
-            )
+        [ "a" =: ([0, 0.2, -0.1, 0.1, 8, 8.1, 7.9, 8.2, 0.05, 8.05] :: [Double])
+        , "b" =: ([0, -0.1, 0.2, 0.0, 5, 5.2, 4.9, 5.1, 0.1, 5.05] :: [Double])
         ]
 
 -- | Many-cluster frame so k-means++ seeding genuinely depends on the seed.
 spreadDF :: D.DataFrame
 spreadDF =
     D.fromColumns
-        [ ("a", DI.fromList ([0, 1, 2, 10, 11, 12, 20, 21, 22, 30, 31, 32] :: [Double]))
-        , ("b", DI.fromList ([0, 1, 0, 10, 11, 10, 0, 1, 0, 10, 11, 10] :: [Double]))
+        [ "a" =: ([0, 1, 2, 10, 11, 12, 20, 21, 22, 30, 31, 32] :: [Double])
+        , "b" =: ([0, 1, 0, 10, 11, 10, 0, 1, 0, 10, 11, 10] :: [Double])
         ]
 
 -- | k-means: same seed gives an identical model; a different seed can differ.
@@ -287,8 +281,8 @@ testRFFReproducible :: Test
 testRFFReproducible = TestCase $ do
     let clsDF =
             D.fromColumns
-                [ ("x", DI.fromList ([-3, -2, -1, -0.5, 0.5, 1, 2, 3] :: [Double]))
-                , ("label", DI.fromList ([0, 0, 0, 0, 1, 1, 1, 1] :: [Int]))
+                [ "x" =: ([-3, -2, -1, -0.5, 0.5, 1, 2, 3] :: [Double])
+                , "label" =: ([0, 0, 0, 0, 1, 1, 1, 1] :: [Int])
                 ]
         cfg s = defaultRFFConfig{rffD = 40, rffGamma = 0.2, rffSeed = s}
         run s = fit (cfg s) (F.int "label") clsDF
@@ -304,7 +298,7 @@ testRFFReproducible = TestCase $ do
 
 testSplitReproducible :: Test
 testSplitReproducible = TestCase $ do
-    let df = D.fromColumns [("x", DI.fromList [1 .. 200 :: Int])]
+    let df = D.fromColumns ["x" =: [1 .. 200 :: Int]]
         (tr1, te1) = D.randomSplit (mkStdGen 42) 0.6 df
         (tr2, te2) = D.randomSplit (mkStdGen 42) 0.6 df
     assertBool "randomSplit same seed: same train" (tr1 == tr2)

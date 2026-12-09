@@ -2,8 +2,8 @@
 
 module Operations.Take where
 
+import DataFrame ((=:))
 import qualified DataFrame as D
-import qualified DataFrame.Internal.Column as DI
 import qualified DataFrame.Internal.DataFrame as D
 
 import Test.HUnit
@@ -11,8 +11,8 @@ import Test.HUnit
 testData :: D.DataFrame
 testData =
     D.fromColumns
-        [ ("test1", DI.fromList ([1 .. 26] :: [Int]))
-        , ("test2", DI.fromList ['a' .. 'z'])
+        [ "test1" =: ([1 .. 26] :: [Int])
+        , "test2" =: ['a' .. 'z']
         ]
 
 takeWAI :: Test

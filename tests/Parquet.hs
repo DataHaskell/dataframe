@@ -6,6 +6,7 @@ module Parquet where
 
 import Assertions (assertExpectException)
 import Control.Monad (forM_)
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import qualified DataFrame.IO.Parquet as DP
@@ -146,7 +147,7 @@ predicateWithOpts =
     TestCase
         ( assertEqual
             "predicateWithOpts"
-            (D.fromColumns [("id", D.fromList [6 :: Int32, 7])])
+            (D.fromColumns ["id" =: [6 :: Int32, 7]])
             ( unsafePerformIO
                 ( D.readParquetWithOpts
                     ( D.defaultParquetReadOptions
@@ -169,7 +170,7 @@ predicateUsesNonSelectedColumnWithOpts =
     TestCase
         ( assertEqual
             "predicateUsesNonSelectedColumnWithOpts"
-            (D.fromColumns [("bool_col", D.fromList [True, False])])
+            (D.fromColumns ["bool_col" =: [True, False]])
             ( unsafePerformIO
                 ( D.readParquetWithOpts
                     ( D.defaultParquetReadOptions
@@ -722,8 +723,8 @@ nullableIntDecimal = testBothReadParquetPaths $ \readParquet ->
         ( assertEqual
             "nullableIntDecimal"
             ( D.fromColumns
-                [ ("int32_dec", D.fromList [Just (1 :: Double), Nothing, Just 2.5, Just 0.75])
-                , ("int64_dec", D.fromList [Nothing, Just (1234.5 :: Double), Nothing, Just (-5)])
+                [ "int32_dec" =: [Just (1 :: Double), Nothing, Just 2.5, Just 0.75]
+                , "int64_dec" =: [Nothing, Just (1234.5 :: Double), Nothing, Just (-5)]
                 ]
             )
             (unsafePerformIO (readParquet "./tests/data/nullable_int_decimal.parquet"))
@@ -1131,14 +1132,11 @@ timestampNanos = testBothReadParquetPaths $ \readParquet ->
         assertEqual
             "TIMESTAMP(NANOS) decodes to correct UTCTime"
             ( D.fromColumns
-                [
-                    ( "ts"
-                    , D.fromList
-                        [ UTCTime (fromGregorian 2020 1 1) 0
-                        , UTCTime (fromGregorian 2021 6 15) (picosecondsToDiffTime 45045123456789000)
-                        , UTCTime (fromGregorian 1999 12 31) (picosecondsToDiffTime 86399999999999000)
-                        ]
-                    )
+                [ "ts"
+                    =: [ UTCTime (fromGregorian 2020 1 1) 0
+                       , UTCTime (fromGregorian 2021 6 15) (picosecondsToDiffTime 45045123456789000)
+                       , UTCTime (fromGregorian 1999 12 31) (picosecondsToDiffTime 86399999999999000)
+                       ]
                 ]
             )
             (unsafePerformIO (readParquet "./tests/data/timestamp_nanos.parquet"))

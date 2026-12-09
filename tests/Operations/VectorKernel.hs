@@ -7,6 +7,7 @@ module Operations.VectorKernel where
 import Control.Exception (throw)
 import qualified Data.Text as T
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Errors (DataFrameException (..))
 import qualified DataFrame.Functions as F
@@ -42,16 +43,13 @@ interpretOnly aggs gdf =
 grid :: Int -> D.DataFrame
 grid n =
     D.fromColumns
-        [ ("ki", DI.fromList [i `mod` 17 | i <- [0 .. n - 1]])
-        , ("kt", DI.fromList [T.pack ('g' : show (i `mod` 11)) | i <- [0 .. n - 1]])
+        [ "ki" =: [i `mod` 17 | i <- [0 .. n - 1]]
+        , "kt" =: [T.pack ('g' : show (i `mod` 11)) | i <- [0 .. n - 1]]
         , -- A high-cardinality key so the group-range split sees many groups.
-          ("kh", DI.fromList [(i * 2654435761) `mod` 50021 :: Int | i <- [0 .. n - 1]])
-        , ("vi", DI.fromList [(i * 31 + 7) `mod` 1000 - 500 :: Int | i <- [0 .. n - 1]])
-        , ("vj", DI.fromList [(i * 13) `mod` 97 :: Int | i <- [0 .. n - 1]])
-        ,
-            ( "vd"
-            , DI.fromList [fromIntegral ((i * 7) `mod` 211) / 3 :: Double | i <- [0 .. n - 1]]
-            )
+          "kh" =: [(i * 2654435761) `mod` 50021 :: Int | i <- [0 .. n - 1]]
+        , "vi" =: [(i * 31 + 7) `mod` 1000 - 500 :: Int | i <- [0 .. n - 1]]
+        , "vj" =: [(i * 13) `mod` 97 :: Int | i <- [0 .. n - 1]]
+        , "vd" =: [fromIntegral ((i * 7) `mod` 211) / 3 :: Double | i <- [0 .. n - 1]]
         ]
 
 vi, vj :: Expr Int

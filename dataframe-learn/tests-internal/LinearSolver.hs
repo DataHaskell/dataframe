@@ -8,6 +8,7 @@ import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (getColumns)
 import DataFrame.Internal.Interpreter (interpret)
 import DataFrame.LinearSolver
+import DataFrameApi ((=:))
 import qualified DataFrameApi as D
 
 import Data.List (sort)
@@ -363,8 +364,8 @@ testB1ExprWellTyped = TestCase $ do
         expr = modelToExpr model
         df =
             D.fromColumns
-                [ ("x", DI.fromList ([0.0, 1.0, 2.0] :: [Double]))
-                , ("y", DI.fromList ([0.0, 0.0, 5.0] :: [Double]))
+                [ "x" =: ([0.0, 1.0, 2.0] :: [Double])
+                , "y" =: ([0.0, 0.0, 5.0] :: [Double])
                 ]
         manual =
             [ (1.0 * 0.0 - 2.0 * 0.0 + 0.5) > 0

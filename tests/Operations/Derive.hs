@@ -7,6 +7,7 @@ module Operations.Derive where
 
 import qualified Data.Text as T
 import qualified Data.Vector as V
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Internal.Column as DI
@@ -18,9 +19,9 @@ import Test.HUnit
 
 values :: [(T.Text, DI.Column)]
 values =
-    [ ("test1", DI.fromList ([1 .. 26] :: [Int]))
-    , ("test2", DI.fromList (map show ['a' .. 'z']))
-    , ("test3", DI.fromList ['a' .. 'z'])
+    [ "test1" =: ([1 .. 26] :: [Int])
+    , "test2" =: map show ['a' .. 'z']
+    , "test3" =: ['a' .. 'z']
     ]
 
 testData :: D.DataFrame

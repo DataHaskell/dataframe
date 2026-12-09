@@ -48,9 +48,9 @@ tests = [prop_sampleM]
 verbFixture :: DataFrame
 verbFixture =
     D.fromColumns
-        [ ("A", DI.fromList ([3, 1, 2] :: [Int]))
-        , ("B", DI.fromList (["x", "y", "z"] :: [T.Text]))
-        , ("C", DI.fromList ([1.0, 2.0, 3.0] :: [Double]))
+        [ "A" =: ([3, 1, 2] :: [Int])
+        , "B" =: (["x", "y", "z"] :: [T.Text])
+        , "C" =: ([1.0, 2.0, 3.0] :: [Double])
         ]
 
 selectMKeepsColumns :: H.Test

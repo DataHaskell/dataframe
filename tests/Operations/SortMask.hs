@@ -11,6 +11,7 @@ import qualified Data.List as L
 import Data.Ord (Down (..), comparing)
 import qualified Data.Vector.Unboxed as VU
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (maskIndices)
@@ -39,7 +40,7 @@ intSort :: Bool -> Test
 intSort desc = TestCase $ do
     let n = 300000
         ks = map (subtract 500) (draws 7 1000 n)
-        df = D.fromColumns [("k", DI.fromList ks), ("v", DI.fromList [0 .. n - 1 :: Int])]
+        df = D.fromColumns ["k" =: ks, "v" =: [0 .. n - 1 :: Int]]
         ord = if desc then D.Desc (F.int "k") else D.Asc (F.int "k")
         expected = if desc then stableOrder Down ks else stableOrder id ks
     assertEqual
@@ -50,7 +51,7 @@ intSort desc = TestCase $ do
 narrowSort :: Test
 narrowSort = TestCase $ do
     let ks = map (fromIntegral . subtract 50) (draws 8 100 5000) :: [Int32]
-        df = D.fromColumns [("k", DI.fromList ks), ("v", DI.fromList [0 .. 4999 :: Int])]
+        df = D.fromColumns ["k" =: ks, "v" =: [0 .. 4999 :: Int]]
     assertEqual
         "Int32 sort"
         (stableOrder id ks)
@@ -63,7 +64,7 @@ doubleSort = TestCase $ do
             [0.0, -0.0, 1.5, -2.25, 1 / 0, -(1 / 0), 0.0, 1.5, -1.0e-300, 1.0e-300] ::
                 [Double]
         df =
-            D.fromColumns [("k", DI.fromList ks), ("v", DI.fromList [0 .. length ks - 1])]
+            D.fromColumns ["k" =: ks, "v" =: [0 .. length ks - 1]]
     assertEqual
         "Double sort"
         (stableOrder id ks)
@@ -77,7 +78,7 @@ doubleSort = TestCase $ do
 nanSort :: Test
 nanSort = TestCase $ do
     let ks = [2, 0 / 0, 1, 3] :: [Double]
-        df = D.fromColumns [("k", DI.fromList ks), ("v", DI.fromList [0 .. 3 :: Int])]
+        df = D.fromColumns ["k" =: ks, "v" =: [0 .. 3 :: Int]]
     assertEqual
         "NaN sort length"
         4

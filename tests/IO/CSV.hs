@@ -1,14 +1,13 @@
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE TypeApplications #-}
 
 module IO.CSV where
 
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.IO.CSV (fromCsv, fromCsvBytes)
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.DataFrame (DataFrame (..), toCsv)
 import Test.HUnit (
     Test (TestCase, TestLabel),
@@ -47,8 +46,8 @@ fromCsvRoundTrip :: Test
 fromCsvRoundTrip = TestLabel "fromCsv_roundTrip" $ TestCase $ do
     let df =
             D.fromColumns
-                [ ("a", DI.fromList @Int [1, 2, 3])
-                , ("b", DI.fromList @T.Text ["hello", "world", "test"])
+                [ "a" =: ([1, 2, 3] :: [Int])
+                , "b" =: (["hello", "world", "test"] :: [T.Text])
                 ]
     let csvString = T.unpack (toCsv df)
     result <- fromCsv csvString
@@ -66,8 +65,8 @@ fromCsvBytesRoundTrip :: Test
 fromCsvBytesRoundTrip = TestLabel "fromCsvBytes_roundTrip" $ TestCase $ do
     let df =
             D.fromColumns
-                [ ("x", DI.fromList @Int [10, 20])
-                , ("y", DI.fromList @Double [1.5, 2.5])
+                [ "x" =: ([10, 20] :: [Int])
+                , "y" =: ([1.5, 2.5] :: [Double])
                 ]
     let bs = BL.fromStrict (TE.encodeUtf8 (toCsv df))
     df' <- fromCsvBytes bs

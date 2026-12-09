@@ -9,10 +9,10 @@ import qualified Data.Text as T
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (TypedColumn (..), toVector)
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (Expr)
 import DataFrame.Internal.Interpreter (interpret)
 
@@ -45,12 +45,9 @@ close tol a b = abs (a - b) <= tol
 twoSegDF :: D.DataFrame
 twoSegDF =
     D.fromColumns
-        [ ("g", DI.fromList (replicate 4 ("a" :: T.Text) ++ replicate 4 "b"))
-        , ("x", DI.fromList xs)
-        ,
-            ( "y"
-            , DI.fromList ([2 * x + 1 | x <- take 4 xs] ++ [(-3) * x + 5 | x <- drop 4 xs])
-            )
+        [ "g" =: (replicate 4 ("a" :: T.Text) ++ replicate 4 "b")
+        , "x" =: xs
+        , "y" =: ([2 * x + 1 | x <- take 4 xs] ++ [(-3) * x + 5 | x <- drop 4 xs])
         ]
   where
     xs = [1, 2, 3, 4, 1, 2, 3, 4] :: [Double]
@@ -89,9 +86,9 @@ routingTests =
             fb = smFallback m
             unseen =
                 D.fromColumns
-                    [ ("g", DI.fromList (["c"] :: [T.Text]))
-                    , ("x", DI.fromList ([2.0] :: [Double]))
-                    , ("y", DI.fromList ([0.0] :: [Double]))
+                    [ "g" =: (["c"] :: [T.Text])
+                    , "x" =: ([2.0] :: [Double])
+                    , "y" =: ([0.0] :: [Double])
                     ]
             p = case interpD unseen (predict m) of
                 [p'] -> p'
@@ -106,9 +103,9 @@ genericityTests =
         let labels = replicate 4 ("pos" :: T.Text) ++ replicate 4 "neg"
             df =
                 D.fromColumns
-                    [ ("g", DI.fromList (replicate 4 ("a" :: T.Text) ++ replicate 4 "b"))
-                    , ("x", DI.fromList ([1, 2, 3, 4, 1, 2, 3, 4] :: [Double]))
-                    , ("label", DI.fromList labels)
+                    [ "g" =: (replicate 4 ("a" :: T.Text) ++ replicate 4 "b")
+                    , "x" =: ([1, 2, 3, 4, 1, 2, 3, 4] :: [Double])
+                    , "label" =: labels
                     ]
             m = fit (lowFloor (segmented defaultLogisticConfig)) (F.text "label") df
             preds = interpT df (predict m)
@@ -125,10 +122,10 @@ selectionTests =
     [ "segmentOn picks only the named column" ~: do
         let df =
                 D.fromColumns
-                    [ ("g", DI.fromList (replicate 4 ("a" :: T.Text) ++ replicate 4 "b"))
-                    , ("h", DI.fromList (cycle3 8))
-                    , ("x", DI.fromList ([1, 2, 3, 4, 1, 2, 3, 4] :: [Double]))
-                    , ("y", DI.fromList ([1, 2, 3, 4, 5, 6, 7, 8] :: [Double]))
+                    [ "g" =: (replicate 4 ("a" :: T.Text) ++ replicate 4 "b")
+                    , "h" =: cycle3 8
+                    , "x" =: ([1, 2, 3, 4, 1, 2, 3, 4] :: [Double])
+                    , "y" =: ([1, 2, 3, 4, 5, 6, 7, 8] :: [Double])
                     ]
             m =
                 fit
@@ -139,10 +136,10 @@ selectionTests =
     , "cardinality cap skips high-cardinality text" ~: do
         let df =
                 D.fromColumns
-                    [ ("g", DI.fromList (replicate 4 ("a" :: T.Text) ++ replicate 4 "b"))
-                    , ("k", DI.fromList (map (T.pack . show) [1 .. 8 :: Int]))
-                    , ("x", DI.fromList ([1, 2, 3, 4, 1, 2, 3, 4] :: [Double]))
-                    , ("y", DI.fromList ([1, 2, 3, 4, 5, 6, 7, 8] :: [Double]))
+                    [ "g" =: (replicate 4 ("a" :: T.Text) ++ replicate 4 "b")
+                    , "k" =: map (T.pack . show) [1 .. 8 :: Int]
+                    , "x" =: ([1, 2, 3, 4, 1, 2, 3, 4] :: [Double])
+                    , "y" =: ([1, 2, 3, 4, 5, 6, 7, 8] :: [Double])
                     ]
             cfg = (lowFloor (segmented defaultLinearConfig)){segMaxCard = 2}
             m = fit cfg (F.double "y") df
@@ -159,9 +156,9 @@ nullTests =
                     [Maybe T.Text]
             df =
                 D.fromColumns
-                    [ ("g", DI.fromList gcol)
-                    , ("x", DI.fromList ([1, 2, 3, 9, 1, 2, 3, 9] :: [Double]))
-                    , ("y", DI.fromList ([3, 5, 7, 0, 2, -1, -4, 0] :: [Double]))
+                    [ "g" =: gcol
+                    , "x" =: ([1, 2, 3, 9, 1, 2, 3, 9] :: [Double])
+                    , "y" =: ([3, 5, 7, 0, 2, -1, -4, 0] :: [Double])
                     ]
             m = fit (lowFloor (segmented defaultLinearConfig)) (F.double "y") df
         -- Only "a" and "b" appear as segments; "null" is never a key.
@@ -183,9 +180,9 @@ guardTests =
     [ "int feature error points at toDouble" ~: do
         let df =
                 D.fromColumns
-                    [ ("g", DI.fromList (replicate 4 ("a" :: T.Text) ++ replicate 4 "b"))
-                    , ("n", DI.fromList ([1, 2, 3, 4, 5, 6, 7, 8] :: [Int]))
-                    , ("y", DI.fromList ([1, 2, 3, 4, 5, 6, 7, 8] :: [Double]))
+                    [ "g" =: (replicate 4 ("a" :: T.Text) ++ replicate 4 "b")
+                    , "n" =: ([1, 2, 3, 4, 5, 6, 7, 8] :: [Int])
+                    , "y" =: ([1, 2, 3, 4, 5, 6, 7, 8] :: [Double])
                     ]
         r <- fitErr df
         case r of
@@ -197,15 +194,12 @@ guardTests =
     , "nullable feature error points at dropping" ~: do
         let df =
                 D.fromColumns
-                    [ ("g", DI.fromList (replicate 4 ("a" :: T.Text) ++ replicate 4 "b"))
-                    ,
-                        ( "z"
-                        , DI.fromList
-                            ( [Just 1, Nothing, Just 3, Just 4, Just 5, Just 6, Just 7, Just 8] ::
+                    [ "g" =: (replicate 4 ("a" :: T.Text) ++ replicate 4 "b")
+                    , "z"
+                        =: ( [Just 1, Nothing, Just 3, Just 4, Just 5, Just 6, Just 7, Just 8] ::
                                 [Maybe Double]
-                            )
-                        )
-                    , ("y", DI.fromList ([1, 2, 3, 4, 5, 6, 7, 8] :: [Double]))
+                           )
+                    , "y" =: ([1, 2, 3, 4, 5, 6, 7, 8] :: [Double])
                     ]
         r <- fitErr df
         case r of
@@ -217,9 +211,9 @@ guardTests =
     , "well-typed frame fits after casting/dropping" ~: do
         let df =
                 D.fromColumns
-                    [ ("g", DI.fromList (replicate 4 ("a" :: T.Text) ++ replicate 4 "b"))
-                    , ("n", DI.fromList ([1, 2, 3, 4, 5, 6, 7, 8] :: [Double]))
-                    , ("y", DI.fromList ([1, 2, 3, 4, 5, 6, 7, 8] :: [Double]))
+                    [ "g" =: (replicate 4 ("a" :: T.Text) ++ replicate 4 "b")
+                    , "n" =: ([1, 2, 3, 4, 5, 6, 7, 8] :: [Double])
+                    , "y" =: ([1, 2, 3, 4, 5, 6, 7, 8] :: [Double])
                     ]
             m = fit (lowFloor (segmented defaultLinearConfig)) (F.double "y") df
         assertEqual "two segments" 2 (length (smSegments m))
@@ -230,9 +224,9 @@ diagnosticTests =
     [ "undersized segment falls back, diagnostics correct" ~: do
         let df =
                 D.fromColumns
-                    [ ("g", DI.fromList (replicate 4 ("a" :: T.Text) ++ ["b"]))
-                    , ("x", DI.fromList ([1, 2, 3, 4, 9] :: [Double]))
-                    , ("y", DI.fromList ([3, 5, 7, 9, 0] :: [Double]))
+                    [ "g" =: (replicate 4 ("a" :: T.Text) ++ ["b"])
+                    , "x" =: ([1, 2, 3, 4, 9] :: [Double])
+                    , "y" =: ([3, 5, 7, 9, 0] :: [Double])
                     ]
             m = fit (lowFloor (segmented defaultLinearConfig)) (F.double "y") df
         assertEqual "one local segment" 1 (length (smSegments m))

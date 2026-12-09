@@ -9,6 +9,7 @@ import Control.Exception (SomeException, evaluate, try)
 import Data.Function ((&))
 import qualified Data.Text as T
 import qualified Data.Vector as V
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Expression.Operators (as, (.*), (.+), (.-), (./), (.==))
 import qualified DataFrame.Functions as F
@@ -25,7 +26,7 @@ import Test.HUnit
 testData :: D.DataFrame
 testData =
     D.fromColumns
-        [ ("x", DI.fromList ([1, 2, 3] :: [Int]))
+        [ "x" =: ([1, 2, 3] :: [Int])
         , ("y", DI.fromVector (V.fromList [Just 10, Nothing, Just 30 :: Maybe Int]))
         ]
 
@@ -219,9 +220,9 @@ nullLift2IntInt =
 crossData :: D.DataFrame
 crossData =
     D.fromColumns
-        [ ("x", DI.fromList ([1, 2, 3] :: [Int]))
+        [ "x" =: ([1, 2, 3] :: [Int])
         , ("y", DI.fromVector (V.fromList [Just 10, Nothing, Just 30 :: Maybe Int]))
-        , ("d", DI.fromList ([1.5, 2.5, 3.5] :: [Double]))
+        , "d" =: ([1.5, 2.5, 3.5] :: [Double])
         ,
             ( "md"
             , DI.fromVector (V.fromList [Just 10.5, Nothing, Just 30.5 :: Maybe Double])
@@ -441,9 +442,9 @@ mulMaybeIntMaybeDouble =
 divData :: D.DataFrame
 divData =
     D.fromColumns
-        [ ("x", DI.fromList ([2, 4, 6] :: [Int]))
+        [ "x" =: ([2, 4, 6] :: [Int])
         , ("y", DI.fromVector (V.fromList [Just 4, Nothing, Just 6 :: Maybe Int]))
-        , ("d", DI.fromList ([1.0, 2.0, 3.0] :: [Double]))
+        , "d" =: ([1.0, 2.0, 3.0] :: [Double])
         ,
             ( "md"
             , DI.fromVector (V.fromList [Just 1.0, Nothing, Just 3.0 :: Maybe Double])
@@ -718,7 +719,7 @@ nullsInOneGroupValues =
 nullsInOneGroup :: D.DataFrame
 nullsInOneGroup =
     D.fromColumns
-        [ ("k", DI.fromList interleavedKeys)
+        [ "k" =: interleavedKeys
         , ("v", DI.fromVector (V.fromList nullsInOneGroupValues))
         ]
 
@@ -730,7 +731,7 @@ nullsInBothGroupsValues =
 nullsInBothGroups :: D.DataFrame
 nullsInBothGroups =
     D.fromColumns
-        [ ("k", DI.fromList interleavedKeys)
+        [ "k" =: interleavedKeys
         , ("v", DI.fromVector (V.fromList nullsInBothGroupsValues))
         ]
 
@@ -744,8 +745,8 @@ sumGroupedNullable df =
 expectedGroupSums :: [Double] -> D.DataFrame
 expectedGroupSums sums =
     D.fromColumns
-        [ ("k", DI.fromList (["a", "b"] :: [T.Text]))
-        , ("s", DI.fromList sums)
+        [ "k" =: (["a", "b"] :: [T.Text])
+        , "s" =: sums
         ]
 
 sumMaybeOverInterleavedGroups :: Test
@@ -778,8 +779,8 @@ groupedNullableStat stat df =
 expectedGroupStats :: [Maybe Double] -> D.DataFrame
 expectedGroupStats stats =
     D.fromColumns
-        [ ("k", DI.fromList (["a", "b"] :: [T.Text]))
-        , ("s", DI.fromList stats)
+        [ "k" =: (["a", "b"] :: [T.Text])
+        , "s" =: stats
         ]
 
 groupedStatCase ::
@@ -837,7 +838,7 @@ medianMaybeAllNullGroup =
 stddevFrame :: D.DataFrame
 stddevFrame =
     D.fromColumns
-        [ ("k", DI.fromList (["a", "a", "a", "b"] :: [T.Text]))
+        [ "k" =: (["a", "a", "a", "b"] :: [T.Text])
         ,
             ( "v"
             , DI.fromVector

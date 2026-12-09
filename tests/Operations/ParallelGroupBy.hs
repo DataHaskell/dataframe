@@ -12,6 +12,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Internal (Text (Text))
 import qualified Data.Vector.Unboxed as VU
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Expression.Operators ((./=.))
 import qualified DataFrame.Functions as F
@@ -31,16 +32,16 @@ sameGrouping a b =
         && DD.rowToGroup a == DD.rowToGroup b
 
 mkInt :: T.Text -> [Int] -> (T.Text, DI.Column)
-mkInt name xs = (name, DI.fromList xs)
+mkInt name xs = name =: xs
 
 mkText :: T.Text -> [T.Text] -> (T.Text, DI.Column)
-mkText name xs = (name, DI.fromList xs)
+mkText name xs = name =: xs
 
 mkDouble :: T.Text -> [Double] -> (T.Text, DI.Column)
-mkDouble name xs = (name, DI.fromList xs)
+mkDouble name xs = name =: xs
 
 mkMaybeInt :: T.Text -> [Maybe Int] -> (T.Text, DI.Column)
-mkMaybeInt name xs = (name, DI.fromList xs)
+mkMaybeInt name xs = name =: xs
 
 -- | Build a frame of @n@ rows with several key columns and a value column.
 caseFrame :: Int -> DD.DataFrame

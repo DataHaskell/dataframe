@@ -7,6 +7,7 @@ module Operations.ExprParse (tests) where
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import qualified Data.Vector.Unboxed as VU
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Expression.Parse
 import qualified DataFrame.Functions as F
@@ -17,10 +18,10 @@ import Test.HUnit
 frame :: D.DataFrame
 frame =
     D.fromColumns
-        [ ("Age", D.fromList [25, 41, 63, 18 :: Int])
-        , ("Departure/Arrival time convenient", D.fromList [0, 3, 5, 2 :: Int])
-        , ("Class", D.fromList ["Business", "Eco", "Eco Plus", "Eco" :: T.Text])
-        , ("Arrival Delay in Minutes", D.fromList [0, 12.5, 3, 0 :: Double])
+        [ "Age" =: [25, 41, 63, 18 :: Int]
+        , "Departure/Arrival time convenient" =: [0, 3, 5, 2 :: Int]
+        , "Class" =: ["Business", "Eco", "Eco Plus", "Eco" :: T.Text]
+        , "Arrival Delay in Minutes" =: [0, 12.5, 3, 0 :: Double]
         ]
 
 -- A fitted-tree shape: cast threshold, Text inequality, operator-char name.

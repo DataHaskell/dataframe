@@ -51,6 +51,7 @@ import DataFrame.Internal.Data.PackedText (mkPackedContiguous)
 import DataFrame.Internal.Expression (Expr (..), eqExpr, getColumns)
 import DataFrame.Internal.Interpreter (interpret)
 import qualified DataFrame.LinearSolver
+import DataFrameApi ((=:))
 import qualified DataFrameApi as D
 
 import Control.Monad (zipWithM_)
@@ -76,8 +77,8 @@ requireTargetInfo target df = case mkTargetInfo @T.Text target df of
 fixtureDF :: D.DataFrame
 fixtureDF =
     D.fromColumns
-        [ ("label", DI.fromList (["A", "B", "A", "C"] :: [T.Text]))
-        , ("x", DI.fromList ([1.0, 2.0, 3.0, 4.0] :: [Double]))
+        [ "label" =: (["A", "B", "A", "C"] :: [T.Text])
+        , "x" =: ([1.0, 2.0, 3.0, 4.0] :: [Double])
         ]
 
 allIndices :: V.Vector Int
@@ -140,8 +141,8 @@ carePointsBothCorrect :: Test
 carePointsBothCorrect = TestCase $ do
     let df2 =
             D.fromColumns
-                [ ("label", DI.fromList (["A", "A"] :: [T.Text]))
-                , ("x", DI.fromList ([1.0, 2.0] :: [Double]))
+                [ "label" =: (["A", "A"] :: [T.Text])
+                , "x" =: ([1.0, 2.0] :: [Double])
                 ]
         cps =
             identifyCarePoints @T.Text
@@ -156,8 +157,8 @@ majorityVoteTest :: Test
 majorityVoteTest = TestCase $ do
     let df =
             D.fromColumns
-                [ ("label", DI.fromList (["cat", "dog", "cat", "cat"] :: [T.Text]))
-                , ("x", DI.fromList ([1.0, 2.0, 3.0, 4.0] :: [Double]))
+                [ "label" =: (["cat", "dog", "cat", "cat"] :: [T.Text])
+                , "x" =: ([1.0, 2.0, 3.0, 4.0] :: [Double])
                 ]
     assertEqual
         "majority is cat (3 votes)"
@@ -168,8 +169,8 @@ majorityVoteSubset :: Test
 majorityVoteSubset = TestCase $ do
     let df =
             D.fromColumns
-                [ ("label", DI.fromList (["cat", "dog", "cat", "cat"] :: [T.Text]))
-                , ("x", DI.fromList ([1.0, 2.0, 3.0, 4.0] :: [Double]))
+                [ "label" =: (["cat", "dog", "cat", "cat"] :: [T.Text])
+                , "x" =: ([1.0, 2.0, 3.0, 4.0] :: [Double])
                 ]
         result = majorityValueFromIndices @T.Text "label" df (V.fromList [0, 1, 3])
     assertEqual "majority from subset [0,1,3] is cat" "cat" result
@@ -178,8 +179,8 @@ computeLossZero :: Test
 computeLossZero = TestCase $ do
     let df =
             D.fromColumns
-                [ ("label", DI.fromList (["A", "A", "B", "B"] :: [T.Text]))
-                , ("x", DI.fromList ([1.0, 2.0, 3.0, 4.0] :: [Double]))
+                [ "label" =: (["A", "A", "B", "B"] :: [T.Text])
+                , "x" =: ([1.0, 2.0, 3.0, 4.0] :: [Double])
                 ]
         stump = Branch splitCond (Leaf "A") (Leaf "B") :: Tree T.Text
         loss = computeTreeLoss @T.Text "label" df (V.fromList [0, 1, 2, 3]) stump
@@ -189,8 +190,8 @@ computeLossHalf :: Test
 computeLossHalf = TestCase $ do
     let df =
             D.fromColumns
-                [ ("label", DI.fromList (["A", "A", "B", "B"] :: [T.Text]))
-                , ("x", DI.fromList ([1.0, 2.0, 3.0, 4.0] :: [Double]))
+                [ "label" =: (["A", "A", "B", "B"] :: [T.Text])
+                , "x" =: ([1.0, 2.0, 3.0, 4.0] :: [Double])
                 ]
         constTree = Leaf "A" :: Tree T.Text
         loss = computeTreeLoss @T.Text "label" df (V.fromList [0, 1, 2, 3]) constTree
@@ -253,8 +254,8 @@ sepDF =
     let xs = map fromIntegral [1 .. 20 :: Int] :: [Double]
         labels = map (\x -> if x <= 10.0 then "pos" else "neg") xs :: [T.Text]
      in D.fromColumns
-            [ ("label", DI.fromList labels)
-            , ("x", DI.fromList xs)
+            [ "label" =: labels
+            , "x" =: xs
             ]
 
 -- Candidate conditions that bracket the decision boundary
@@ -310,8 +311,8 @@ taoConvergesPureLabels :: Test
 taoConvergesPureLabels = TestCase $ do
     let df =
             D.fromColumns
-                [ ("label", DI.fromList (replicate 10 ("A" :: T.Text)))
-                , ("x", DI.fromList ([1.0 .. 10.0] :: [Double]))
+                [ "label" =: replicate 10 ("A" :: T.Text)
+                , "x" =: ([1.0 .. 10.0] :: [Double])
                 ]
         indices = V.enumFromN 0 10
         initTree = Leaf "A" :: Tree T.Text
@@ -340,8 +341,8 @@ gridPairs = [(x, y) | y <- [1 .. 4], x <- [1 .. 4]]
 gridBaseDF :: D.DataFrame
 gridBaseDF =
     D.fromColumns
-        [ ("x", DI.fromList (map fst gridPairs))
-        , ("y", DI.fromList (map snd gridPairs))
+        [ "x" =: map fst gridPairs
+        , "y" =: map snd gridPairs
         ]
 
 taoRecoversSingleObliqueDerived :: Test
@@ -467,7 +468,7 @@ taoLinearRecoversObliqueFromAxisAlignedPool = TestCase $ do
 nullableSepDF :: D.DataFrame
 nullableSepDF =
     D.fromColumns
-        [ ("label", DI.fromList (replicate 6 "pos" ++ replicate 6 "neg" :: [T.Text]))
+        [ "label" =: (replicate 6 "pos" ++ replicate 6 "neg" :: [T.Text])
         ,
             ( "x"
             , DI.fromVector
@@ -483,7 +484,7 @@ nullableSepDF =
 nullsMixedDF :: D.DataFrame
 nullsMixedDF =
     D.fromColumns
-        [ ("label", DI.fromList (["pos", "pos", "pos", "neg", "neg", "neg"] :: [T.Text]))
+        [ "label" =: (["pos", "pos", "pos", "neg", "neg", "neg"] :: [T.Text])
         ,
             ( "x"
             , DI.fromVector
@@ -508,7 +509,7 @@ numericColsNullableIntTest :: Test
 numericColsNullableIntTest = TestCase $ do
     let df =
             D.fromColumns
-                [ ("label", DI.fromList (["pos", "neg"] :: [T.Text]))
+                [ "label" =: (["pos", "neg"] :: [T.Text])
                 ,
                     ( "n"
                     , DI.fromVector (V.fromList [Just (1 :: Int), Just 2] :: V.Vector (Maybe Int))
@@ -530,7 +531,7 @@ nullValueRoutesFalseTest :: Test
 nullValueRoutesFalseTest = TestCase $ do
     let df =
             D.fromColumns
-                [ ("label", DI.fromList (["A", "B"] :: [T.Text]))
+                [ "label" =: (["A", "B"] :: [T.Text])
                 ,
                     ( "x"
                     , DI.fromVector
@@ -578,7 +579,7 @@ numericExprsWithTermsMixedTest = TestCase $ do
                     , DI.fromVector
                         (V.fromList [Just 1.0, Just 2.0, Just 3.0] :: V.Vector (Maybe Double))
                     )
-                , ("y", DI.fromList ([4.0, 5.0, 6.0] :: [Double]))
+                , "y" =: ([4.0, 5.0, 6.0] :: [Double])
                 ]
         cfg = defaultSynthConfig{maxExprDepth = 2, enableArithOps = True}
         exprs = numericExprsWithTerms cfg df
@@ -692,8 +693,8 @@ probsFromIndicesBasic :: Test
 probsFromIndicesBasic = TestCase $ do
     let df =
             D.fromColumns
-                [ ("label", DI.fromList (["A", "A", "B"] :: [T.Text]))
-                , ("x", DI.fromList ([1.0, 2.0, 3.0] :: [Double]))
+                [ "label" =: (["A", "A", "B"] :: [T.Text])
+                , "x" =: ([1.0, 2.0, 3.0] :: [Double])
                 ]
         probs = probsFromIndices @T.Text "label" df (V.fromList [0, 1, 2])
     assertBool "A prob ≈ 2/3" (abs (probs M.! "A" - 2 / 3) < 1e-9)
@@ -704,8 +705,8 @@ probsFromIndicesSubset :: Test
 probsFromIndicesSubset = TestCase $ do
     let df =
             D.fromColumns
-                [ ("label", DI.fromList (["A", "A", "B", "B"] :: [T.Text]))
-                , ("x", DI.fromList ([1.0, 2.0, 3.0, 4.0] :: [Double]))
+                [ "label" =: (["A", "A", "B", "B"] :: [T.Text])
+                , "x" =: ([1.0, 2.0, 3.0, 4.0] :: [Double])
                 ]
         probs = probsFromIndices @T.Text "label" df (V.fromList [0, 1])
     assertEqual "only rows 0,1 → A:1.0" (M.fromList [("A", 1.0)]) probs
@@ -721,8 +722,8 @@ buildProbTreeLeaf :: Test
 buildProbTreeLeaf = TestCase $ do
     let df =
             D.fromColumns
-                [ ("label", DI.fromList (["A", "A", "A"] :: [T.Text]))
-                , ("x", DI.fromList ([1.0, 2.0, 3.0] :: [Double]))
+                [ "label" =: (["A", "A", "A"] :: [T.Text])
+                , "x" =: ([1.0, 2.0, 3.0] :: [Double])
                 ]
         pt = buildProbTree @T.Text (Leaf "A") "label" df (V.fromList [0, 1, 2])
     case pt of
@@ -919,11 +920,11 @@ taoLinearProducesSparsity = TestCase $ do
             ]
         df =
             D.fromColumns
-                [ ("label", DI.fromList labels)
-                , ("a", DI.fromList avals)
-                , ("b", DI.fromList bs)
-                , ("c", DI.fromList cs)
-                , ("d", DI.fromList ds)
+                [ "label" =: labels
+                , "a" =: avals
+                , "b" =: bs
+                , "c" =: cs
+                , "d" =: ds
                 ]
         cfg =
             defaultTreeConfig
@@ -954,9 +955,9 @@ taoLinearDoesNotUseTarget = TestCase $ do
         targets = [if even i then 1.0 else 0.0 :: Double | i <- [0 .. n - 1]]
         df =
             D.fromColumns
-                [ ("target", DI.fromList targets)
-                , ("a", DI.fromList as)
-                , ("b", DI.fromList bs)
+                [ "target" =: targets
+                , "a" =: as
+                , "b" =: bs
                 ]
         cfg =
             defaultTreeConfig
@@ -1141,8 +1142,8 @@ testCategoricalNullableBinary = TestCase $ do
 threshFixtureDF :: D.DataFrame
 threshFixtureDF =
     D.fromColumns
-        [ ("x", DI.fromList ([0.0, 1.0, 2.0, 3.0, 4.0, 5.0] :: [Double]))
-        , ("y", DI.fromList ([5.0, 4.0, 3.0, 2.0, 1.0, 0.0] :: [Double]))
+        [ "x" =: ([0.0, 1.0, 2.0, 3.0, 4.0, 5.0] :: [Double])
+        , "y" =: ([5.0, 4.0, 3.0, 2.0, 1.0, 0.0] :: [Double])
         ]
 
 materializeOrFail :: Expr Bool -> CondVec
@@ -1327,7 +1328,7 @@ obliqueOnIntColumns = TestCase $ do
         labels = [if a + b > 9 then "yes" else "no" | (a, b) <- zip as bs] :: [T.Text]
         df =
             D.fromColumns
-                [("a", DI.fromList as), ("b", DI.fromList bs), ("label", DI.fromList labels)]
+                ["a" =: as, "b" =: bs, "label" =: labels]
         cps =
             [ CarePoint i (if l == "yes" then GoRight else GoLeft)
             | (i, l) <- zip [0 ..] labels

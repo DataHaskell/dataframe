@@ -7,6 +7,7 @@ module LazyParity (tests) where
 import qualified Data.Map.Strict as M
 import Data.Text (Text)
 import qualified Data.Text as T
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Expression.Operators (as, (.=), (.>.), (|>))
 import qualified DataFrame.Functions as F
@@ -46,25 +47,19 @@ customersSchema =
 ordersFrame :: Int -> D.DataFrame
 ordersFrame n =
     D.fromColumns
-        [ ("order_id", DI.fromList [0 .. n - 1])
-        ,
-            ( "customer_id"
-            , DI.fromList
-                [if i `mod` 10 == 0 then 9_000_000 + i else i `mod` 257 | i <- [0 .. n - 1]]
-            )
-        , ("amount", DI.fromList [fromIntegral i * 1.5 :: Double | i <- [0 .. n - 1]])
-        ,
-            ( "discount"
-            , DI.fromList [fromIntegral (i `mod` 7) * 0.25 :: Double | i <- [0 .. n - 1]]
-            )
+        [ "order_id" =: [0 .. n - 1]
+        , "customer_id"
+            =: [if i `mod` 10 == 0 then 9_000_000 + i else i `mod` 257 | i <- [0 .. n - 1]]
+        , "amount" =: [fromIntegral i * 1.5 :: Double | i <- [0 .. n - 1]]
+        , "discount" =: [fromIntegral (i `mod` 7) * 0.25 :: Double | i <- [0 .. n - 1]]
         ]
 
 customersFrame :: Int -> D.DataFrame
 customersFrame m =
     D.fromColumns
-        [ ("customer_id", DI.fromList [0 .. m - 1])
-        , ("region", DI.fromList [T.pack ("r" ++ show (i `mod` 4)) | i <- [0 .. m - 1]])
-        , ("plan", DI.fromList [T.pack ("p" ++ show (i `mod` 3)) | i <- [0 .. m - 1]])
+        [ "customer_id" =: [0 .. m - 1]
+        , "region" =: [T.pack ("r" ++ show (i `mod` 4)) | i <- [0 .. m - 1]]
+        , "plan" =: [T.pack ("p" ++ show (i `mod` 3)) | i <- [0 .. m - 1]]
         ]
 
 -- | Write a frame to a temp CSV and run an action with the path.
@@ -166,14 +161,11 @@ streamingMeanParity =
   where
     input =
         D.fromColumns
-            [ ("order_id", DI.fromList [1 .. 12 :: Int])
-            , ("customer_id", DI.fromList [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2 :: Int])
-            ,
-                ( "amount"
-                , DI.fromList
-                    [0.5, 10.25, -3.0, 1.5, 11.25, -1.0, 2.5, 12.25, 1.0, 3.5, 13.25, 3.0 :: Double]
-                )
-            , ("discount", DI.fromList (replicate 12 (0 :: Double)))
+            [ "order_id" =: [1 .. 12 :: Int]
+            , "customer_id" =: [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2 :: Int]
+            , "amount"
+                =: [0.5, 10.25, -3.0, 1.5, 11.25, -1.0, 2.5, 12.25, 1.0, 3.5, 13.25, 3.0 :: Double]
+            , "discount" =: replicate 12 (0 :: Double)
             ]
 
 -- | Streaming (unbounded) probe side through the streaming hash join.

@@ -7,6 +7,7 @@ module Operations.OperatorIdentity (tests) where
 
 import qualified Data.Text as T
 import Data.Time (Day)
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Expression.Operators
 import qualified DataFrame.Functions as F
@@ -17,7 +18,7 @@ import DataFrame.Internal.Expression.Simplify (simplify)
 import Test.HUnit
 
 xs :: D.DataFrame
-xs = D.fromColumns [("x", D.fromList [1, 2, 3 :: Int])]
+xs = D.fromColumns ["x" =: [1, 2, 3 :: Int]]
 
 derived :: Expr Int -> [Int]
 derived e = D.columnAsList (F.int "y") (D.derive "y" e xs)
@@ -91,7 +92,7 @@ anonymousAtomsNotMerged =
             (F.lift (* 10) d .> F.lit (3 :: Double))
             (F.lift id d .< F.lit (2 :: Double))
   where
-    ds = D.fromColumns [("d", D.fromList [1, 2, 3 :: Double])]
+    ds = D.fromColumns ["d" =: [1, 2, 3 :: Double]]
     d = F.double "d"
 
 fromMaybeTrueNotFalseOnNull :: Test
@@ -103,7 +104,7 @@ fromMaybeTrueNotFalseOnNull =
   where
     ms =
         D.fromColumns
-            [("m", D.fromList [Just 1, Nothing, Just 20 :: Maybe Double])]
+            ["m" =: [Just 1, Nothing, Just 20 :: Maybe Double]]
     m = F.maybeDouble "m"
 
 -- The six-sum moment shape must not see through a user function.
@@ -114,9 +115,9 @@ momentsRespectUdf =
   where
     df =
         D.fromColumns
-            [ ("k", D.fromList [1, 1, 1, 2, 2, 2 :: Int])
-            , ("x", D.fromList [1, 2, 3, 4, 5, 6 :: Double])
-            , ("y", D.fromList [6, 5, 4, 3, 2, 1 :: Double])
+            [ "k" =: [1, 1, 1, 2, 2, 2 :: Int]
+            , "x" =: [1, 2, 3, 4, 5, 6 :: Double]
+            , "y" =: [6, 5, 4, 3, 2, 1 :: Double]
             ]
     x = F.double "x"
     y = F.double "y"

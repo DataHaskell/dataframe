@@ -8,6 +8,7 @@ module Learn.SynthesisProblems (tests) where
 
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as T
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import DataFrame.SymbolicRegression
@@ -48,15 +49,15 @@ textProblem ::
 textProblem name shown unseen = TestLabel name . TestCase $ do
     let labelled =
             D.fromColumns
-                [ ("s", D.fromList (map fst shown))
-                , ("out", D.fromList (map snd shown))
+                [ "s" =: map fst shown
+                , "out" =: map snd shown
                 ]
         spec = examples (D.col @a "out") labelled
     program <- solved name (synthesize defaultSynthesisConfig strings spec)
     assertEqual
         (D.prettyPrint program)
         (map snd unseen)
-        (valuesOn (D.fromColumns [("s", D.fromList (map fst unseen))]) program)
+        (valuesOn (D.fromColumns ["s" =: map fst unseen]) program)
 
 textProblems :: [Test]
 textProblems =
@@ -139,14 +140,14 @@ regressionProblem :: String -> Double -> (Double -> Double) -> Test
 regressionProblem name allowed f = TestLabel name . TestCase $ do
     let (xs, ys) = unzip (regressionSamples 1 f)
         (freshXs, freshYs) = unzip (regressionSamples 1001 f)
-        train = D.fromColumns [("x", D.fromList xs), ("y", D.fromList ys)]
+        train = D.fromColumns ["x" =: xs, "y" =: ys]
         config = defaultSynthesisConfig{scMaxSize = 9, scBankCap = 300}
         spec = fittingFormula (D.col @Double "y") train
     program <- solved name (synthesize config regressionLanguage spec)
     let loss =
             regressionLoss
                 freshYs
-                (valuesOn (D.fromColumns [("x", D.fromList freshXs)]) program)
+                (valuesOn (D.fromColumns ["x" =: freshXs]) program)
     assertBool
         (D.prettyPrint program ++ " has loss " ++ show loss)
         (loss <= allowed)
@@ -231,9 +232,9 @@ restrictedLanguage constants =
 points :: [((Int, Int), Int)] -> D.DataFrame
 points rows =
     D.fromColumns
-        [ ("x", D.fromList (map (fst . fst) rows))
-        , ("y", D.fromList (map (snd . fst) rows))
-        , ("out", D.fromList (map snd rows))
+        [ "x" =: map (fst . fst) rows
+        , "y" =: map (snd . fst) rows
+        , "out" =: map snd rows
         ]
 
 -- | Fit the starter sketch's assertions, then check points it did not give.
@@ -267,9 +268,9 @@ integerProblems =
 surface :: (Double -> Double -> Double) -> D.DataFrame
 surface f =
     D.fromColumns
-        [ ("x", D.fromList xs)
-        , ("y", D.fromList ys)
-        , ("z", D.fromList (zipWith f xs ys))
+        [ "x" =: xs
+        , "y" =: ys
+        , "z" =: zipWith f xs ys
         ]
   where
     xs = take 100 (uniform 53 1 100)
@@ -322,7 +323,7 @@ throwingLaw :: Test
 throwingLaw = TestLabel "a law that throws rejects the candidate" . TestCase $ do
     let x = D.col @Int "x"
         law o = F.div x o D..==. D.lit 2
-        spec = checkedOn (Grid [("x", D.fromList [2, 4, 6 :: Int])]) (satisfying law)
+        spec = checkedOn (Grid ["x" =: [2, 4, 6 :: Int]]) (satisfying law)
         config = defaultSynthesisConfig{scMaxSize = 3}
     case synthesize config (integerLanguage [0, 1]) spec of
         Solved best _ ->
@@ -330,7 +331,7 @@ throwingLaw = TestLabel "a law that throws rejects the candidate" . TestCase $ d
                 (D.prettyPrint (candProgram best))
                 [2, 2, 2]
                 ( valuesOn
-                    (D.fromColumns [("x", D.fromList [2, 4, 6 :: Int])])
+                    (D.fromColumns ["x" =: [2, 4, 6 :: Int]])
                     (F.div x (candProgram best))
                 )
         _ -> pure ()

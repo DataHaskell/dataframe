@@ -6,6 +6,7 @@ module Operations.InsertColumn where
 import qualified Data.Text as T
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Internal.Column as DI
 import qualified DataFrame.Internal.DataFrame as DI
@@ -15,14 +16,14 @@ import Test.HUnit
 testData :: D.DataFrame
 testData =
     D.fromColumns
-        [ ("test1", DI.fromList ([1 .. 26] :: [Int]))
-        , ("test2", DI.fromList ['a' .. 'z'])
-        , ("test3", DI.fromList ([1 .. 26] :: [Int]))
-        , ("test4", DI.fromList ['a' .. 'z'])
-        , ("test5", DI.fromList ([1 .. 26] :: [Int]))
-        , ("test6", DI.fromList ['a' .. 'z'])
-        , ("test7", DI.fromList ([1 .. 26] :: [Int]))
-        , ("test8", DI.fromList ['a' .. 'z'])
+        [ "test1" =: ([1 .. 26] :: [Int])
+        , "test2" =: ['a' .. 'z']
+        , "test3" =: ([1 .. 26] :: [Int])
+        , "test4" =: ['a' .. 'z']
+        , "test5" =: ([1 .. 26] :: [Int])
+        , "test6" =: ['a' .. 'z']
+        , "test7" =: ([1 .. 26] :: [Int])
+        , "test8" =: ['a' .. 'z']
         ]
 
 -- Adding a boxed vector to an empty dataframe creates a boxed column.
@@ -133,11 +134,8 @@ addLargerColumnBoxed =
         ( assertEqual
             "Smaller lists should grow and contain optionals"
             ( D.fromColumns
-                [
-                    ( "new"
-                    , D.fromList [Just "a" :: Maybe T.Text, Just "b", Just "c", Nothing, Nothing]
-                    )
-                , ("newer", D.fromList ["a" :: T.Text, "b", "c", "d", "e"])
+                [ "new" =: [Just "a" :: Maybe T.Text, Just "b", Just "c", Nothing, Nothing]
+                , "newer" =: ["a" :: T.Text, "b", "c", "d", "e"]
                 ]
             )
             ( D.insertVector "newer" (V.fromList ["a" :: T.Text, "b", "c", "d", "e"]) $
@@ -151,9 +149,9 @@ addLargerColumnUnboxed =
         ( assertEqual
             "Smaller lists should grow and contain optionals"
             ( D.fromColumns
-                [ ("old", D.fromList [Just 1 :: Maybe Int, Just 2, Nothing, Nothing, Nothing])
-                , ("new", D.fromList [Just 1 :: Maybe Int, Just 2, Just 3, Nothing, Nothing])
-                , ("newer", D.fromList [1 :: Int, 2, 3, 4, 5])
+                [ "old" =: [Just 1 :: Maybe Int, Just 2, Nothing, Nothing, Nothing]
+                , "new" =: [Just 1 :: Maybe Int, Just 2, Just 3, Nothing, Nothing]
+                , "newer" =: [1 :: Int, 2, 3, 4, 5]
                 ]
             )
             ( D.insertVector "newer" (V.fromList [1 :: Int, 2, 3, 4, 5]) $

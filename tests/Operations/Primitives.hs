@@ -10,6 +10,7 @@ import Data.Maybe (isJust)
 import qualified Data.Text as T
 import Data.Word (Word8)
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Expr.Serialize (decodeExprAt, encodeExpr)
 import DataFrame.Expression.Operators (ifThenElse, (.==.), (.>.))
@@ -29,16 +30,13 @@ import Test.HUnit
 frame :: D.DataFrame
 frame =
     D.fromColumns
-        [ ("w", D.fromList [0b101100, 0b001100, 0b100000, 0 :: Word8])
-        ,
-            ( "t"
-            , D.fromList ["Ada Lovelace", "alice@example.com", "a   b ", "age=27" :: T.Text]
-            )
-        , ("d", D.fromList ["2026-11-15", "1999-01-02", "nope", "" :: T.Text])
-        , ("xs", D.fromList [[1, -2, 3, 1], [], [-4, 6], [7 :: Int]])
-        , ("ts", D.fromList [["b", "a"], [], ["z"], ["c", "d" :: T.Text]])
-        , ("p", D.fromList [True, True, False, False])
-        , ("q", D.fromList [True, False, True, False])
+        [ "w" =: [0b101100, 0b001100, 0b100000, 0 :: Word8]
+        , "t" =: ["Ada Lovelace", "alice@example.com", "a   b ", "age=27" :: T.Text]
+        , "d" =: ["2026-11-15", "1999-01-02", "nope", "" :: T.Text]
+        , "xs" =: [[1, -2, 3, 1], [], [-4, 6], [7 :: Int]]
+        , "ts" =: [["b", "a"], [], ["z"], ["c", "d" :: T.Text]]
+        , "p" =: [True, True, False, False]
+        , "q" =: [True, False, True, False]
         ]
 
 w :: Expr Word8

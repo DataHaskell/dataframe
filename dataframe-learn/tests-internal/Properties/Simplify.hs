@@ -11,10 +11,10 @@ import DataFrame.DecisionTree.Types (Tree (..))
 import DataFrame.Expression.Operators
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (TypedColumn (TColumn), toVector)
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (Expr, eqExpr)
 import DataFrame.Internal.Expression.Simplify (simplify)
 import DataFrame.Internal.Interpreter (interpret)
+import DataFrameApi ((=:))
 import qualified DataFrameApi as D
 
 import qualified Data.Text as T
@@ -26,28 +26,22 @@ import Test.QuickCheck
 fixtureDF :: D.DataFrame
 fixtureDF =
     D.fromColumns
-        [
-            ( "x"
-            , DI.fromList ([10, 20, 25, 30, 35, 40, 50, 0 / 0, -(1 / 0), 1 / 0] :: [Double])
-            )
-        , ("n", DI.fromList ([10, 20, 25, 30, 35, 40, 50, 0, 100, -5] :: [Int]))
-        ,
-            ( "m"
-            , DI.fromList
-                ( [ Just 10
-                  , Nothing
-                  , Just 30
-                  , Just 35
-                  , Nothing
-                  , Just 50
-                  , Just 0
-                  , Just 30
-                  , Nothing
-                  , Just 40
-                  ] ::
+        [ "x" =: ([10, 20, 25, 30, 35, 40, 50, 0 / 0, -(1 / 0), 1 / 0] :: [Double])
+        , "n" =: ([10, 20, 25, 30, 35, 40, 50, 0, 100, -5] :: [Int])
+        , "m"
+            =: ( [ Just 10
+                 , Nothing
+                 , Just 30
+                 , Just 35
+                 , Nothing
+                 , Just 50
+                 , Just 0
+                 , Just 30
+                 , Nothing
+                 , Just 40
+                 ] ::
                     [Maybe Double]
-                )
-            )
+               )
         ]
 
 thresholds :: [Double]

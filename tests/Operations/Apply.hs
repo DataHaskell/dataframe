@@ -1,5 +1,4 @@
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE TypeApplications #-}
 
 module Operations.Apply where
@@ -7,6 +6,7 @@ module Operations.Apply where
 import qualified Data.Text as T
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame as DE
 import qualified DataFrame.Functions as F
@@ -23,14 +23,14 @@ import Type.Reflection (typeRep)
 
 values :: [(T.Text, DI.Column)]
 values =
-    [ ("test1", DI.fromList ([1 .. 26] :: [Int]))
-    , ("test2", DI.fromList (map show ['a' .. 'z']))
-    , ("test3", DI.fromList ([1 .. 26] :: [Int]))
-    , ("test4", DI.fromList ['a' .. 'z'])
-    , ("test5", DI.fromList ([1 .. 26] :: [Int]))
-    , ("test6", DI.fromList ['a' .. 'z'])
-    , ("test7", DI.fromList ([1 .. 26] :: [Int]))
-    , ("test8", DI.fromList ['a' .. 'z'])
+    [ "test1" =: ([1 .. 26] :: [Int])
+    , "test2" =: map show ['a' .. 'z']
+    , "test3" =: ([1 .. 26] :: [Int])
+    , "test4" =: ['a' .. 'z']
+    , "test5" =: ([1 .. 26] :: [Int])
+    , "test6" =: ['a' .. 'z']
+    , "test7" =: ([1 .. 26] :: [Int])
+    , "test8" =: ['a' .. 'z']
     ]
 
 testData :: D.DataFrame
@@ -93,7 +93,7 @@ applyIntroducesNulls =
         )
   where
     nullableApplyData =
-        D.fromColumns [("test", DI.fromList ["", "b" :: String])]
+        D.fromColumns ["test" =: ["", "b" :: String]]
 
 applyManyOnlyGivenFields :: Test
 applyManyOnlyGivenFields =
@@ -101,7 +101,7 @@ applyManyOnlyGivenFields =
         ( assertEqual
             "Applies function to many fields"
             ( D.fromColumns
-                ( map (,D.fromList $ replicate 26 (1 :: Integer)) ["test4", "test6"]
+                ( map (=: replicate 26 (1 :: Integer)) ["test4", "test6"]
                     ++
                     -- All other fields should have their original values.
                     filter (\(name, _col) -> name /= "test4" && name /= "test6") values
@@ -120,7 +120,7 @@ applyManyBoxedToBoxed =
         ( assertEqual
             "Applies function to many fields"
             ( D.fromColumns
-                (map (,D.fromList $ replicate 26 (1 :: Integer)) ["test4", "test6", "test8"])
+                (map (=: replicate 26 (1 :: Integer)) ["test4", "test6", "test8"])
             )
             ( D.select ["test4", "test6", "test8"] $
                 D.applyMany @Char
@@ -136,7 +136,7 @@ applyManyBoxedToUnboxed =
         ( assertEqual
             "Unboxes fields when necessary"
             ( D.fromColumns
-                (map (,D.fromList $ replicate 26 (1 :: Int)) ["test4", "test6", "test8"])
+                (map (=: replicate 26 (1 :: Int)) ["test4", "test6", "test8"])
             )
             ( D.select ["test4", "test6", "test8"] $
                 D.applyMany @Char
@@ -230,8 +230,8 @@ applyWhereWAI =
 imputeData :: D.DataFrame
 imputeData =
     D.fromColumns
-        [ ("opt", DI.fromList [Just (1 :: Int), Nothing, Just 3])
-        , ("plain", DI.fromList [10 :: Int, 20, 30])
+        [ "opt" =: [Just (1 :: Int), Nothing, Just 3]
+        , "plain" =: [10 :: Int, 20, 30]
         ]
 
 imputeHappyPath :: Test

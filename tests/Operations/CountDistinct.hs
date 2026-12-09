@@ -10,6 +10,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Array as A
 import qualified Data.Text.Encoding as TE
 import qualified Data.Vector.Unboxed as VU
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Internal.Column as DI
@@ -158,11 +159,11 @@ viaAggregate =
     let n = 250000
         gs = draws 41 37 n
         xs = draws 42 5000 n
-        df = D.fromColumns [("g", DI.fromList gs), ("x", DI.fromList xs)]
+        df = D.fromColumns ["g" =: gs, "x" =: xs]
         expected =
             D.fromColumns
-                [ ("g", DI.fromList [0 .. 36 :: Int])
-                , ("u", DI.fromList (refGrouped gs xs 37))
+                [ "g" =: [0 .. 36 :: Int]
+                , "u" =: refGrouped gs xs 37
                 ]
      in TestCase
             ( assertEqual
@@ -183,11 +184,11 @@ viaAggregateInt32Key =
         xs = draws 44 5000 n
         df =
             D.fromColumns
-                [("g", DI.fromList (map fromIntegral gs :: [Int32])), ("x", DI.fromList xs)]
+                ["g" =: (map fromIntegral gs :: [Int32]), "x" =: xs]
         expected =
             D.fromColumns
-                [ ("g", DI.fromList [0 .. 36 :: Int32])
-                , ("u", DI.fromList (refGrouped gs xs 37))
+                [ "g" =: [0 .. 36 :: Int32]
+                , "u" =: refGrouped gs xs 37
                 ]
      in TestCase
             ( assertEqual

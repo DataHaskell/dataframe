@@ -7,6 +7,7 @@ import Assertions
 import Control.Exception (SomeException, evaluate, try)
 import Data.Char
 import qualified Data.Text as T
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Internal.Column as DI
@@ -19,8 +20,8 @@ values =
     let
         ns = shuffle' [(1 :: Int) .. 26] 26 $ mkStdGen 252
      in
-        [ ("test1", DI.fromList ns)
-        , ("test2", DI.fromList (map (chr . (+ 96)) ns))
+        [ "test1" =: ns
+        , "test2" =: map (chr . (+ 96)) ns
         ]
 
 testData :: D.DataFrame
@@ -29,8 +30,8 @@ testData = D.fromColumns values
 moreTestData :: D.DataFrame
 moreTestData =
     D.fromColumns
-        [ ("test1", DI.fromList $ replicate 10 (0 :: Int) ++ replicate 10 1)
-        , ("test2", DI.fromList $ [1 :: Int .. 10] ++ [1 .. 10])
+        [ "test1" =: replicate 10 (0 :: Int) ++ replicate 10 1
+        , "test2" =: [1 :: Int .. 10] ++ [1 .. 10]
         ]
 
 sortByAscendingWAI :: Test
@@ -39,8 +40,8 @@ sortByAscendingWAI =
         ( assertEqual
             "Sorting rows by ascending works as intended"
             ( D.fromColumns
-                [ ("test1", DI.fromList [(1 :: Int) .. 26])
-                , ("test2", DI.fromList ['a' .. 'z'])
+                [ "test1" =: [(1 :: Int) .. 26]
+                , "test2" =: ['a' .. 'z']
                 ]
             )
             (D.sortBy [D.Asc (F.int "test1")] testData)
@@ -52,8 +53,8 @@ sortByDescendingWAI =
         ( assertEqual
             "Sorting rows by descending works as intended"
             ( D.fromColumns
-                [ ("test1", DI.fromList $ reverse [(1 :: Int) .. 26])
-                , ("test2", DI.fromList $ reverse ['a' .. 'z'])
+                [ "test1" =: reverse [(1 :: Int) .. 26]
+                , "test2" =: reverse ['a' .. 'z']
                 ]
             )
             (D.sortBy [D.Desc (F.int "test1")] testData)
@@ -74,8 +75,8 @@ sortByOneColumnAscOneColumnDesc =
         ( assertEqual
             "Sorting moreTestData by Desc of test2 reverses the order of the second column."
             ( D.fromColumns
-                [ ("test1", DI.fromList $ replicate 10 (0 :: Int) ++ replicate 10 1)
-                , ("test2", DI.fromList $ [10 :: Int, 9 .. 1] ++ [10, 9 .. 1])
+                [ "test1" =: replicate 10 (0 :: Int) ++ replicate 10 1
+                , "test2" =: [10 :: Int, 9 .. 1] ++ [10, 9 .. 1]
                 ]
             )
             (D.sortBy [D.Asc (F.int "test1"), D.Desc (F.int "test2")] moreTestData)
@@ -93,8 +94,8 @@ sortByColumnDoesNotExist =
 compoundTestData :: D.DataFrame
 compoundTestData =
     D.fromColumns
-        [ ("a", DI.fromList ([3, 1, 4, 1, 5] :: [Int]))
-        , ("b", DI.fromList ([10, 40, 20, 30, 50] :: [Int]))
+        [ "a" =: ([3, 1, 4, 1, 5] :: [Int])
+        , "b" =: ([10, 40, 20, 30, 50] :: [Int])
         ]
 
 sortByCompoundExpression :: Test
@@ -103,8 +104,8 @@ sortByCompoundExpression =
         ( assertEqual
             "Sorting by Asc (a + b) orders rows by the sum without leaking a synthetic column"
             ( D.fromColumns
-                [ ("a", DI.fromList ([3, 4, 1, 1, 5] :: [Int]))
-                , ("b", DI.fromList ([10, 20, 30, 40, 50] :: [Int]))
+                [ "a" =: ([3, 4, 1, 1, 5] :: [Int])
+                , "b" =: ([10, 20, 30, 40, 50] :: [Int])
                 ]
             )
             (D.sortBy [D.Asc (F.int "a" + F.int "b")] compoundTestData)
@@ -116,8 +117,8 @@ sortByCompoundExpressionDescending =
         ( assertEqual
             "Sorting by Desc (b - a) orders rows by descending difference"
             ( D.fromColumns
-                [ ("a", DI.fromList ([5, 1, 1, 4, 3] :: [Int]))
-                , ("b", DI.fromList ([50, 40, 30, 20, 10] :: [Int]))
+                [ "a" =: ([5, 1, 1, 4, 3] :: [Int])
+                , "b" =: ([50, 40, 30, 20, 10] :: [Int])
                 ]
             )
             (D.sortBy [D.Desc (F.int "b" - F.int "a")] compoundTestData)
@@ -129,8 +130,8 @@ sortByCompoundMixedWithBareColumn =
         ( assertEqual
             "Mixing a compound Asc key with a bare Desc tie-breaker works"
             ( D.fromColumns
-                [ ("a", DI.fromList ([1, 1, 3, 4, 5] :: [Int]))
-                , ("b", DI.fromList ([40, 30, 10, 20, 50] :: [Int]))
+                [ "a" =: ([1, 1, 3, 4, 5] :: [Int])
+                , "b" =: ([40, 30, 10, 20, 50] :: [Int])
                 ]
             )
             ( D.sortBy
@@ -159,9 +160,9 @@ sortByCompoundMissingColumn =
 nullableTestData :: D.DataFrame
 nullableTestData =
     D.fromColumns
-        [ ("a", DI.fromList [Just (3 :: Int), Nothing, Just 1, Just 2])
-        , ("t", DI.fromList [Just ("c" :: T.Text), Just "a", Nothing, Just "b"])
-        , ("i", DI.fromList [0 :: Int .. 3])
+        [ "a" =: [Just (3 :: Int), Nothing, Just 1, Just 2]
+        , "t" =: [Just ("c" :: T.Text), Just "a", Nothing, Just "b"]
+        , "i" =: [0 :: Int .. 3]
         ]
 
 sortedRowIds :: [D.SortOrder] -> [Int]

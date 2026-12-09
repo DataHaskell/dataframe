@@ -5,9 +5,9 @@ module Learn.Symbolic (tests) where
 
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (TypedColumn (..), toVector)
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (Expr, eSize)
 import DataFrame.Internal.Interpreter (interpret)
+import DataFrameApi ((=:))
 import qualified DataFrameApi as D
 
 import DataFrame.PCA.Kernel
@@ -42,8 +42,8 @@ testSRRecovers = TestCase $ do
     let xs = [-3, -2, -1, 0, 1, 2, 3, 4, 5, 6] :: [Double]
         df =
             D.fromColumns
-                [ ("x", DI.fromList xs)
-                , ("y", DI.fromList [x * x + x | x <- xs])
+                [ "x" =: xs
+                , "y" =: [x * x + x | x <- xs]
                 ]
         m =
             fit
@@ -66,8 +66,8 @@ testSRDeterminism = TestCase $ do
     let xs = [1 .. 8] :: [Double]
         df =
             D.fromColumns
-                [ ("x", DI.fromList xs)
-                , ("y", DI.fromList (map (\x -> 2 * x + 1) xs))
+                [ "x" =: xs
+                , "y" =: map (\x -> 2 * x + 1) xs
                 ]
         run =
             fit
@@ -100,8 +100,8 @@ testKernelPCA :: Test
 testKernelPCA = TestCase $ do
     let df =
             D.fromColumns
-                [ ("a", DI.fromList ([0, 0.2, -0.1, 0.1, 8, 8.1, 7.9, 8.2] :: [Double]))
-                , ("b", DI.fromList ([0, -0.1, 0.2, 0.0, 5, 5.2, 4.9, 5.1] :: [Double]))
+                [ "a" =: ([0, 0.2, -0.1, 0.1, 8, 8.1, 7.9, 8.2] :: [Double])
+                , "b" =: ([0, -0.1, 0.2, 0.0, 5, 5.2, 4.9, 5.1] :: [Double])
                 ]
         m =
             fit
@@ -123,8 +123,8 @@ testRFFSVM :: Test
 testRFFSVM = TestCase $ do
     let df =
             D.fromColumns
-                [ ("x", DI.fromList ([-3, -2, -1, -0.5, 0.5, 1, 2, 3] :: [Double]))
-                , ("label", DI.fromList ([0, 0, 0, 0, 1, 1, 1, 1] :: [Int]))
+                [ "x" =: ([-3, -2, -1, -0.5, 0.5, 1, 2, 3] :: [Double])
+                , "label" =: ([0, 0, 0, 0, 1, 1, 1, 1] :: [Int])
                 ]
         m =
             fit
@@ -156,10 +156,10 @@ testSRSmallVariance = TestCase $ do
         ys = [1e-4 * a * b / (c * c) | (a, b, c) <- zip3 x1s x2s x3s]
         df =
             D.fromColumns
-                [ ("x1", DI.fromList x1s)
-                , ("x2", DI.fromList x2s)
-                , ("x3", DI.fromList x3s)
-                , ("y", DI.fromList ys)
+                [ "x1" =: x1s
+                , "x2" =: x2s
+                , "x3" =: x3s
+                , "y" =: ys
                 ]
         m = fit defaultSRConfig{srSeed = 7, srGenerations = 30} (F.double "y") df
     assertBool
@@ -175,9 +175,9 @@ testSRCleanPareto = TestCase $ do
         cs = [2.0, 1.5, 4.0, 2.5, 1.2, 3.0, 2.2, 1.8, 3.7, 2.8] :: [Double]
         df =
             D.fromColumns
-                [ ("q", DI.fromList qs)
-                , ("c", DI.fromList cs)
-                , ("y", DI.fromList (zipWith (/) qs cs))
+                [ "q" =: qs
+                , "c" =: cs
+                , "y" =: zipWith (/) qs cs
                 ]
         m = fit defaultSRConfig{srSeed = 11, srGenerations = 30} (F.double "y") df
     assertBool "q/c exact MSE" (srBestMSE m < 1e-20)

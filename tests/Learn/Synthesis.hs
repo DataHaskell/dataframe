@@ -6,6 +6,7 @@
 module Learn.Synthesis (tests) where
 
 import qualified Data.Text as T
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Synthesis
 
@@ -14,8 +15,8 @@ import Test.HUnit
 quad :: D.DataFrame
 quad =
     D.fromColumns
-        [ ("x", D.fromList xs)
-        , ("y", D.fromList (map (\x -> x * x) xs))
+        [ "x" =: xs
+        , "y" =: map (\x -> x * x) xs
         ]
   where
     xs = map fromIntegral [1 .. 12 :: Int] :: [Double]
@@ -23,19 +24,18 @@ quad =
 ratio :: D.DataFrame
 ratio =
     D.fromColumns
-        [ ("a", D.fromList ([2, 6, 12, 20, 30, 42] :: [Double]))
-        , ("b", D.fromList ([1, 2, 3, 4, 5, 6] :: [Double]))
-        , ("y", D.fromList ([2, 3, 4, 5, 6, 7] :: [Double]))
+        [ "a" =: ([2, 6, 12, 20, 30, 42] :: [Double])
+        , "b" =: ([1, 2, 3, 4, 5, 6] :: [Double])
+        , "y" =: ([2, 3, 4, 5, 6, 7] :: [Double])
         ]
 
 -- | 12 features over 3000 rows: search runs on a sample, scores on all rows.
 wide :: D.DataFrame
 wide =
     D.fromColumns
-        ( ("y", D.fromList (map (\i -> fromIntegral (i `mod` 7) :: Double) idx))
-            : [ ( "f" <> T.pack (show c)
-                , D.fromList (map (\i -> fromIntegral ((i * c) `mod` 13) :: Double) idx)
-                )
+        ( ("y" =: map (\i -> fromIntegral (i `mod` 7) :: Double) idx)
+            : [ "f"
+                    <> T.pack (show c) =: map (\i -> fromIntegral ((i * c) `mod` 13) :: Double) idx
               | c <- [1 .. 12 :: Int]
               ]
         )
@@ -82,9 +82,9 @@ recoversInteraction = TestCase $ do
         bs = [-1, 1, -1, 1, -2, -2, 2, 2] :: [Double]
         df =
             D.fromColumns
-                [ ("a", D.fromList as)
-                , ("b", D.fromList bs)
-                , ("y", D.fromList (zipWith (*) as bs))
+                [ "a" =: as
+                , "b" =: bs
+                , "y" =: zipWith (*) as bs
                 ]
         m = fit defaultSynthesisConfig (D.col @Double "y") df
     assertEqual "discovered feature" "a * b" (D.prettyPrint (smBest m))
@@ -123,7 +123,7 @@ sampledSearchStaysParsimonious = TestCase $ do
         bs = map (\i -> fromIntegral ((i * 53) `mod` 89) / 7) rows :: [Double]
         ys = zipWith (\a b -> 2 * a * b + 1) as bs
         df =
-            D.fromColumns [("a", D.fromList as), ("b", D.fromList bs), ("y", D.fromList ys)]
+            D.fromColumns ["a" =: as, "b" =: bs, "y" =: ys]
         config = defaultSynthesisConfig{scMaxSize = 5}
     c <-
         solved
@@ -142,8 +142,8 @@ chipotlePrices = TestCase $ do
     chipotle <- D.readTsv "tests/data/chipotle.tsv"
     let labelled =
             D.fromColumns
-                [ ("item_price", D.fromList ["$2.39 ", "$3.39 ", "$16.98 " :: T.Text])
-                , ("out", D.fromList [239, 339, 1698 :: Int])
+                [ "item_price" =: ["$2.39 ", "$3.39 ", "$16.98 " :: T.Text]
+                , "out" =: [239, 339, 1698 :: Int]
                 ]
     c <-
         solved "price" $
@@ -158,10 +158,10 @@ chipotleBrackets :: Test
 chipotleBrackets = TestCase $ do
     let labelled =
             D.fromColumns
-                [ ("s", D.fromList ["[Clementine]", "[Dr. Pepper]" :: T.Text])
-                , ("out", D.fromList ["Clementine", "Dr. Pepper" :: T.Text])
+                [ "s" =: ["[Clementine]", "[Dr. Pepper]" :: T.Text]
+                , "out" =: ["Clementine", "Dr. Pepper" :: T.Text]
                 ]
-        held = D.fromColumns [("s", D.fromList ["[Apple]", "[Diet Coke]" :: T.Text])]
+        held = D.fromColumns ["s" =: ["[Apple]", "[Diet Coke]" :: T.Text]]
     c <-
         solved "brackets" $
             synthesize
@@ -178,26 +178,20 @@ titanicHonorific :: Test
 titanicHonorific = TestCase $ do
     let labelled =
             D.fromColumns
-                [
-                    ( "Name"
-                    , D.fromList
-                        [ "Braund, Mr. Owen Harris"
-                        , "Cumings, Mrs. John Bradley (Florence Briggs Thayer)"
-                        , "Heikkinen, Miss. Laina" :: T.Text
-                        ]
-                    )
-                , ("out", D.fromList ["Mr", "Mrs", "Miss" :: T.Text])
+                [ "Name"
+                    =: [ "Braund, Mr. Owen Harris"
+                       , "Cumings, Mrs. John Bradley (Florence Briggs Thayer)"
+                       , "Heikkinen, Miss. Laina" :: T.Text
+                       ]
+                , "out" =: ["Mr", "Mrs", "Miss" :: T.Text]
                 ]
         held =
             D.fromColumns
-                [
-                    ( "Name"
-                    , D.fromList
-                        [ "Allen, Mr. William Henry"
-                        , "Palsson, Master. Gosta Leonard"
-                        , "Nasser, Mrs. Nicholas (Adele Achem)" :: T.Text
-                        ]
-                    )
+                [ "Name"
+                    =: [ "Allen, Mr. William Henry"
+                       , "Palsson, Master. Gosta Leonard"
+                       , "Nasser, Mrs. Nicholas (Adele Achem)" :: T.Text
+                       ]
                 ]
     c <-
         solved "honorific" $

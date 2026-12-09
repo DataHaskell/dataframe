@@ -3,10 +3,10 @@
 
 module Learn.Ensembles (tests) where
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (TypedColumn (..), toVector)
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (Expr)
 import DataFrame.Internal.Interpreter (interpret)
 
@@ -34,29 +34,26 @@ interpI df e = case interpret @Int df e of
 clsDF :: D.DataFrame
 clsDF =
     D.fromColumns
-        [ ("x", DI.fromList ([-3, -2, -1, -0.5, 0.5, 1, 2, 3] :: [Double]))
-        , ("label", DI.fromList ([0, 0, 0, 0, 1, 1, 1, 1] :: [Int]))
+        [ "x" =: ([-3, -2, -1, -0.5, 0.5, 1, 2, 3] :: [Double])
+        , "label" =: ([0, 0, 0, 0, 1, 1, 1, 1] :: [Int])
         ]
 
 blobs :: D.DataFrame
 blobs =
     D.fromColumns
-        [ ("a", DI.fromList ([0, 0.2, -0.1, 0.1, 8, 8.1, 7.9, 8.2] :: [Double]))
-        , ("b", DI.fromList ([0, -0.1, 0.2, 0.0, 5, 5.2, 4.9, 5.1] :: [Double]))
+        [ "a" =: ([0, 0.2, -0.1, 0.1, 8, 8.1, 7.9, 8.2] :: [Double])
+        , "b" =: ([0, -0.1, 0.2, 0.0, 5, 5.2, 4.9, 5.1] :: [Double])
         ]
 
 testGBMRegression :: Test
 testGBMRegression = TestCase $ do
     let df =
             D.fromColumns
-                [ ("x", DI.fromList ([1 .. 12] :: [Double]))
-                ,
-                    ( "y"
-                    , DI.fromList
-                        ( [sin (fromIntegral i) + fromIntegral i * 0.3 | i <- [1 .. 12 :: Int]] ::
+                [ "x" =: ([1 .. 12] :: [Double])
+                , "y"
+                    =: ( [sin (fromIntegral i) + fromIntegral i * 0.3 | i <- [1 .. 12 :: Int]] ::
                             [Double]
-                        )
-                    )
+                       )
                 ]
         gb =
             fit
@@ -73,8 +70,8 @@ testGBMStaged :: Test
 testGBMStaged = TestCase $ do
     let df =
             D.fromColumns
-                [ ("x", DI.fromList ([1 .. 8] :: [Double]))
-                , ("y", DI.fromList ([1 .. 8] :: [Double]))
+                [ "x" =: ([1 .. 8] :: [Double])
+                , "y" =: ([1 .. 8] :: [Double])
                 ]
         gb = fit defaultGBConfig{gbNEstimators = 10} (F.double "y") df
     assertBool "stage 0 valid" (isJust (gbExprAtStage 0 gb))
@@ -110,8 +107,8 @@ testDBSCAN :: Test
 testDBSCAN = TestCase $ do
     let df =
             D.fromColumns
-                [ ("a", DI.fromList ([0, 0.1, 0.2, 5, 5.1, 5.2, 50] :: [Double]))
-                , ("b", DI.fromList ([0, 0.1, 0.0, 5, 5.0, 5.1, 50] :: [Double]))
+                [ "a" =: ([0, 0.1, 0.2, 5, 5.1, 5.2, 50] :: [Double])
+                , "b" =: ([0, 0.1, 0.0, 5, 5.0, 5.1, 50] :: [Double])
                 ]
         m = fit (DBSCANConfig 1.0 2) [F.double "a", F.double "b"] df
     assertEqual "two clusters" 2 (dbNClusters m)
@@ -132,11 +129,8 @@ testGridSearch :: Test
 testGridSearch = TestCase $ do
     let df =
             D.fromColumns
-                [ ("x", DI.fromList ([1 .. 40] :: [Double]))
-                ,
-                    ( "y"
-                    , DI.fromList ([2 * fromIntegral i + 5 | i <- [1 .. 40 :: Int]] :: [Double])
-                    )
+                [ "x" =: ([1 .. 40] :: [Double])
+                , "y" =: ([2 * fromIntegral i + 5 | i <- [1 .. 40 :: Int]] :: [Double])
                 ]
         score alpha train test' =
             let mdl =
@@ -155,8 +149,8 @@ testGridSearch = TestCase $ do
 sigmoidCurveDF :: D.DataFrame
 sigmoidCurveDF =
     D.fromColumns
-        [ ("x", DI.fromList (concatMap (replicate group . fst) cells))
-        , ("label", DI.fromList (concatMap snd cells))
+        [ "x" =: concatMap (replicate group . fst) cells
+        , "label" =: concatMap snd cells
         ]
   where
     group = 20 :: Int
@@ -193,21 +187,14 @@ testGBMCalibration = TestCase $ do
 gbmData :: D.DataFrame
 gbmData =
     D.fromColumns
-        [ ("x", DI.fromList ([fromIntegral i / 4 | i <- [1 .. 40 :: Int]] :: [Double]))
-        ,
-            ( "z"
-            , DI.fromList
-                ([fromIntegral ((i * 7) `mod` 11) | i <- [1 .. 40 :: Int]] :: [Double])
-            )
-        ,
-            ( "y"
-            , DI.fromList
-                ( [ sin (fromIntegral i / 4) + fromIntegral ((i * 7) `mod` 11) * 0.1
-                  | i <- [1 .. 40 :: Int]
-                  ] ::
+        [ "x" =: ([fromIntegral i / 4 | i <- [1 .. 40 :: Int]] :: [Double])
+        , "z" =: ([fromIntegral ((i * 7) `mod` 11) | i <- [1 .. 40 :: Int]] :: [Double])
+        , "y"
+            =: ( [ sin (fromIntegral i / 4) + fromIntegral ((i * 7) `mod` 11) * 0.1
+                 | i <- [1 .. 40 :: Int]
+                 ] ::
                     [Double]
-                )
-            )
+               )
         ]
 
 -- A constant base equal to the default initial score boosts the same trees.

@@ -8,9 +8,9 @@ module Parity.FourWay (tests) where
 import qualified Data.Text as T
 import System.Random (StdGen, mkStdGen)
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
-import qualified DataFrame.Internal.Column as DI
 import qualified DataFrame.Lazy as L
 import qualified DataFrame.Typed as DT
 import qualified DataFrame.Typed.Functions as DTF
@@ -35,24 +35,24 @@ type Users = '[ '("uid", Int), '("name", T.Text)]
 ordersDF :: D.DataFrame
 ordersDF =
     D.fromColumns
-        [ ("cid", DI.fromList [1, 2, 2, 3, 5, 1 :: Int])
-        , ("region", DI.fromList ["eu", "us", "us", "eu", "us", "us" :: T.Text])
-        , ("amount", DI.fromList [10, 20, 5, 7.5, 3, 1 :: Double])
+        [ "cid" =: [1, 2, 2, 3, 5, 1 :: Int]
+        , "region" =: ["eu", "us", "us", "eu", "us", "us" :: T.Text]
+        , "amount" =: [10, 20, 5, 7.5, 3, 1 :: Double]
         ]
 
 customersDF :: D.DataFrame
 customersDF =
     D.fromColumns
-        [ ("cid", DI.fromList [1, 2, 3, 4 :: Int])
-        , ("region", DI.fromList ["eu", "us", "eu", "eu" :: T.Text])
-        , ("tier", DI.fromList ["gold", "free", "free", "gold" :: T.Text])
+        [ "cid" =: [1, 2, 3, 4 :: Int]
+        , "region" =: ["eu", "us", "eu", "eu" :: T.Text]
+        , "tier" =: ["gold", "free", "free", "gold" :: T.Text]
         ]
 
 usersDF :: D.DataFrame
 usersDF =
     D.fromColumns
-        [ ("uid", DI.fromList [1, 2, 4 :: Int])
-        , ("name", DI.fromList ["ann", "bo", "cy" :: T.Text])
+        [ "uid" =: [1, 2, 4 :: Int]
+        , "name" =: ["ann", "bo", "cy" :: T.Text]
         ]
 
 type Nullable = '[ '("k", Int), '("v", Maybe Double), '("w", Maybe Int)]
@@ -60,9 +60,9 @@ type Nullable = '[ '("k", Int), '("v", Maybe Double), '("w", Maybe Int)]
 nullableDF :: D.DataFrame
 nullableDF =
     D.fromColumns
-        [ ("k", DI.fromList [1, 2, 3, 4, 5 :: Int])
-        , ("v", DI.fromList [Just 1.5, Nothing, Just 3, Nothing, Just 5 :: Maybe Double])
-        , ("w", DI.fromList [Nothing, Nothing, Just 3, Nothing, Just 1 :: Maybe Int])
+        [ "k" =: [1, 2, 3, 4, 5 :: Int]
+        , "v" =: [Just 1.5, Nothing, Just 3, Nothing, Just 5 :: Maybe Double]
+        , "w" =: [Nothing, Nothing, Just 3, Nothing, Just 1 :: Maybe Int]
         ]
 
 nullableT :: DT.TypedDataFrame Nullable

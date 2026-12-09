@@ -2,40 +2,40 @@
 
 module Operations.Merge where
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Core (These (..), (|||))
-import qualified DataFrame.Internal.Column as DI
 import Test.HUnit
 
 df1 :: D.DataFrame
 df1 =
     D.fromColumns
-        [ ("A", DI.fromList [1 :: Int, 2])
-        , ("B", DI.fromList ['a', 'b'])
+        [ "A" =: [1 :: Int, 2]
+        , "B" =: ['a', 'b']
         ]
 
 df2 :: D.DataFrame
 df2 =
     D.fromColumns
-        [ ("A", DI.fromList [3 :: Int])
-        , ("B", DI.fromList ['c'])
+        [ "A" =: [3 :: Int]
+        , "B" =: ['c']
         ]
 
 dfOnlyA :: D.DataFrame
-dfOnlyA = D.fromColumns [("A", DI.fromList [1 :: Int, 2])]
+dfOnlyA = D.fromColumns ["A" =: [1 :: Int, 2]]
 
 dfOnlyB :: D.DataFrame
-dfOnlyB = D.fromColumns [("B", DI.fromList ['c', 'd'])]
+dfOnlyB = D.fromColumns ["B" =: ['c', 'd']]
 
 dfSide1 :: D.DataFrame
 dfSide1 =
     D.fromColumns
-        [("L", DI.fromList [10 :: Int, 20])]
+        ["L" =: [10 :: Int, 20]]
 
 dfSide2 :: D.DataFrame
 dfSide2 =
     D.fromColumns
-        [("R", DI.fromList ["x" :: String, "y"])]
+        ["R" =: ["x" :: String, "y"]]
 
 mergeVerticalWAI :: Test
 mergeVerticalWAI =
@@ -43,8 +43,8 @@ mergeVerticalWAI =
         ( assertEqual
             "Vertical merge concatenates matching columns"
             ( D.fromColumns
-                [ ("A", DI.fromList [1 :: Int, 2, 3])
-                , ("B", DI.fromList ['a', 'b', 'c'])
+                [ "A" =: [1 :: Int, 2, 3]
+                , "B" =: ['a', 'b', 'c']
                 ]
             )
             (df1 <> df2)
@@ -56,24 +56,18 @@ mergeVerticalDisjointSchemas =
         ( assertEqual
             "Disjoint schemas produce optional padding"
             ( D.fromColumns
-                [
-                    ( "A"
-                    , DI.fromList
-                        [ Just (1 :: Int)
-                        , Just 2
-                        , Nothing
-                        , Nothing
-                        ]
-                    )
-                ,
-                    ( "B"
-                    , DI.fromList
-                        [ Nothing
-                        , Nothing
-                        , Just 'c'
-                        , Just 'd'
-                        ]
-                    )
+                [ "A"
+                    =: [ Just (1 :: Int)
+                       , Just 2
+                       , Nothing
+                       , Nothing
+                       ]
+                , "B"
+                    =: [ Nothing
+                       , Nothing
+                       , Just 'c'
+                       , Just 'd'
+                       ]
                 ]
             )
             (dfOnlyA <> dfOnlyB)
@@ -103,8 +97,8 @@ mergeHorizontalWAI =
         ( assertEqual
             "Horizontal merge combines columns side by side"
             ( D.fromColumns
-                [ ("L", DI.fromList [10 :: Int, 20])
-                , ("R", DI.fromList ["x" :: String, "y"])
+                [ "L" =: [10 :: Int, 20]
+                , "R" =: ["x" :: String, "y"]
                 ]
             )
             (dfSide1 ||| dfSide2)
@@ -131,15 +125,15 @@ mergeHorizontalWithEmptyLeft =
 mergeVerticalDifferentTypesSameColumnName :: Test
 mergeVerticalDifferentTypesSameColumnName =
     let
-        dfIntA = D.fromColumns [("A", DI.fromList [1 :: Int, 2])]
+        dfIntA = D.fromColumns ["A" =: [1 :: Int, 2]]
 
-        dfTextA = D.fromColumns [("A", DI.fromList ["x" :: String, "y"])]
+        dfTextA = D.fromColumns ["A" =: ["x" :: String, "y"]]
      in
         TestCase
             ( assertEqual
                 "Merging columns with same name but different types wraps the values in Either"
                 ( D.fromColumns
-                    [ ("A", DI.fromList [Left (1 :: Int), Left 2, Right ("x" :: String), Right "y"])
+                    [ "A" =: [Left (1 :: Int), Left 2, Right ("x" :: String), Right "y"]
                     ]
                 )
                 (dfIntA <> dfTextA)
@@ -147,12 +141,12 @@ mergeVerticalDifferentTypesSameColumnName =
 
 mergeHorizontalCollidingColumns :: Test
 mergeHorizontalCollidingColumns =
-    let dfOther = D.fromColumns [("L", DI.fromList ["x" :: String, "y"])]
+    let dfOther = D.fromColumns ["L" =: ["x" :: String, "y"]]
      in TestCase
             ( assertEqual
                 "Horizontal merge combines colliding columns using These"
                 ( D.fromColumns
-                    [ ("L", DI.fromList [These (10 :: Int) ("x" :: String), These 20 "y"])
+                    [ "L" =: [These (10 :: Int) ("x" :: String), These 20 "y"]
                     ]
                 )
                 (dfSide1 ||| dfOther)

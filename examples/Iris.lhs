@@ -371,9 +371,9 @@ Step 6: Evaluate on training set
 >     putStrLn $ pprintMatrix confusionTrain
 >     putStrLn "=========== Classwise Metrics ============="
 >     print $ D.fromColumns
->         [ ("variety" , D.fromList (map (toEnum @Iris) [0 .. 2]))
->         , ("precision", D.fromList (classwisePrecision confusionTrain))
->         , ("recall", D.fromList (classwiseRecall confusionTrain))]
+>         [ "variety" =: map (toEnum @Iris) [0 .. 2]
+>         , "precision" =: classwisePrecision confusionTrain
+>         , "recall" =: classwiseRecall confusionTrain]
 
 Step 7: Evaluate on test set
 =============================
@@ -390,9 +390,9 @@ it has never seen before?
 >     putStrLn $ pprintMatrix confusionTest
 >     putStrLn "=========== Classwise Metrics ============="
 >     print $ D.fromColumns
->         [ ("variety" , D.fromList (map (toEnum @Iris) [0 .. 2]))
->         , ("precision", D.fromList (classwisePrecision confusionTest))
->         , ("recall", D.fromList (classwiseRecall confusionTest))]
+>         [ "variety" =: map (toEnum @Iris) [0 .. 2]
+>         , "precision" =: classwisePrecision confusionTest
+>         , "recall" =: classwiseRecall confusionTest]
 
 Conclusion
 ==========

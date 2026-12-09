@@ -120,8 +120,8 @@ mkOneToOne n overlap = do
     let rightKeys = [0 :: Int .. rightSize - 1]
         rightDf =
             D.fromColumns
-                [ ("key", D.fromList rightKeys)
-                , ("B", D.fromList rightPayload)
+                [ "key" =: rightKeys
+                , "B" =: rightPayload
                 ]
     return (leftDf, rightDf)
 

@@ -3,14 +3,14 @@
 -- | Regression tests for null-aware row hashing and row extraction.
 module Operations.NullableHashing where
 
+import DataFrame ((=:))
 import qualified DataFrame as D
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Row (toRowList)
 
 import Test.HUnit
 
 maybeIntCol :: [Maybe Int] -> D.DataFrame
-maybeIntCol xs = D.fromColumns [("k", DI.fromList xs)]
+maybeIntCol xs = D.fromColumns ["k" =: xs]
 
 -- | distinct must keep @Nothing@ and @Just 0@ as two distinct rows.
 distinctSeparatesNullFromZero :: Test
@@ -33,8 +33,8 @@ distinctSeparatesNullRow =
                 ( D.dimensions
                     ( D.distinct
                         ( D.fromColumns
-                            [ ("k", DI.fromList [Just (0 :: Int), Nothing])
-                            , ("v", DI.fromList ['a', 'a'])
+                            [ "k" =: [Just (0 :: Int), Nothing]
+                            , "v" =: ['a', 'a']
                             ]
                         )
                     )
@@ -80,9 +80,9 @@ denseIntGridNoCollisions =
         rows = [(a, b, c) | a <- d, b <- d, c <- d]
         df =
             D.fromColumns
-                [ ("a", DI.fromList (map (\(a, _, _) -> a) rows))
-                , ("b", DI.fromList (map (\(_, b, _) -> b) rows))
-                , ("c", DI.fromList (map (\(_, _, c) -> c) rows))
+                [ "a" =: map (\(a, _, _) -> a) rows
+                , "b" =: map (\(_, b, _) -> b) rows
+                , "c" =: map (\(_, _, c) -> c) rows
                 ]
      in TestCase
             ( assertEqual
@@ -98,8 +98,8 @@ joinDenseGridNoCollisions =
         rows = [(a, b) | a <- d, b <- d]
         df =
             D.fromColumns
-                [ ("a", DI.fromList (map fst rows))
-                , ("b", DI.fromList (map snd rows))
+                [ "a" =: map fst rows
+                , "b" =: map snd rows
                 ]
      in TestCase
             ( assertEqual
@@ -115,8 +115,8 @@ denseNullableGridNoCollisions =
         rows = [(a, b) | a <- d, b <- d]
         df =
             D.fromColumns
-                [ ("a", DI.fromList (map fst rows))
-                , ("b", DI.fromList (map snd rows))
+                [ "a" =: map fst rows
+                , "b" =: map snd rows
                 ]
      in TestCase
             ( assertEqual

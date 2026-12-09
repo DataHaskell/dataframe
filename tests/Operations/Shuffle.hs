@@ -1,8 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE TypeApplications #-}
 
 module Operations.Shuffle where
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 
 import Data.List (permutations)
@@ -16,7 +16,7 @@ import Test.HUnit (Test (..), assertBool, assertEqual)
 testDataFrame :: D.DataFrame
 testDataFrame =
     D.fromColumns
-        [ ("numbers", D.fromList @Int [1 .. 26])
+        [ "numbers" =: ([1 .. 26] :: [Int])
         ]
 
 -- Test that shuffling does anything at all

@@ -199,12 +199,12 @@ data Transport = Test | Train deriving (Show, Ord, Eq)
 
 dataframe> :{
 ghci| df = D.fromColumns [
-ghci|        ("A", D.fromList (replicate 4 1.0)),
-ghci|        ("B", D.fromList (replicate 4 (fromGregorian 2013 01 02))),
-ghci|        ("C", D.fromList (replicate 4 (1.0 :: Float))),
-ghci|        ("D", D.fromList (replicate 4 (3 :: Int))),
-ghci|        ("E", D.fromList (take 4 $ cycle [Test, Train])),
-ghci|        ("F", D.fromList (replicate 4 "foo"))]
+ghci|        "A" =: (replicate 4 1.0),
+ghci|        "B" =: (replicate 4 (fromGregorian 2013 01 02)),
+ghci|        "C" =: (replicate 4 (1.0 :: Float)),
+ghci|        "D" =: (replicate 4 (3 :: Int)),
+ghci|        "E" =: (take 4 $ cycle [Test, Train]),
+ghci|        "F" =: (replicate 4 "foo")]
 ghci|:}
 dataframe> df
 -------------------------------------------------------
@@ -565,16 +565,16 @@ import Data.Time.Calendar
 main :: IO ()
 main = do
     let df = D.fromColumns [
-            ("name", D.fromList [ "Alice Archer"
+            "name" =: [ "Alice Archer"
                                 , "Ben Brown"
                                 , "Chloe Cooper"
-                                , "Daniel Donovan"])
-          , ("birthdate", D.fromList [ fromGregorian 1997 01 10
+                                , "Daniel Donovan"]
+          , "birthdate" =: [ fromGregorian 1997 01 10
                                      , fromGregorian 1985 02 15
                                      , fromGregorian 1983 03 22
-                                     , fromGregorian 1981 04 30])
-          , ("weight", D.fromList [57.9, 72.5, 53.6, 83.1])
-          , ("height", D.fromList [1.56, 1.77, 1.65, 1.75])
+                                     , fromGregorian 1981 04 30]
+          , "weight" =: [57.9, 72.5, 53.6, 83.1]
+          , "height" =: [1.56, 1.77, 1.65, 1.75]
           ]
     print df
     D.writeCsv "./data/output.csv" df

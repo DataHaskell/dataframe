@@ -4,9 +4,9 @@
 module Functions where
 
 import Data.Time.Calendar (Day, fromGregorian)
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.TH.Identifier (sanitize)
 import Test.HUnit
 
@@ -63,7 +63,7 @@ sanitizeIdentifiers =
 df :: D.DataFrame
 df =
     D.fromColumns
-        [("A", DI.fromList [(1 :: Int) .. 10])]
+        ["A" =: [(1 :: Int) .. 10]]
 
 testSum :: Test
 testSum =
@@ -71,8 +71,8 @@ testSum =
         ( assertEqual
             "Sum first 10 numbers"
             ( D.fromColumns
-                [ ("A", DI.fromList [(1 :: Int) .. 10])
-                , ("sum", DI.fromList (replicate 10 (55 :: Int)))
+                [ "A" =: [(1 :: Int) .. 10]
+                , "sum" =: replicate 10 (55 :: Int)
                 ]
             )
             (D.derive "sum" (F.sum (F.int "A")) df)
@@ -103,8 +103,8 @@ testDaysBetween =
   where
     dates =
         D.fromColumns
-            [ ("start", DI.fromList [fromGregorian 2024 3 1])
-            , ("end", DI.fromList [fromGregorian 2024 3 10])
+            [ "start" =: [fromGregorian 2024 3 1]
+            , "end" =: [fromGregorian 2024 3 10]
             ]
     days a b = D.columnAsList @Int (F.col "d") (D.derive "d" (F.daysBetween a b) dates)
 

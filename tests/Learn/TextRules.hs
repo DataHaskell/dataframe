@@ -12,6 +12,7 @@ module Learn.TextRules (
 ) where
 
 import qualified Data.Text as T
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Synthesis
 
@@ -75,8 +76,8 @@ cells groups = [(g, i) | g <- groups, i <- [0 .. rowsPerGroup - 1]]
 table :: [(T.Text, [T.Text])] -> [Bool] -> D.DataFrame
 table cols labels =
     D.fromColumns
-        ( [(name, D.fromList vals) | (name, vals) <- cols]
-            ++ [("label", D.fromList labels)]
+        ( [name =: vals | (name, vals) <- cols]
+            ++ ["label" =: labels]
         )
 
 -- | Vendor stock codes @AB-1234-X@ among other identifiers.
@@ -208,9 +209,9 @@ nullableNote = Problem "nullable column" ["ref", "note"] frame keys True
     keys = map desk
     frame groups =
         D.fromColumns
-            [ ("ref", D.fromList [r | (r, _, _) <- rows])
-            , ("note", D.fromList [n | (_, n, _) <- rows])
-            , ("label", D.fromList [l | (_, _, l) <- rows])
+            [ "ref" =: [r | (r, _, _) <- rows]
+            , "note" =: [n | (_, n, _) <- rows]
+            , "label" =: [l | (_, _, l) <- rows]
             ]
       where
         rows = map row (cells groups)

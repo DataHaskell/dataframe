@@ -3,10 +3,10 @@
 
 module Learn.Models (tests) where
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (TypedColumn (..), toVector)
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (Expr)
 import DataFrame.Internal.Interpreter (interpret)
 
@@ -42,9 +42,9 @@ close tol a b = abs (a - b) <= tol
 regDF :: D.DataFrame
 regDF =
     D.fromColumns
-        [ ("x1", DI.fromList xs1)
-        , ("x2", DI.fromList xs2)
-        , ("y", DI.fromList [2 * a - 3 * b + 1 | (a, b) <- zip xs1 xs2])
+        [ "x1" =: xs1
+        , "x2" =: xs2
+        , "y" =: [2 * a - 3 * b + 1 | (a, b) <- zip xs1 xs2]
         ]
   where
     xs1 = [1, 2, 3, 4, 5, 6, 7, 8] :: [Double]
@@ -56,18 +56,15 @@ data Flower = Rose | Tulip | Daisy deriving (Show, Eq, Ord)
 flowerDF :: D.DataFrame
 flowerDF =
     D.fromColumns
-        [ ("x", DI.fromList ([-5, -4, -3, 0, 0.3, 0.6, 5, 6, 7] :: [Double]))
-        ,
-            ( "flower"
-            , DI.fromList [Rose, Rose, Rose, Tulip, Tulip, Tulip, Daisy, Daisy, Daisy]
-            )
+        [ "x" =: ([-5, -4, -3, 0, 0.3, 0.6, 5, 6, 7] :: [Double])
+        , "flower" =: [Rose, Rose, Rose, Tulip, Tulip, Tulip, Daisy, Daisy, Daisy]
         ]
 
 clsDF :: D.DataFrame
 clsDF =
     D.fromColumns
-        [ ("x", DI.fromList ([-3, -2, -1, -0.5, 0.5, 1, 2, 3] :: [Double]))
-        , ("label", DI.fromList ([0, 0, 0, 0, 1, 1, 1, 1] :: [Int]))
+        [ "x" =: ([-3, -2, -1, -0.5, 0.5, 1, 2, 3] :: [Double])
+        , "label" =: ([0, 0, 0, 0, 1, 1, 1, 1] :: [Int])
         ]
 
 testOLS :: Test
@@ -85,8 +82,8 @@ testOLS = TestCase $ do
 intFeatureDF :: D.DataFrame
 intFeatureDF =
     D.fromColumns
-        [ ("x", DI.fromList @Int [1 .. 8])
-        , ("y", DI.fromList @Double [2, 4, 6, 8, 10, 12, 14, 16])
+        [ "x" =: ([1 .. 8] :: [Int])
+        , "y" =: ([2, 4, 6, 8, 10, 12, 14, 16] :: [Double])
         ]
 
 -- | A non-Double feature column is a fit-time error, not a silent coercion.
@@ -106,8 +103,8 @@ testFitRequiresDouble = TestCase $ do
 nullableFeatureDF :: D.DataFrame
 nullableFeatureDF =
     D.fromColumns
-        [ ("x", DI.fromList @(Maybe Double) (Nothing : map Just [2, 3, 4, 5, 6, 7, 8]))
-        , ("y", DI.fromList @Double [2, 4, 6, 8, 10, 12, 14, 16])
+        [ "x" =: ((Nothing : map Just [2, 3, 4, 5, 6, 7, 8]) :: [Maybe Double])
+        , "y" =: ([2, 4, 6, 8, 10, 12, 14, 16] :: [Double])
         ]
 
 -- | Fitting rejects a nullable input column with an actionable error.
@@ -195,8 +192,8 @@ testKMeans :: Test
 testKMeans = TestCase $ do
     let df =
             D.fromColumns
-                [ ("a", DI.fromList ([0, 0.1, 0.2, 10, 10.1, 10.2] :: [Double]))
-                , ("b", DI.fromList ([0, 0.1, 0, 10, 10, 10.1] :: [Double]))
+                [ "a" =: ([0, 0.1, 0.2, 10, 10.1, 10.2] :: [Double])
+                , "b" =: ([0, 0.1, 0, 10, 10, 10.1] :: [Double])
                 ]
         cfg = defaultKMeansConfig{kmK = 2, kmNInit = 5, kmSeed = 1}
         m = fit cfg [F.double "a", F.double "b"] df

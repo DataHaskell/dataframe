@@ -5,6 +5,7 @@
 module Operations.Aggregations where
 
 import qualified Data.Text as T
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Internal.Column as DI
@@ -17,12 +18,12 @@ import Test.HUnit
 
 values :: [(T.Text, DI.Column)]
 values =
-    [ ("test1", DI.fromList ([1, 1, 1, 2, 2, 2, 3, 3, 3, 1, 1, 1] :: [Int]))
-    , ("test2", DI.fromList ([12, 11 .. 1] :: [Int]))
-    , ("test3", DI.fromList ([1 .. 12] :: [Int]))
-    , ("test4", DI.fromList ['a' .. 'l'])
-    , ("test5", DI.fromList (map show ['a' .. 'l']))
-    , ("test6", DI.fromList ([1 .. 12] :: [Integer]))
+    [ "test1" =: ([1, 1, 1, 2, 2, 2, 3, 3, 3, 1, 1, 1] :: [Int])
+    , "test2" =: ([12, 11 .. 1] :: [Int])
+    , "test3" =: ([1 .. 12] :: [Int])
+    , "test4" =: ['a' .. 'l']
+    , "test5" =: map show ['a' .. 'l']
+    , "test6" =: ([1 .. 12] :: [Integer])
     ]
 
 testData :: D.DataFrame
@@ -34,8 +35,8 @@ foldAggregation =
         ( assertEqual
             "Counting elements after grouping gives correct numbers"
             ( D.fromColumns
-                [ ("test1", DI.fromList [1 :: Int, 2, 3])
-                , ("test2", DI.fromList [6 :: Int, 3, 3])
+                [ "test1" =: [1 :: Int, 2, 3]
+                , "test2" =: [6 :: Int, 3, 3]
                 ]
             )
             ( testData
@@ -51,8 +52,8 @@ countAllAggregation =
         ( assertEqual
             "countAll gives per-group row counts without a column argument"
             ( D.fromColumns
-                [ ("test1", DI.fromList [1 :: Int, 2, 3])
-                , ("n", DI.fromList [6 :: Int, 3, 3])
+                [ "test1" =: [1 :: Int, 2, 3]
+                , "n" =: [6 :: Int, 3, 3]
                 ]
             )
             ( testData
@@ -68,8 +69,8 @@ countAllAggregationTyped =
         ( assertEqual
             "Typed countAll gives per-group row counts"
             ( D.fromColumns
-                [ ("test1", DI.fromList [1 :: Int, 2, 3])
-                , ("n", DI.fromList [6 :: Int, 3, 3])
+                [ "test1" =: [1 :: Int, 2, 3]
+                , "n" =: [6 :: Int, 3, 3]
                 ]
             )
             ( testData
@@ -95,8 +96,8 @@ foldAggregationTyped =
         ( assertEqual
             "Typed counting elements after grouping gives correct numbers"
             ( D.fromColumns
-                [ ("test1", DI.fromList [1 :: Int, 2, 3])
-                , ("test2_count", DI.fromList [6 :: Int, 3, 3])
+                [ "test1" =: [1 :: Int, 2, 3]
+                , "test2_count" =: [6 :: Int, 3, 3]
                 ]
             )
             ( testData
@@ -122,8 +123,8 @@ numericAggregation =
         ( assertEqual
             "Mean works for ints"
             ( D.fromColumns
-                [ ("test1", DI.fromList [1 :: Int, 2, 3])
-                , ("test2", DI.fromList [6.5 :: Double, 8.0, 5.0])
+                [ "test1" =: [1 :: Int, 2, 3]
+                , "test2" =: [6.5 :: Double, 8.0, 5.0]
                 ]
             )
             ( testData
@@ -139,8 +140,8 @@ numericAggregationTyped =
         ( assertEqual
             "Typed ean works for ints"
             ( D.fromColumns
-                [ ("test1", DI.fromList [1 :: Int, 2, 3])
-                , ("test2_mean", DI.fromList [6.5 :: Double, 8.0, 5.0])
+                [ "test1" =: [1 :: Int, 2, 3]
+                , "test2_mean" =: [6.5 :: Double, 8.0, 5.0]
                 ]
             )
             ( testData
@@ -166,8 +167,8 @@ numericAggregationOfUnaggregatedUnaryOp =
         ( assertEqual
             "Mean works for ints"
             ( D.fromColumns
-                [ ("test1", DI.fromList [1 :: Int, 2, 3])
-                , ("test2", DI.fromList [6.5 :: Double, 8.0, 5.0])
+                [ "test1" =: [1 :: Int, 2, 3]
+                , "test2" =: [6.5 :: Double, 8.0, 5.0]
                 ]
             )
             ( testData
@@ -185,8 +186,8 @@ numericAggregationOfUnaggregatedBinaryOp =
         ( assertEqual
             "Mean works for ints"
             ( D.fromColumns
-                [ ("test1", DI.fromList [1 :: Int, 2, 3])
-                , ("test2", DI.fromList [13 :: Double, 16, 10])
+                [ "test1" =: [1 :: Int, 2, 3]
+                , "test2" =: [13 :: Double, 16, 10]
                 ]
             )
             ( testData
@@ -202,8 +203,8 @@ reduceAggregationOfUnaggregatedUnaryOp =
         ( assertEqual
             "Mean works for ints"
             ( D.fromColumns
-                [ ("test1", DI.fromList [1 :: Int, 2, 3])
-                , ("test2", DI.fromList [12 :: Double, 9, 6])
+                [ "test1" =: [1 :: Int, 2, 3]
+                , "test2" =: [12 :: Double, 9, 6]
                 ]
             )
             ( testData
@@ -222,8 +223,8 @@ reduceAggregationOfUnaggregatedBinaryOp =
         ( assertEqual
             "Mean works for ints"
             ( D.fromColumns
-                [ ("test1", DI.fromList [1 :: Int, 2, 3])
-                , ("test2", DI.fromList [24 :: Int, 18, 12])
+                [ "test1" =: [1 :: Int, 2, 3]
+                , "test2" =: [24 :: Int, 18, 12]
                 ]
             )
             ( testData
@@ -240,8 +241,8 @@ aggregationOnNoRows =
         ( assertEqual
             "Aggregation on DataFrame with no rows"
             ( D.fromColumns
-                [ ("test1", DI.fromList ([] :: [Int]))
-                , ("sum(test2)", DI.fromList ([] :: [Int]))
+                [ "test1" =: ([] :: [Int])
+                , "sum(test2)" =: ([] :: [Int])
                 ]
             )
             ( testData
@@ -263,8 +264,8 @@ distinctRemovesDuplicates =
             ( D.nRows
                 ( D.distinct
                     ( D.fromColumns
-                        [ ("x", DI.fromList [1 :: Int, 1, 2, 2, 3])
-                        , ("y", DI.fromList [10 :: Int, 10, 20, 20, 30])
+                        [ "x" =: [1 :: Int, 1, 2, 2, 3]
+                        , "y" =: [10 :: Int, 10, 20, 20, 30]
                         ]
                     )
                 )
@@ -280,8 +281,8 @@ distinctNoDuplicates =
             ( D.nRows
                 ( D.distinct
                     ( D.fromColumns
-                        [ ("x", DI.fromList [1 :: Int, 2, 3])
-                        , ("y", DI.fromList [10 :: Int, 20, 30])
+                        [ "x" =: [1 :: Int, 2, 3]
+                        , "y" =: [10 :: Int, 20, 30]
                         ]
                     )
                 )
@@ -297,7 +298,7 @@ distinctAllSameRows =
             ( D.nRows
                 ( D.distinct
                     ( D.fromColumns
-                        [("x", DI.fromList [42 :: Int, 42, 42, 42])]
+                        ["x" =: [42 :: Int, 42, 42, 42]]
                     )
                 )
             )
@@ -307,8 +308,8 @@ distinctAllSameRows =
 optGroupByDf :: D.DataFrame
 optGroupByDf =
     D.fromColumns
-        [ ("key", DI.fromList [Just 1 :: Maybe Int, Just 1, Just 2, Nothing, Nothing])
-        , ("val", DI.fromList [10 :: Int, 20, 30, 40, 50])
+        [ "key" =: [Just 1 :: Maybe Int, Just 1, Just 2, Nothing, Nothing]
+        , "val" =: [10 :: Int, 20, 30, 40, 50]
         ]
 
 groupByOptionalColumn :: Test

@@ -5,6 +5,7 @@
 module Operations.Statistics where
 
 import qualified Data.Vector.Unboxed as VU
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.DataFrame (getColumn)
@@ -192,8 +193,8 @@ summarizeOptional =
             ( D.nColumns
                 ( D.summarize
                     ( D.fromColumns
-                        [ ("A", D.fromList [1 :: Int, 2])
-                        , ("B", D.fromList [Just (1 :: Int), Nothing])
+                        [ "A" =: [1 :: Int, 2]
+                        , "B" =: [Just (1 :: Int), Nothing]
                         ]
                     )
                 )
@@ -204,7 +205,7 @@ summarizeOptional =
 sixteenNullableRows :: D.DataFrame
 sixteenNullableRows =
     D.fromColumns
-        [ ("x", D.fromList (map (Just . fromIntegral) [1 .. 16 :: Int] :: [Maybe Double]))
+        [ "x" =: (map (Just . fromIntegral) [1 .. 16 :: Int] :: [Maybe Double])
         ]
 
 countAfterTake :: Test
@@ -244,16 +245,16 @@ allMissingAfterSlice =
 allNullRows :: D.DataFrame
 allNullRows =
     D.fromColumns
-        [("x", DI.fromList (replicate 16 (Nothing :: Maybe Double)))]
+        ["x" =: replicate 16 (Nothing :: Maybe Double)]
 
 -- correlation
 
 correlationDf :: D.DataFrame
 correlationDf =
     D.fromColumns
-        [ ("x", DI.fromList [1 :: Int, 2, 3, 4, 5])
-        , ("y_pos", DI.fromList [1 :: Int, 2, 3, 4, 5])
-        , ("y_neg", DI.fromList [5 :: Int, 4, 3, 2, 1])
+        [ "x" =: [1 :: Int, 2, 3, 4, 5]
+        , "y_pos" =: [1 :: Int, 2, 3, 4, 5]
+        , "y_neg" =: [5 :: Int, 4, 3, 2, 1]
         ]
 
 -- x perfectly predicts y_pos → r = 1.0

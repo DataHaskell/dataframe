@@ -5,6 +5,7 @@ module Operations.Reshape (tests, properties) where
 
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Internal.Column as DI
@@ -19,8 +20,8 @@ explodeBasic =
     TestCase $ do
         let df =
                 D.fromColumns
-                    [ ("id", D.fromList ([1, 2, 3] :: [Int]))
-                    , ("tags", D.fromList ([["a", "b"], [], ["c"]] :: [[T.Text]]))
+                    [ "id" =: ([1, 2, 3] :: [Int])
+                    , "tags" =: ([["a", "b"], [], ["c"]] :: [[T.Text]])
                     ]
             res = D.explode (D.col @[T.Text] "tags") df
         assertEqual "row count" 4 (D.nRows res)
@@ -38,11 +39,8 @@ explodeMaybeList =
     TestCase $ do
         let df =
                 D.fromColumns
-                    [ ("id", D.fromList ([1, 2, 3] :: [Int]))
-                    ,
-                        ( "nums"
-                        , D.fromList ([Just [10, 20], Nothing, Just []] :: [Maybe [Int]])
-                        )
+                    [ "id" =: ([1, 2, 3] :: [Int])
+                    , "nums" =: ([Just [10, 20], Nothing, Just []] :: [Maybe [Int]])
                     ]
             res = D.explode (D.col @(Maybe [Int]) "nums") df
         assertEqual "row count" 4 (D.nRows res)
@@ -60,8 +58,8 @@ explodeEmptyFrame =
     TestCase $ do
         let df =
                 D.fromColumns
-                    [ ("id", D.fromList ([] :: [Int]))
-                    , ("tags", D.fromList ([] :: [[T.Text]]))
+                    [ "id" =: ([] :: [Int])
+                    , "tags" =: ([] :: [[T.Text]])
                     ]
             res = D.explode (D.col @[T.Text] "tags") df
         assertEqual "0 rows" 0 (D.nRows res)
@@ -71,8 +69,8 @@ explodeUnboxedStorage =
     TestCase $ do
         let df =
                 D.fromColumns
-                    [ ("id", D.fromList ([1, 2] :: [Int]))
-                    , ("nums", D.fromList ([[10, 20], []] :: [[Int]]))
+                    [ "id" =: ([1, 2] :: [Int])
+                    , "nums" =: ([[10, 20], []] :: [[Int]])
                     ]
             res = D.explode (D.col @[Int] "nums") df
         case DI.getColumn "nums" res of
@@ -86,8 +84,8 @@ explodeDerivingExpressions =
                 D.derive "tagCount" (F.lift length (D.col @[T.Text] "tags"))
                     . D.derive "doubled" (D.int "id" + D.int "id")
                     $ D.fromColumns
-                        [ ("id", D.fromList ([1, 2] :: [Int]))
-                        , ("tags", D.fromList ([["a", "b"], []] :: [[T.Text]]))
+                        [ "id" =: ([1, 2] :: [Int])
+                        , "tags" =: ([["a", "b"], []] :: [[T.Text]])
                         ]
             res = D.explode (D.col @[T.Text] "tags") df
             exprs = DI.derivingExpressions res
@@ -104,7 +102,7 @@ flattenExpr =
     TestCase $ do
         let df =
                 D.fromColumns
-                    [ ("nested", D.fromList ([[[1, 2], [3]], [[]], [[4]]] :: [[[Int]]]))
+                    [ "nested" =: ([[[1, 2], [3]], [[]], [[4]]] :: [[[Int]]])
                     ]
             res = D.derive "flat" (F.flatten (D.col @[[Int]] "nested")) df
         assertEqual
@@ -117,8 +115,8 @@ flattenColumn =
     TestCase $ do
         let df =
                 D.fromColumns
-                    [ ("id", D.fromList ([1, 2] :: [Int]))
-                    , ("nested", D.fromList ([[["a"], ["b", "c"]], []] :: [[[T.Text]]]))
+                    [ "id" =: ([1, 2] :: [Int])
+                    , "nested" =: ([[["a"], ["b", "c"]], []] :: [[[T.Text]]])
                     ]
             res = D.flatten (D.col @[[T.Text]] "nested") df
         assertEqual
@@ -135,8 +133,8 @@ unnestMapBasic =
             m2 = M.fromList [("b" :: T.Text, 3 :: Int), ("c", 4)]
             df =
                 D.fromColumns
-                    [ ("id", D.fromList ([10, 20] :: [Int]))
-                    , ("meta", D.fromList [m1, m2])
+                    [ "id" =: ([10, 20] :: [Int])
+                    , "meta" =: [m1, m2]
                     ]
             res = D.unnest (D.col @(M.Map T.Text Int) "meta") df
         assertEqual "columns" ["id", "a", "b", "c"] (D.columnNames res)
@@ -159,8 +157,8 @@ unnestMapCollision =
         let m1 = M.fromList [("id" :: T.Text, 99 :: Int), ("x", 1)]
             df =
                 D.fromColumns
-                    [ ("id", D.fromList ([1] :: [Int]))
-                    , ("meta", D.fromList [m1])
+                    [ "id" =: ([1] :: [Int])
+                    , "meta" =: [m1]
                     ]
             res = D.unnest (D.col @(M.Map T.Text Int) "meta") df
         assertEqual "disambiguated collision" ["id", "meta.id", "x"] (D.columnNames res)
@@ -175,19 +173,19 @@ unnestDataFrameBasic =
     TestCase $ do
         let sub1 =
                 D.fromColumns
-                    [ ("k", D.fromList (["x", "y"] :: [T.Text]))
-                    , ("v", D.fromList ([1, 2] :: [Int]))
+                    [ "k" =: (["x", "y"] :: [T.Text])
+                    , "v" =: ([1, 2] :: [Int])
                     ]
             sub2 = D.empty
             sub3 =
                 D.fromColumns
-                    [ ("k", D.fromList (["z"] :: [T.Text]))
-                    , ("v", D.fromList ([3] :: [Int]))
+                    [ "k" =: (["z"] :: [T.Text])
+                    , "v" =: ([3] :: [Int])
                     ]
             df =
                 D.fromColumns
-                    [ ("group", D.fromList ([10, 20, 30] :: [Int]))
-                    , ("nested", D.fromList [sub1, sub2, sub3])
+                    [ "group" =: ([10, 20, 30] :: [Int])
+                    , "nested" =: [sub1, sub2, sub3]
                     ]
             res = D.unnest (D.col @D.DataFrame "nested") df
         assertEqual "columns" ["group", "k", "v"] (D.columnNames res)
@@ -209,8 +207,8 @@ unnestListMatchesExplode =
     TestCase $ do
         let df =
                 D.fromColumns
-                    [ ("id", D.fromList ([1, 2] :: [Int]))
-                    , ("xs", D.fromList ([[1, 2], []] :: [[Int]]))
+                    [ "id" =: ([1, 2] :: [Int])
+                    , "xs" =: ([[1, 2], []] :: [[Int]])
                     ]
         assertEqual
             "unnest [a] == explode [a]"
@@ -224,8 +222,8 @@ transposeHomogeneousInvolution =
     TestCase $ do
         let df =
                 D.fromColumns
-                    [ ("a", D.fromList ([1, 2, 3] :: [Int]))
-                    , ("b", D.fromList ([4, 5, 6] :: [Int]))
+                    [ "a" =: ([1, 2, 3] :: [Int])
+                    , "b" =: ([4, 5, 6] :: [Int])
                     ]
             t = D.transpose df
         assertEqual "transposed columns" ["column", "0", "1", "2"] (D.columnNames t)
@@ -241,9 +239,9 @@ transposeHeterogeneousInvolution =
     TestCase $ do
         let df =
                 D.fromColumns
-                    [ ("id", D.fromList ([1, 2] :: [Int]))
-                    , ("name", D.fromList (["alice", "bob"] :: [T.Text]))
-                    , ("score", D.fromList ([Just 9.5, Nothing] :: [Maybe Double]))
+                    [ "id" =: ([1, 2] :: [Int])
+                    , "name" =: (["alice", "bob"] :: [T.Text])
+                    , "score" =: ([Just 9.5, Nothing] :: [Maybe Double])
                     ]
         assertEqual
             "heterogeneous transpose . transpose == id"
@@ -255,9 +253,9 @@ transposeLabelledRowsInvolution =
     TestCase $ do
         let df =
                 D.fromColumns
-                    [ ("column", D.fromList (["r0", "r1"] :: [T.Text]))
-                    , ("x", D.fromList ([1, 2] :: [Int]))
-                    , ("y", D.fromList ([3, 4] :: [Int]))
+                    [ "column" =: (["r0", "r1"] :: [T.Text])
+                    , "x" =: ([1, 2] :: [Int])
+                    , "y" =: ([3, 4] :: [Int])
                     ]
             t = D.transpose df
         assertEqual
@@ -290,10 +288,10 @@ prop_transposeInvolution =
         bools <- vectorOf nRows (arbitrary :: Gen Bool)
         pure $
             D.fromColumns
-                [ ("i", D.fromList ints)
-                , ("d", D.fromList dbls)
-                , ("t", D.fromList txts)
-                , ("b", D.fromList bools)
+                [ "i" =: ints
+                , "d" =: dbls
+                , "t" =: txts
+                , "b" =: bools
                 ]
 
 tests :: [Test]

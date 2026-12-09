@@ -4,6 +4,7 @@
 module Operations.Provenance where
 
 import qualified Data.Map as M
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Core ((|||))
 import qualified DataFrame.Functions as F
@@ -16,8 +17,8 @@ import Test.HUnit
 base :: D.DataFrame
 base =
     D.fromColumns
-        [ ("x", DI.fromList [1 .. 5 :: Int])
-        , ("y", DI.fromList [2 .. 6 :: Int])
+        [ "x" =: [1 .. 5 :: Int]
+        , "y" =: [2 .. 6 :: Int]
         ]
 
 -- A frame with one derived column "z".
@@ -165,7 +166,7 @@ emptyWithSemiGroup =
 horizontalMergePreservesLeft :: Test
 horizontalMergePreservesLeft =
     let dfW = D.derive "w" (F.int "y") base
-        extra = D.fromColumns [("q", DI.fromList [0 :: Int, 0, 0, 0, 0])]
+        extra = D.fromColumns ["q" =: [0 :: Int, 0, 0, 0, 0]]
         merged = dfW ||| extra
      in TestCase
             ( assertBool
@@ -175,12 +176,12 @@ horizontalMergePreservesLeft =
 
 horizontalMergePreservesRight :: Test
 horizontalMergePreservesRight =
-    let extra = D.fromColumns [("q", DI.fromList [0 :: Int, 0, 0, 0, 0])]
+    let extra = D.fromColumns ["q" =: [0 :: Int, 0, 0, 0, 0]]
         dfW =
             D.derive
                 "w"
                 (F.int "y")
-                (D.fromColumns [("y", DI.fromList [2 .. 6 :: Int])])
+                (D.fromColumns ["y" =: [2 .. 6 :: Int]])
         merged = extra ||| dfW
      in TestCase
             ( assertBool
@@ -191,7 +192,7 @@ horizontalMergePreservesRight =
 horizontalMergePreservesBoth :: Test
 horizontalMergePreservesBoth =
     let dfZ = withZ
-        dfW = D.fromColumns [("q", DI.fromList [0 :: Int, 0, 0, 0, 0])]
+        dfW = D.fromColumns ["q" =: [0 :: Int, 0, 0, 0, 0]]
         -- give dfW a derived column on a separate base
         dfWD = D.derive "w" (F.int "q") dfW
         merged = dfZ ||| dfWD
@@ -208,7 +209,7 @@ horizontalMergeCollisionDropsStaleProvenance =
             D.derive
                 "z"
                 (F.int "q")
-                (D.fromColumns [("q", DI.fromList [1 .. 5 :: Int])])
+                (D.fromColumns ["q" =: [1 .. 5 :: Int]])
         merged = withZ ||| dfRight
      in TestCase
             ( assertBool

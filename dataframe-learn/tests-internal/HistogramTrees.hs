@@ -27,6 +27,7 @@ import DataFrame.DecisionTree.Regression (
 import DataFrame.DecisionTree.Types (Tree)
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Interpreter (interpret)
+import DataFrameApi ((=:))
 import qualified DataFrameApi as D
 
 tests :: [Test]
@@ -62,7 +63,7 @@ maybeCol = DI.fromVector . V.fromList
 
 -- Nullable Double, Int and Text columns plus a plain one, as in NullSplits.
 mixedFrame :: Int -> ([Double], D.DataFrame)
-mixedFrame n = (y, D.fromColumns (("y", DI.fromList y) : cols))
+mixedFrame n = (y, D.fromColumns (("y" =: y) : cols))
   where
     rows = [0 .. n - 1]
     md =
@@ -85,7 +86,7 @@ mixedFrame n = (y, D.fromColumns (("y", DI.fromList y) : cols))
         [ ("md", maybeCol md)
         , ("mi", maybeCol mi)
         , ("mt", maybeCol mt)
-        , ("z", DI.fromList z)
+        , "z" =: z
         ]
 
 inSampleMatchesInterpret :: Test

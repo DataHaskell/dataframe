@@ -6,6 +6,7 @@ module Operations.ParallelJoin where
 import qualified Data.Text as T
 import qualified Data.Vector.Unboxed as VU
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Operations.Join (
     hashInnerKernel,
@@ -75,15 +76,15 @@ leftKernelParity (label, (probe, build)) =
 ordersFrame :: Int -> D.DataFrame
 ordersFrame n =
     D.fromColumns
-        [ ("cid", D.fromList [i `mod` 7000 | i <- [0 .. n - 1]])
-        , ("amount", D.fromList [fromIntegral i * 1.5 :: Double | i <- [0 .. n - 1]])
+        [ "cid" =: [i `mod` 7000 | i <- [0 .. n - 1]]
+        , "amount" =: [fromIntegral i * 1.5 :: Double | i <- [0 .. n - 1]]
         ]
 
 custFrame :: Int -> D.DataFrame
 custFrame n =
     D.fromColumns
-        [ ("cid", D.fromList [0 .. n - 1])
-        , ("region", D.fromList [T.pack ('r' : show (i `mod` 5)) | i <- [0 .. n - 1]])
+        [ "cid" =: [0 .. n - 1]
+        , "region" =: [T.pack ('r' : show (i `mod` 5)) | i <- [0 .. n - 1]]
         ]
 
 -- | End to end: a large join equals the sorted join and has a stable row count.
@@ -112,15 +113,15 @@ endToEndLeft =
 factorOrdersFrame :: Int -> Int -> D.DataFrame
 factorOrdersFrame n k =
     D.fromColumns
-        [ ("fk", D.fromList [T.pack ('f' : show (i `mod` k)) | i <- [0 .. n - 1]])
-        , ("amount", D.fromList [fromIntegral i * 2.0 :: Double | i <- [0 .. n - 1]])
+        [ "fk" =: [T.pack ('f' : show (i `mod` k)) | i <- [0 .. n - 1]]
+        , "amount" =: [fromIntegral i * 2.0 :: Double | i <- [0 .. n - 1]]
         ]
 
 factorDimFrame :: Int -> D.DataFrame
 factorDimFrame k =
     D.fromColumns
-        [ ("fk", D.fromList [T.pack ('f' : show i) | i <- [0 .. k - 1]])
-        , ("label", D.fromList [T.pack ('L' : show i) | i <- [0 .. k - 1]])
+        [ "fk" =: [T.pack ('f' : show i) | i <- [0 .. k - 1]]
+        , "label" =: [T.pack ('L' : show i) | i <- [0 .. k - 1]]
         ]
 
 -- | Inner join on a text key keeps all n probe rows under parallel hashing.

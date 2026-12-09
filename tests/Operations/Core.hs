@@ -5,8 +5,8 @@ module Operations.Core where
 import qualified Data.Text as T
 
 import Assertions (assertExpectException)
+import DataFrame ((=:))
 import qualified DataFrame as D
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Row (Any (..))
 
 import Test.HUnit
@@ -14,8 +14,8 @@ import Test.HUnit
 testData :: D.DataFrame
 testData =
     D.fromColumns
-        [ ("A", DI.fromList ([1 .. 3] :: [Int]))
-        , ("B", DI.fromList ['a' .. 'c'])
+        [ "A" =: ([1 .. 3] :: [Int])
+        , "B" =: ['a' .. 'c']
         ]
 
 createsDataFrameFromRows :: Test
@@ -71,7 +71,7 @@ fromRowsKeepsNullsInPlace =
         ( assertEqual
             "null cell preserves row alignment"
             ( D.fromColumns
-                [("A", DI.fromList ([Just 1, Nothing, Just 3] :: [Maybe Int]))]
+                ["A" =: ([Just 1, Nothing, Just 3] :: [Maybe Int])]
             )
             (D.fromRows ["A"] [[D.toAny (1 :: Int)], [Null], [D.toAny (3 :: Int)]])
         )
@@ -92,8 +92,8 @@ fromRowsRoundTripsWithNulls =
     TestCase
         ( let df =
                 D.fromColumns
-                    [ ("A", DI.fromList ([Just 1, Nothing, Just 3] :: [Maybe Int]))
-                    , ("B", DI.fromList (["x", "y", "z"] :: [T.Text]))
+                    [ "A" =: ([Just 1, Nothing, Just 3] :: [Maybe Int])
+                    , "B" =: (["x", "y", "z"] :: [T.Text])
                     ]
            in assertEqual
                 "round trip through rows preserves the frame"

@@ -2,9 +2,9 @@
 
 module Operations.SetOps where
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
-import qualified DataFrame.Internal.Column as DI
 
 import Test.HUnit
 
@@ -15,22 +15,22 @@ sortByA = D.sortBy [D.Asc (F.int "A")]
 dfA :: D.DataFrame
 dfA =
     D.fromColumns
-        [ ("A", DI.fromList [1 :: Int, 2, 3, 3])
-        , ("B", DI.fromList ['a', 'b', 'c', 'c'])
+        [ "A" =: [1 :: Int, 2, 3, 3]
+        , "B" =: ['a', 'b', 'c', 'c']
         ]
 
 dfB :: D.DataFrame
 dfB =
     D.fromColumns
-        [ ("A", DI.fromList [3 :: Int, 4])
-        , ("B", DI.fromList ['c', 'd'])
+        [ "A" =: [3 :: Int, 4]
+        , "B" =: ['c', 'd']
         ]
 
 expect :: [Int] -> [Char] -> D.DataFrame
 expect as bs =
     D.fromColumns
-        [ ("A", DI.fromList as)
-        , ("B", DI.fromList bs)
+        [ "A" =: as
+        , "B" =: bs
         ]
 
 unionWAI :: Test

@@ -11,6 +11,7 @@ import Data.Function ((&))
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Expr.Serialize (decodeExprAt, encodeExpr)
 import DataFrame.Expression.Operators (as, ifThenElse, (./=.), (.>.))
@@ -45,10 +46,10 @@ plusOne = Lam (v 0 + 1)
 frame :: D.DataFrame
 frame =
     D.fromColumns
-        [ ("xs", D.fromList [[1, -2, 3], [], [-4, 5], [6 :: Int]])
-        , ("a", D.fromList [10, 20, 30, 40 :: Int])
-        , ("b", D.fromList [2, 0, 5, 0 :: Int])
-        , ("k", D.fromList ["u", "v", "u", "v" :: T.Text])
+        [ "xs" =: [[1, -2, 3], [], [-4, 5], [6 :: Int]]
+        , "a" =: [10, 20, 30, 40 :: Int]
+        , "b" =: [2, 0, 5, 0 :: Int]
+        , "k" =: ["u", "v", "u", "v" :: T.Text]
         ]
 
 xs :: Expr [Int]

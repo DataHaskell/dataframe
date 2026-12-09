@@ -11,6 +11,7 @@ import Data.Text.Encoding (encodeUtf8)
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word8)
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Data.PackedText (mkPackedContiguous)
@@ -49,7 +50,7 @@ treeOnTextFeature = TestCase $ do
     let df mk =
             D.fromColumns
                 [ ("color", mk ["red", "red", "blue", "blue", "green", "green"])
-                , ("y", DI.fromList ([0, 0, 1, 1, 2, 2] :: [Double]))
+                , "y" =: ([0, 0, 1, 1, 2, 2] :: [Double])
                 ]
         packedTree = fit defaultTreeConfig (D.double "y") (df packed)
         boxedTree = fit defaultTreeConfig (D.double "y") (df boxed)
@@ -63,7 +64,7 @@ classifierOnTextTarget :: Test
 classifierOnTextTarget = TestCase $ do
     let df mk =
             D.fromColumns
-                [ ("x", DI.fromList ([1, 2, 3, 4, 5, 6] :: [Double]))
+                [ "x" =: ([1, 2, 3, 4, 5, 6] :: [Double])
                 , ("label", mk ["a", "a", "a", "b", "b", "b"])
                 ]
         packedClf = fit defaultTreeConfig (D.text "label") (df packed)
@@ -78,10 +79,10 @@ fullOuterJoinOnTextKey :: Test
 fullOuterJoinOnTextKey = TestCase $ do
     let l mk =
             D.fromColumns
-                [("k", mk ["a", "b", "c"]), ("lv", DI.fromList ([1, 2, 3] :: [Double]))]
+                [("k", mk ["a", "b", "c"]), "lv" =: ([1, 2, 3] :: [Double])]
         r mk =
             D.fromColumns
-                [("k", mk ["b", "c", "d"]), ("rv", DI.fromList ([20, 30, 40] :: [Double]))]
+                [("k", mk ["b", "c", "d"]), "rv" =: ([20, 30, 40] :: [Double])]
         packedJoin = fullOuterJoin ["k"] (l packed) (r packed)
         boxedJoin = fullOuterJoin ["k"] (l boxed) (r boxed)
     assertEqual

@@ -20,10 +20,10 @@ import qualified Data.Text as T
 import qualified Data.Text.IO.Utf8 as TIO
 import GHC.Generics (Generic)
 
+import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Expression.Operators
 import qualified DataFrame.Functions as F
-import qualified DataFrame.Internal.Column as DI
 import qualified DataFrame.Schema as IS
 import DataFrame.Typed (Schema)
 import qualified DataFrame.Typed as DT
@@ -222,9 +222,9 @@ typeMismatchError :: Test
 typeMismatchError = TestCase $ do
     let badDf =
             D.fromColumns
-                [ ("order_id", DI.fromList ([1, 2, 3] :: [Int]))
-                , ("region", DI.fromList (["us", "eu", "ap"] :: [T.Text]))
-                , ("amount", DI.fromList ([10.0, 20.5, 30.0] :: [Double]))
+                [ "order_id" =: ([1, 2, 3] :: [Int])
+                , "region" =: (["us", "eu", "ap"] :: [T.Text])
+                , "amount" =: ([10.0, 20.5, 30.0] :: [Double])
                 ]
     case D.toRecords badDf :: Either T.Text [Order] of
         Right _ -> assertFailure "expected error on type mismatch"
@@ -237,8 +237,8 @@ missingColumnError :: Test
 missingColumnError = TestCase $ do
     let badDf =
             D.fromColumns
-                [ ("region", DI.fromList (["us"] :: [T.Text]))
-                , ("amount", DI.fromList ([10.0] :: [Double]))
+                [ "region" =: (["us"] :: [T.Text])
+                , "amount" =: ([10.0] :: [Double])
                 ]
     case D.toRecords badDf :: Either T.Text [Order] of
         Right _ -> assertFailure "expected error on missing column"

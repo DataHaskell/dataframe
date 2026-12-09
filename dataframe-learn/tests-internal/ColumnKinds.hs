@@ -30,6 +30,7 @@ import DataFrame.DecisionTree.Types (
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (Expr (..), getColumns)
 import DataFrame.Internal.Interpreter (interpret)
+import DataFrameApi ((=:))
 import qualified DataFrameApi as D
 
 tests :: [Test]
@@ -84,14 +85,14 @@ cartFeatureCounts :: Test
 cartFeatureCounts = TestCase $ do
     let df =
             D.fromColumns
-                [ ("y", DI.fromList [0, 1, 0, 1 :: Double])
-                , ("d", DI.fromList [0.5, 1.5, 2.5, 3.5 :: Double])
-                , ("f", DI.fromList [0.5, 1.5, 2.5, 3.5 :: Float])
-                , ("i", DI.fromList [1, 2, 3, 4 :: Int])
-                , ("b", DI.fromList [False, True, False, True])
-                , ("c", DI.fromList "abac")
-                , ("t", DI.fromList ["p", "q", "p", "q" :: T.Text])
-                , ("s", DI.fromList ["p", "q", "r", "q" :: String])
+                [ "y" =: [0, 1, 0, 1 :: Double]
+                , "d" =: [0.5, 1.5, 2.5, 3.5 :: Double]
+                , "f" =: [0.5, 1.5, 2.5, 3.5 :: Float]
+                , "i" =: [1, 2, 3, 4 :: Int]
+                , "b" =: [False, True, False, True]
+                , "c" =: "abac"
+                , "t" =: ["p", "q", "p", "q" :: T.Text]
+                , "s" =: ["p", "q", "r", "q" :: String]
                 , ("mb", DI.fromVector (V.fromList [Just True, Nothing, Just False, Just True]))
                 ]
         counts = M.fromListWith (+) [(c, 1 :: Int) | (c, _) <- cartFeaturesByColumn "y" df]
@@ -114,7 +115,7 @@ cartFeatureCounts = TestCase $ do
 regressionSplits :: DI.Column -> Test
 regressionSplits col = TestCase $ do
     let y = [if p then 1 else 0 | p <- positives] :: [Double]
-        df = D.fromColumns [("y", DI.fromList y), ("x", col)]
+        df = D.fromColumns ["y" =: y, ("x", col)]
         fitted =
             fitRegTree
                 defaultRegTreeConfig{rtMaxDepth = 1}
@@ -131,7 +132,7 @@ regressionSplits col = TestCase $ do
 classifierSplits :: DI.Column -> Test
 classifierSplits col = TestCase $ do
     let labels = [if p then "fraud" else "ok" | p <- positives] :: [T.Text]
-        df = D.fromColumns [("label", DI.fromList labels), ("x", col)]
+        df = D.fromColumns ["label" =: labels, ("x", col)]
         e = fitDecisionTree @T.Text defaultTreeConfig{maxTreeDepth = 1} (Col "label") df
         predicted = case interpret @T.Text df e of
             Right (DI.TColumn c) -> fromRight V.empty (DI.toVector @T.Text @V.Vector c)
@@ -148,8 +149,8 @@ customOrderingSplits = TestCase $ do
     let tiers = [if p then Enterprise else Free | p <- positives]
         labels = [if p then "paid" else "free" :: T.Text | p <- positives]
         y = [if p then 1 else 0 :: Double | p <- positives]
-        dfCls = D.fromColumns [("label", DI.fromList labels), ("tier", DI.fromList tiers)]
-        dfReg = D.fromColumns [("y", DI.fromList y), ("tier", DI.fromList tiers)]
+        dfCls = D.fromColumns ["label" =: labels, "tier" =: tiers]
+        dfReg = D.fromColumns ["y" =: y, "tier" =: tiers]
         ords = defaultColumnOrdering <> orderable @Tier
         unregistered =
             fitDecisionTree @T.Text defaultTreeConfig{maxTreeDepth = 1} (Col "label") dfCls
@@ -185,7 +186,7 @@ mergedColumnSplits = TestCase $ do
         rightCol = DI.fromList [if p then 9 else 2 :: Int | p <- positives]
         merged = DI.mkMergedColumns leftCol rightCol
         labels = [if p then "pos" else "neg" :: T.Text | p <- positives]
-        df = D.fromColumns [("label", DI.fromList labels), ("m", merged)]
+        df = D.fromColumns ["label" =: labels, ("m", merged)]
         ords = defaultColumnOrdering <> orderable @(DI.These Int Int)
         e =
             fitDecisionTree @T.Text

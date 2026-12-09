@@ -11,9 +11,9 @@ import qualified Data.Vector.Unboxed as VU
 
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (TypedColumn (..), toVector)
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (Expr)
 import DataFrame.Internal.Interpreter (interpret)
+import DataFrameApi ((=:))
 import qualified DataFrameApi as D
 
 import DataFrame.GMM
@@ -172,14 +172,14 @@ testLogisticProbsExtremeFeatures :: Test
 testLogisticProbsExtremeFeatures = TestCase $ do
     let trainDf =
             D.fromColumns
-                [ ("x", DI.fromList ([-3, -2, -1, -0.5, 0.5, 1, 2, 3] :: [Double]))
-                , ("label", DI.fromList ([0, 0, 0, 0, 1, 1, 1, 1] :: [Int]))
+                [ "x" =: ([-3, -2, -1, -0.5, 0.5, 1, 2, 3] :: [Double])
+                , "label" =: ([0, 0, 0, 0, 1, 1, 1, 1] :: [Int])
                 ]
         m = fit defaultLogisticConfig (F.int "label") trainDf
         probs = logisticProbExprs m
         extremeDf =
             D.fromColumns
-                [("x", DI.fromList ([-1e6, -1, 0, 1, 1e6] :: [Double]))]
+                ["x" =: ([-1e6, -1, 0, 1, 1e6] :: [Double])]
     assertEqual "two one-vs-rest probability exprs" 2 (M.size probs)
     let allProbVals =
             concat [interpD extremeDf e | e <- M.elems probs]
@@ -193,8 +193,8 @@ testOLSOneRow :: Test
 testOLSOneRow = TestCase $ do
     let df =
             D.fromColumns
-                [ ("x", DI.fromList ([2] :: [Double]))
-                , ("y", DI.fromList ([7] :: [Double]))
+                [ "x" =: ([2] :: [Double])
+                , "y" =: ([7] :: [Double])
                 ]
         m = fit defaultLinearConfig (F.double "y") df
         preds = interpD df (predict m)
@@ -208,8 +208,8 @@ testLogisticSingleClass :: Test
 testLogisticSingleClass = TestCase $ do
     let df =
             D.fromColumns
-                [ ("x", DI.fromList ([-2, -1, 0, 1, 2] :: [Double]))
-                , ("label", DI.fromList ([1, 1, 1, 1, 1] :: [Int]))
+                [ "x" =: ([-2, -1, 0, 1, 2] :: [Double])
+                , "label" =: ([1, 1, 1, 1, 1] :: [Int])
                 ]
         m = fit defaultLogisticConfig (F.int "label") df
         preds = interpI df (predict m)
@@ -223,9 +223,9 @@ testLogisticConstantFeatureIgnored :: Test
 testLogisticConstantFeatureIgnored = TestCase $ do
     let df =
             D.fromColumns
-                [ ("x", DI.fromList ([-3, -2, -1, -0.5, 0.5, 1, 2, 3] :: [Double]))
-                , ("const", DI.fromList (replicate 8 (5.0 :: Double)))
-                , ("label", DI.fromList ([0, 0, 0, 0, 1, 1, 1, 1] :: [Int]))
+                [ "x" =: ([-3, -2, -1, -0.5, 0.5, 1, 2, 3] :: [Double])
+                , "const" =: replicate 8 (5.0 :: Double)
+                , "label" =: ([0, 0, 0, 0, 1, 1, 1, 1] :: [Int])
                 ]
         m = fit defaultLogisticConfig (F.int "label") df
         preds = interpI df (predict m)
@@ -240,9 +240,9 @@ testLinearConstantFeatureZeroWeight = TestCase $ do
     let xs = [1, 2, 3, 4, 5, 6] :: [Double]
         df =
             D.fromColumns
-                [ ("x", DI.fromList xs)
-                , ("const", DI.fromList (replicate 6 (5.0 :: Double)))
-                , ("y", DI.fromList [3 * x + 4 | x <- xs])
+                [ "x" =: xs
+                , "const" =: replicate 6 (5.0 :: Double)
+                , "y" =: [3 * x + 4 | x <- xs]
                 ]
         m = fit defaultLinearConfig (F.double "y") df
         coefs = VU.toList (regCoef m)
@@ -262,8 +262,8 @@ testKMeansKGreaterThanN :: Test
 testKMeansKGreaterThanN = TestCase $ do
     let df =
             D.fromColumns
-                [ ("a", DI.fromList ([0, 5, 10] :: [Double]))
-                , ("b", DI.fromList ([0, 5, 10] :: [Double]))
+                [ "a" =: ([0, 5, 10] :: [Double])
+                , "b" =: ([0, 5, 10] :: [Double])
                 ]
         cfg = defaultKMeansConfig{kmK = 10, kmNInit = 3, kmSeed = 1}
         m = fit cfg [F.double "a", F.double "b"] df
@@ -280,8 +280,8 @@ testKMeansAllIdentical :: Test
 testKMeansAllIdentical = TestCase $ do
     let df =
             D.fromColumns
-                [ ("a", DI.fromList (replicate 6 (4.0 :: Double)))
-                , ("b", DI.fromList (replicate 6 (4.0 :: Double)))
+                [ "a" =: replicate 6 (4.0 :: Double)
+                , "b" =: replicate 6 (4.0 :: Double)
                 ]
         cfg = defaultKMeansConfig{kmK = 2, kmNInit = 3, kmSeed = 1}
         m = fit cfg [F.double "a", F.double "b"] df
@@ -297,8 +297,8 @@ testGMMKGreaterThanN :: Test
 testGMMKGreaterThanN = TestCase $ do
     let df =
             D.fromColumns
-                [ ("a", DI.fromList ([0, 10] :: [Double]))
-                , ("b", DI.fromList ([0, 10] :: [Double]))
+                [ "a" =: ([0, 10] :: [Double])
+                , "b" =: ([0, 10] :: [Double])
                 ]
         cfg = defaultGMMConfig{gmmK = 5, gmmSeed = 1}
         m = fit cfg [F.double "a", F.double "b"] df
@@ -312,8 +312,8 @@ testPCAConstantColumn :: Test
 testPCAConstantColumn = TestCase $ do
     let df =
             D.fromColumns
-                [ ("x", DI.fromList ([-2, -1, 0, 1, 2] :: [Double]))
-                , ("const", DI.fromList (replicate 5 (3.0 :: Double)))
+                [ "x" =: ([-2, -1, 0, 1, 2] :: [Double])
+                , "const" =: replicate 5 (3.0 :: Double)
                 ]
         m =
             fit
@@ -337,8 +337,8 @@ testPCAExtremeScale :: Test
 testPCAExtremeScale = TestCase $ do
     let df =
             D.fromColumns
-                [ ("x", DI.fromList ([1e8 + 1, 1e8 + 2, 1e8 + 3, 1e8 + 4] :: [Double]))
-                , ("y", DI.fromList ([1e8 + 1, 1e8 + 2, 1e8 + 3, 1e8 + 4] :: [Double]))
+                [ "x" =: ([1e8 + 1, 1e8 + 2, 1e8 + 3, 1e8 + 4] :: [Double])
+                , "y" =: ([1e8 + 1, 1e8 + 2, 1e8 + 3, 1e8 + 4] :: [Double])
                 ]
         m =
             fit
