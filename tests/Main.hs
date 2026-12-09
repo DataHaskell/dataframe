@@ -188,11 +188,13 @@ main = do
                     Internal.ColumnBuilder.props
             propsRes <- mapM (quickCheckWithResult stdArgs) Properties.tests
             catRes <- mapM (quickCheckWithResult stdArgs) Properties.Categorical.tests
+            plotRes <- mapM (quickCheckWithResult stdArgs) Plotting.props
             if not (all isSuccessful propRes)
                 || not (all isSuccessful subsetPropRes)
                 || not (all isSuccessful cbRes)
                 || not (all isSuccessful monadRes)
                 || not (all isSuccessful propsRes)
                 || not (all isSuccessful catRes)
+                || not (all isSuccessful plotRes)
                 then Exit.exitFailure
                 else Exit.exitSuccess
