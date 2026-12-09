@@ -196,6 +196,23 @@ computedExpr = TestCase $ do
         (Just (toJSON (2.0 :: Double)))
         (lookupKey "y" row0)
 
+chartHtmlIdsDiffer :: Test
+chartHtmlIdsDiffer = TestCase $ do
+    let scatter y =
+            C.chart numFrame
+                & C.mark C.Point
+                & C.enc C.X (col @Double "a")
+                & C.enc C.Y (col @Double y)
+        idOf = takeWhile (/= '"') . drop 1 . dropWhile (/= '"') . C.toHtml
+    assertBool
+        "different charts on one page get different element ids"
+        (idOf (scatter "a") /= idOf (scatter "b"))
+    assertBool
+        "the chart is drawn into its element"
+        ( ("vegaEmbed('#" ++ idOf (scatter "b") ++ "'")
+            `L.isInfixOf` C.toHtml (scatter "b")
+        )
+
 includeZeroChart :: Test
 includeZeroChart = TestCase $ do
     let spec =
@@ -357,6 +374,7 @@ tests =
     , TestLabel "Plotting.escapingSafe" escapingSafe
     , TestLabel "Plotting.dottedFieldName" dottedFieldName
     , TestLabel "Plotting.computedExpr" computedExpr
+    , TestLabel "Plotting.chartHtmlIdsDiffer" chartHtmlIdsDiffer
     , TestLabel "Plotting.includeZeroChart" includeZeroChart
     , TestLabel "Plotting.includeZeroMergesWithLog" includeZeroMergesWithLog
     , TestLabel "Plotting.scatterFitsAxesByDefault" scatterFitsAxesByDefault
