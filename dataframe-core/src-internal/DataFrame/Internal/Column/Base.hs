@@ -30,7 +30,6 @@ import Data.Maybe (fromMaybe, isNothing)
 import Data.Type.Equality (TestEquality (..))
 import DataFrame.Internal.Column.Bitmap
 import DataFrame.Internal.Column.Types
-import DataFrame.These (These (..))
 import DataFrame.Internal.Data.PackedText (
     PackedTextData (..),
     packedIndexText,
@@ -39,6 +38,7 @@ import DataFrame.Internal.Data.PackedText (
     packedTake,
     sliceEqBytes,
  )
+import DataFrame.These (These (..))
 import Type.Reflection (typeRep, type (:~:) (Refl))
 
 -- | Constraint synonym for what we can put into columns.

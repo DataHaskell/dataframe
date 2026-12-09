@@ -1,13 +1,6 @@
-{-# LANGUAGE DeriveFoldable #-}
-{-# LANGUAGE DeriveFunctor #-}
 {-# LANGUAGE DeriveTraversable #-}
 
--- | An inclusive-or ('These') datatype, lawful @base@ instances, and common
--- combinators.
---
--- Adapted from the @these@ library on Hackage
--- (<https://hackage.haskell.org/package/these>, BSD-3-Clause) to keep
--- @dataframe-core@'s dependency footprint minimal.
+-- | Inclusive-or 'These' type and combinators (adapted from Hackage @these@).
 module DataFrame.These (
     -- * Type
     These (..),
@@ -52,8 +45,7 @@ import Data.Bifunctor (Bifunctor (..))
 import Data.Bitraversable (Bitraversable (..))
 import Data.Maybe (mapMaybe)
 
--- | The 'These' type represents values with two non-exclusive possibilities:
--- a value of type @a@, a value of type @b@, or both.
+-- | Value with left (@This@), right (@That@), or both (@These@) sides.
 data These a b
     = This a
     | That b

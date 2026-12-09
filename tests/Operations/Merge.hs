@@ -3,8 +3,8 @@
 module Operations.Merge where
 
 import qualified DataFrame as D
-import qualified DataFrame.Internal.Column as DI
 import DataFrame.Core (These (..), (|||))
+import qualified DataFrame.Internal.Column as DI
 import Test.HUnit
 
 df1 :: D.DataFrame

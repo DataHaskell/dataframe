@@ -9,8 +9,8 @@ import Control.Exception (evaluate)
 import Data.Text (Text, unpack)
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
-import DataFrame.These (These (..))
 import DataFrame.Operations.Join
+import DataFrame.These (These (..))
 import qualified DataFrame.Typed as DT
 import qualified DataFrame.Typed.Functions as DTF
 import Test.HUnit

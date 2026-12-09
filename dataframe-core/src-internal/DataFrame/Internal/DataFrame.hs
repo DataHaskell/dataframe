@@ -257,8 +257,7 @@ instance Semigroup DataFrame where
 instance Monoid DataFrame where
     mempty = empty
 
--- | Add two dataframes side by side/horizontally.
--- Colliding columns are merged element-wise using 'These' via 'MergedColumn'.
+-- | Merge dataframes horizontally, combining colliding columns with 'These'.
 (|||) :: DataFrame -> DataFrame -> DataFrame
 (|||) a b =
     let result =

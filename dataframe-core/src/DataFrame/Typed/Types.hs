@@ -40,9 +40,9 @@ import GHC.TypeLits (Symbol)
 
 import qualified Data.Text as T
 import DataFrame.Internal.Column (Columnable)
-import DataFrame.These (These (..))
 import qualified DataFrame.Internal.DataFrame as D
 import DataFrame.Internal.Expression (Expr, NamedExpr, SomeExpr (..))
+import DataFrame.These (These (..))
 
 -- | A phantom-typed wrapper over the untyped 'DataFrame'.
 newtype TypedDataFrame (cols :: [(Symbol, Type)]) = TDF {unTDF :: D.DataFrame}

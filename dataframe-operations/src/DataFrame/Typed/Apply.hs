@@ -28,10 +28,10 @@ import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 
+import qualified DataFrame.Core as D
 import DataFrame.Errors (DataFrameException)
 import DataFrame.Internal.Column (Columnable)
 import qualified DataFrame.Operations.Core as D
-import qualified DataFrame.Core as D
 import qualified DataFrame.Operations.Transformations as D
 import DataFrame.Typed.Freeze (unsafeFreeze)
 import DataFrame.Typed.Schema (

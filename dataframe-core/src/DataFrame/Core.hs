@@ -108,7 +108,6 @@ import DataFrame.Internal.Column (
     toVector,
  )
 import DataFrame.Internal.Column.Types (Columnable')
-import DataFrame.These (These (..))
 import DataFrame.Internal.DataFrame (
     DataFrame,
     DisplayOption,
@@ -181,3 +180,4 @@ import DataFrame.Internal.Row (
     toRowList,
     toRowVector,
  )
+import DataFrame.These (These (..))

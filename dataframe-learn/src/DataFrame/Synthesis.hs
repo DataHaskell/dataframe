@@ -256,11 +256,7 @@ synthesizeTimeout micros cfg grammar spec
         BudgetExceeded -> o
         TimedOut -> o
 
--- | Synthesize an expression from @(input, expectedOutput)@ pairs for a single
--- column using 'defaultSynthesisConfig' and 'autoGrammar'.
---
--- The output type @b@ is listed first so @byExample \@T.Text (D.text "Name") [...]@
--- or @byExample \@Int (D.text "price") [...]@ needs at most one type application.
+-- | Synthesize an 'Expr' from @(input, output)@ pairs for a single column.
 byExample ::
     forall b a.
     (Columnable a, Columnable b) =>
@@ -284,9 +280,7 @@ byExample expr _ =
             ("DataFrame.Synthesis.byExample: expected Col, got " <> T.pack (show expr))
         )
 
--- | Like 'byExample', but also includes the unlabelled rows of @df@ so
--- delimiter mining sees the full column and 'Ambiguous' reports a concrete row
--- from @df@ where top candidates disagree.
+-- | Like 'byExample', also using unlabelled rows of @df@ for context.
 byExampleOn ::
     forall b a.
     (Columnable a, Columnable b) =>
@@ -332,12 +326,7 @@ byExampleOn _ expr _ =
             ("DataFrame.Synthesis.byExampleOn: expected Col, got " <> T.pack (show expr))
         )
 
--- | Unwrap a 'Solved' synthesis 'Outcome' into its 'Expr', or throw a
--- descriptive 'DataFrameException' on failure or ambiguity.
---
--- On 'Ambiguous', the error message includes the distinguishing row and each
--- candidate's predicted output on that row so you can add one more
--- @(input, expected)@ pair to disambiguate.
+-- | Unwrap a 'Solved' 'Outcome' into its 'Expr', or throw on failure.
 synthesized :: forall a. (Columnable a) => Outcome (Expr a) -> Expr a
 synthesized (Solved best _) = candProgram best
 synthesized (Ambiguous cands row) =
@@ -360,7 +349,12 @@ synthesized TimedOut =
 
 freshTargetName :: [T.Text] -> T.Text
 freshTargetName used =
-    case [cand | cand <- "__synth_target__" : [T.pack ("__synth_target_" ++ show i ++ "__") | i <- [1 :: Int ..]], cand `notElem` used] of
+    case [ cand
+         | cand <-
+            "__synth_target__"
+                : [T.pack ("__synth_target_" ++ show i ++ "__") | i <- [1 :: Int ..]]
+         , cand `notElem` used
+         ] of
         (c : _) -> c
         [] -> "__synth_target__"
 
@@ -369,7 +363,8 @@ hasConflictingPairs [] = False
 hasConflictingPairs ((k, v) : rest) =
     any (\(k', v') -> k == k' && v /= v') rest || hasConflictingPairs rest
 
-formatAmbiguous :: forall a. (Columnable a) => [Candidate (Expr a)] -> DataFrame -> String
+formatAmbiguous ::
+    forall a. (Columnable a) => [Candidate (Expr a)] -> DataFrame -> String
 formatAmbiguous cands row =
     unlines $
         [ "Ambiguous synthesis: multiple candidate programs agree on your examples"
@@ -1101,8 +1096,6 @@ textInputPredicates df inCols mExamples =
                                                     ]
                                          in [(2, F.charShape c .==. Lit sh) | sh <- take 4 labShapes]
                                     Nothing -> []
-                        -- Exact match only for values repeating in the column, at higher cost
-                        -- so structural predicates are always preferred when they separate equally well.
                         allVals = V.toList vec
                         repeatsInCol v = length (filter (== v) allVals) >= 2
                         valChecks =

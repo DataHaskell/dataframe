@@ -123,29 +123,38 @@ byExampleTitle = TestLabel "byExample extracts Titanic titles" . TestCase $ do
                     ]
         held =
             fromColumns
-                [ ( "Name"
-                  , DI.fromList
+                [
+                    ( "Name"
+                    , DI.fromList
                         [ "Palsson, Master. Gosta Leonard" :: T.Text
                         , "Rothes, the Countess. of (Lucy Noel Martha Dyer-Edwards)"
                         ]
-                  )
+                    )
                 ]
-    solvesOn "byExample Titanic titles" (Solved (Candidate expr 0 (HoldsOn 4)) []) held ["Master", "the Countess"]
+    solvesOn
+        "byExample Titanic titles"
+        (Solved (Candidate expr 0 (HoldsOn 4)) [])
+        held
+        ["Master", "the Countess"]
 
 byExampleOnAmbiguous :: Test
 byExampleOnAmbiguous = TestLabel "byExampleOn flags ambiguity on unlabelled rows" . TestCase $ do
     let df =
             fromColumns
-                [ ( "s"
-                  , DI.fromList
+                [
+                    ( "s"
+                    , DI.fromList
                         [ "john smith" :: T.Text
                         , "li wei"
                         , "MARY ann jones"
                         , "anne-marie o'neil"
                         ]
-                  )
+                    )
                 ]
-    case byExampleOn @T.Text df (Col "s" :: Expr T.Text) [("john smith", "Smith, J."), ("li wei", "Wei, L.")] of
+    case byExampleOn @T.Text
+        df
+        (Col "s" :: Expr T.Text)
+        [("john smith", "Smith, J."), ("li wei", "Wei, L.")] of
         Ambiguous cands row -> do
             assertBool "at least two disagreeing candidates" (length cands >= 2)
             assertEqual
@@ -155,9 +164,7 @@ byExampleOnAmbiguous = TestLabel "byExampleOn flags ambiguity on unlabelled rows
         other ->
             assertFailure ("expected Ambiguous with distinguishing row, got " ++ show other)
 
--- | Simulate an active-disambiguation loop with an oracle: start from seed
--- inputs, label any distinguishing row returned by 'Ambiguous', and assert
--- convergence within @maxRounds@ plus 100% generalization on unseen inputs.
+-- | Simulate an active-disambiguation loop with an oracle.
 convergesWithOracle ::
     String ->
     Int ->
@@ -194,44 +201,43 @@ convergesWithOracle label maxRounds colName pool oracle seeds heldIns =
                 other ->
                     assertFailure (label ++ ": unexpected outcome " ++ show other)
 
--- | Delimiter-presence extraction vs. constant fallback, even when values
--- legitimately repeat in the column (testing against memorization loops).
 oracleDelimiterFallback :: Test
 oracleDelimiterFallback =
-    TestLabel "oracle convergence: delimiter fallback with repeated values" . TestCase $ do
-        let oracle t = case T.breakOn "-" t of
-                (pre, rest) | not (T.null rest) -> pre
-                _ -> "NONE"
-            pool =
-                [ "AX-101"
-                , "AX-101"
-                , "BZ-42"
-                , "99412"
-                , "99412"
-                , "99412"
-                , "Q7-8801"
-                , "771234"
-                , "771234"
-                , "12009"
-                , "MN-5"
-                ]
-            held = ["KP-300", "445566", "8812", "RT-9"]
-        convergesWithOracle
-            "delimiter fallback"
-            4
-            "code"
-            pool
-            oracle
-            ["AX-101", "BZ-42", "99412"]
-            held
+    TestLabel "oracle convergence: delimiter fallback with repeated values"
+        . TestCase
+        $ do
+            let oracle t = case T.breakOn "-" t of
+                    (pre, rest) | not (T.null rest) -> pre
+                    _ -> "NONE"
+                pool =
+                    [ "AX-101"
+                    , "AX-101"
+                    , "BZ-42"
+                    , "99412"
+                    , "99412"
+                    , "99412"
+                    , "Q7-8801"
+                    , "771234"
+                    , "771234"
+                    , "12009"
+                    , "MN-5"
+                    ]
+                held = ["KP-300", "445566", "8812", "RT-9"]
+            convergesWithOracle
+                "delimiter fallback"
+                4
+                "code"
+                pool
+                oracle
+                ["AX-101", "BZ-42", "99412"]
+                held
 
--- | All-numeric vs. alphabetic dispatch without any delimiter, exercising
--- character-class predicates (digits / charShape).
+-- | All-numeric vs. alphabetic dispatch without any delimiter.
 oracleCharClassDispatch :: Test
 oracleCharClassDispatch =
     TestLabel "oracle convergence: numeric vs alpha without delimiters" . TestCase $ do
         let oracle t
-                | T.all (\c -> c >= '0' && c <= '9') t = "NUM"
+                | T.all isDigit t = "NUM"
                 | otherwise = t
             pool =
                 [ "12345"

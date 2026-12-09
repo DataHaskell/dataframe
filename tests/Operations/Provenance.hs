@@ -5,10 +5,10 @@ module Operations.Provenance where
 
 import qualified Data.Map as M
 import qualified DataFrame as D
+import DataFrame.Core ((|||))
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Internal.Column as DI
 import qualified DataFrame.Internal.DataFrame as DI
-import DataFrame.Core ((|||))
 
 import Test.HUnit
 
