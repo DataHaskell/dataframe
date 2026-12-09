@@ -24,6 +24,9 @@ module DataFrame.Synthesis (
     synthesize,
     synthesizeFront,
     synthesizeTimeout,
+    byExample,
+    byExampleOn,
+    synthesized,
     cegisWith,
     complete,
     repair,
@@ -60,7 +63,7 @@ module DataFrame.Synthesis (
     module DataFrame.Synthesis.Sketch,
 ) where
 
-import Control.Exception (evaluate)
+import Control.Exception (evaluate, throw)
 import qualified Data.IntSet as IS
 import qualified Data.List as L
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
@@ -73,11 +76,18 @@ import qualified Data.Vector.Unboxed as VU
 import System.Timeout (timeout)
 import Type.Reflection (typeRep)
 
+import DataFrame.Errors (DataFrameException (..))
 import DataFrame.Expression.Operators ((.<.), (.==.))
 import DataFrame.Expression.Optimize (optimizeExpr)
 import qualified DataFrame.Functions as F
-import DataFrame.Internal.Column (Columnable, toVector)
-import DataFrame.Internal.DataFrame (DataFrame, dataframeDimensions, getColumn)
+import DataFrame.Internal.Column (Columnable, fromList, fromVector, toVector)
+import DataFrame.Internal.DataFrame (
+    DataFrame,
+    columnNames,
+    dataframeDimensions,
+    fromColumns,
+    getColumn,
+ )
 import DataFrame.Internal.Expression (
     BinaryOp (..),
     Expr (..),
@@ -245,6 +255,136 @@ synthesizeTimeout micros cfg grammar spec
         NoProgram -> o
         BudgetExceeded -> o
         TimedOut -> o
+
+-- | Synthesize an expression from @(input, expectedOutput)@ pairs for a single
+-- column using 'defaultSynthesisConfig' and 'autoGrammar'.
+--
+-- The output type @b@ is listed first so @byExample \@T.Text (D.text "Name") [...]@
+-- or @byExample \@Int (D.text "price") [...]@ needs at most one type application.
+byExample ::
+    forall b a.
+    (Columnable a, Columnable b) =>
+    Expr a ->
+    [(a, b)] ->
+    Outcome (Expr b)
+byExample (Col inCol) pairs
+    | null pairs || hasConflictingPairs pairs = NoProgram
+    | otherwise =
+        let outCol = freshTargetName [inCol]
+            df =
+                fromColumns
+                    [ (inCol, fromList (map fst pairs))
+                    , (outCol, fromList (map snd pairs))
+                    ]
+            spec = withInputs [inCol] (examples (Col outCol :: Expr b) df)
+         in synthesize defaultSynthesisConfig (autoGrammar spec) spec
+byExample expr _ =
+    throw
+        ( NonColumnReferenceException
+            ("DataFrame.Synthesis.byExample: expected Col, got " <> T.pack (show expr))
+        )
+
+-- | Like 'byExample', but also includes the unlabelled rows of @df@ so
+-- delimiter mining sees the full column and 'Ambiguous' reports a concrete row
+-- from @df@ where top candidates disagree.
+byExampleOn ::
+    forall b a.
+    (Columnable a, Columnable b) =>
+    DataFrame ->
+    Expr a ->
+    [(a, b)] ->
+    Outcome (Expr b)
+byExampleOn df (Col inCol) pairs
+    | null pairs || hasConflictingPairs pairs = NoProgram
+    | otherwise =
+        case getColumn inCol df of
+            Nothing ->
+                throw
+                    ( ColumnsNotFoundException
+                        [inCol]
+                        "DataFrame.Synthesis.byExampleOn"
+                        (columnNames df)
+                    )
+            Just col ->
+                case toVector @a @V.Vector col of
+                    Left err -> throw err
+                    Right colVec ->
+                        let outCol = freshTargetName [inCol]
+                            colList = V.toList colVec
+                            extraPairs = [p | p@(k, _) <- pairs, k `notElem` colList]
+                            allInputs = V.fromList (map fst extraPairs) <> colVec
+                            allOutputs =
+                                V.fromList (map (Just . snd) extraPairs)
+                                    <> V.map (`lookup` pairs) colVec
+                            exDf =
+                                fromColumns
+                                    [ (inCol, fromVector allInputs)
+                                    , (outCol, fromVector allOutputs)
+                                    ]
+                            spec =
+                                withInputs
+                                    [inCol]
+                                    (partialExamples (Col outCol :: Expr (Maybe b)) exDf)
+                         in synthesize defaultSynthesisConfig (autoGrammar spec) spec
+byExampleOn _ expr _ =
+    throw
+        ( NonColumnReferenceException
+            ("DataFrame.Synthesis.byExampleOn: expected Col, got " <> T.pack (show expr))
+        )
+
+-- | Unwrap a 'Solved' synthesis 'Outcome' into its 'Expr', or throw a
+-- descriptive 'DataFrameException' on failure or ambiguity.
+--
+-- On 'Ambiguous', the error message includes the distinguishing row and each
+-- candidate's predicted output on that row so you can add one more
+-- @(input, expected)@ pair to disambiguate.
+synthesized :: forall a. (Columnable a) => Outcome (Expr a) -> Expr a
+synthesized (Solved best _) = candProgram best
+synthesized (Ambiguous cands row) =
+    throw (InternalException (T.pack (formatAmbiguous cands row)))
+synthesized NoProgram =
+    throw
+        ( InternalException
+            "DataFrame.Synthesis.synthesized: no program found matching the specification."
+        )
+synthesized BudgetExceeded =
+    throw
+        ( InternalException
+            "DataFrame.Synthesis.synthesized: search budget exceeded before finding a program."
+        )
+synthesized TimedOut =
+    throw
+        ( InternalException
+            "DataFrame.Synthesis.synthesized: synthesis timed out before finding a program."
+        )
+
+freshTargetName :: [T.Text] -> T.Text
+freshTargetName used =
+    case [cand | cand <- "__synth_target__" : [T.pack ("__synth_target_" ++ show i ++ "__") | i <- [1 :: Int ..]], cand `notElem` used] of
+        (c : _) -> c
+        [] -> "__synth_target__"
+
+hasConflictingPairs :: (Eq a, Eq b) => [(a, b)] -> Bool
+hasConflictingPairs [] = False
+hasConflictingPairs ((k, v) : rest) =
+    any (\(k', v') -> k == k' && v /= v') rest || hasConflictingPairs rest
+
+formatAmbiguous :: forall a. (Columnable a) => [Candidate (Expr a)] -> DataFrame -> String
+formatAmbiguous cands row =
+    unlines $
+        [ "Ambiguous synthesis: multiple candidate programs agree on your examples"
+        , "but disagree on this row:"
+        , show row
+        , "Candidate predictions on this row:"
+        ]
+            ++ [ "  - " ++ prettyPrint (candProgram c) ++ "  ->  " ++ predStr c
+               | c <- L.take 4 cands
+               ]
+            ++ ["Add this input and its expected output to your examples to disambiguate."]
+  where
+    predStr c = case evalRowSafe @a row (candProgram c) of
+        Just vec | not (V.null vec) -> show (vec V.! 0)
+        _ -> "<error>"
 
 -- | Open CEGIS loop accepting a custom IO counterexample oracle.
 cegisWith ::
@@ -949,16 +1089,29 @@ textInputPredicates df inCols mExamples =
                                 ]
                             , any (T.isInfixOf tok) labIns
                             ]
-                        -- Exact match only for values repeating in the column.
+                        classChecks =
+                            (2, F.digits c .==. c)
+                                : case evalRowSafe @T.Text df (F.charShape c) of
+                                    Just shapeVec ->
+                                        let labShapes =
+                                                L.nub
+                                                    [ shapeVec V.! i
+                                                    | i <- labIdxs
+                                                    , i < V.length shapeVec
+                                                    ]
+                                         in [(2, F.charShape c .==. Lit sh) | sh <- take 4 labShapes]
+                                    Nothing -> []
+                        -- Exact match only for values repeating in the column, at higher cost
+                        -- so structural predicates are always preferred when they separate equally well.
                         allVals = V.toList vec
                         repeatsInCol v = length (filter (== v) allVals) >= 2
                         valChecks =
-                            [(3, c .==. Lit v) | v <- take 6 labIns, repeatsInCol v]
-                                ++ [ (3, F.textLength c .==. Lit l)
+                            [(6, c .==. Lit v) | v <- take 6 labIns, repeatsInCol v]
+                                ++ [ (6, F.textLength c .==. Lit l)
                                    | l <- take 4 (L.nub (map T.length labIns))
                                    , length (filter (\x -> T.length x == l) allVals) >= 2
                                    ]
-                     in catMaybes [mkPred cost e | (cost, e) <- delimChecks ++ valChecks]
+                     in catMaybes [mkPred cost e | (cost, e) <- delimChecks ++ classChecks ++ valChecks]
                 Left _ -> []
             Nothing -> []
      in concatMap predsForCol inCols
@@ -987,10 +1140,15 @@ checkDisambiguation df (Just wantVec) cands
     | otherwise = findSplittingRow unlabelledIdxs
   where
     unlabelledIdxs = [i | (i, Nothing) <- zip [0 :: Int ..] (V.toList wantVec)]
-    minCost = minimum (map candCost cands)
+    minIfDepth = minimum (map (ifBranches . candProgram) cands)
+    simplerCands = filter (\c -> ifBranches (candProgram c) <= minIfDepth) cands
+    minCost = minimum (map candCost simplerCands)
     topPool =
         L.take 16 $
-            filter (\c -> candCost c <= minCost + 16) cands
+            filter (\c -> candCost c <= minCost + 4) simplerCands
+    ifBranches :: Expr x -> Int
+    ifBranches (If _ t f) = 1 + ifBranches t + ifBranches f
+    ifBranches _ = 0
     evaluated =
         catMaybes
             [ evalRowSafe @a df (candProgram c) >>= \v -> Just (c, v)

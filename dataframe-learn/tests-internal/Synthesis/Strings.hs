@@ -1,5 +1,6 @@
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TypeApplications #-}
 
 -- | FlashFill-style string, date, parsing, and active-disambiguation tests.
 module Synthesis.Strings (tests) where
@@ -109,6 +110,166 @@ distinguishingRow = TestLabel "ambiguous name reformat" . TestCase $ do
         other ->
             assertFailure ("expected Ambiguous with distinguishing row, got " ++ show other)
 
+byExampleTitle :: Test
+byExampleTitle = TestLabel "byExample extracts Titanic titles" . TestCase $ do
+    let expr =
+            synthesized $
+                byExample @T.Text
+                    (Col "Name" :: Expr T.Text)
+                    [ ("Braund, Mr. Owen Harris", "Mr")
+                    , ("Cumings, Mrs. John Bradley (Florence Briggs Thayer)", "Mrs")
+                    , ("Heikkinen, Miss. Laina", "Miss")
+                    , ("Vander Planke, Mrs. Julius (Emelia Maria Vandemoortele)", "Mrs")
+                    ]
+        held =
+            fromColumns
+                [ ( "Name"
+                  , DI.fromList
+                        [ "Palsson, Master. Gosta Leonard" :: T.Text
+                        , "Rothes, the Countess. of (Lucy Noel Martha Dyer-Edwards)"
+                        ]
+                  )
+                ]
+    solvesOn "byExample Titanic titles" (Solved (Candidate expr 0 (HoldsOn 4)) []) held ["Master", "the Countess"]
+
+byExampleOnAmbiguous :: Test
+byExampleOnAmbiguous = TestLabel "byExampleOn flags ambiguity on unlabelled rows" . TestCase $ do
+    let df =
+            fromColumns
+                [ ( "s"
+                  , DI.fromList
+                        [ "john smith" :: T.Text
+                        , "li wei"
+                        , "MARY ann jones"
+                        , "anne-marie o'neil"
+                        ]
+                  )
+                ]
+    case byExampleOn @T.Text df (Col "s" :: Expr T.Text) [("john smith", "Smith, J."), ("li wei", "Wei, L.")] of
+        Ambiguous cands row -> do
+            assertBool "at least two disagreeing candidates" (length cands >= 2)
+            assertEqual
+                "distinguishing row"
+                ["MARY ann jones"]
+                (columnAsList (Col "s" :: Expr T.Text) row)
+        other ->
+            assertFailure ("expected Ambiguous with distinguishing row, got " ++ show other)
+
+-- | Simulate an active-disambiguation loop with an oracle: start from seed
+-- inputs, label any distinguishing row returned by 'Ambiguous', and assert
+-- convergence within @maxRounds@ plus 100% generalization on unseen inputs.
+convergesWithOracle ::
+    String ->
+    Int ->
+    T.Text ->
+    [T.Text] ->
+    (T.Text -> T.Text) ->
+    [T.Text] ->
+    [T.Text] ->
+    Assertion
+convergesWithOracle label maxRounds colName pool oracle seeds heldIns =
+    go 0 [(x, oracle x) | x <- seeds]
+  where
+    df = fromColumns [(colName, DI.fromList pool)]
+    heldDf = fromColumns [(colName, DI.fromList heldIns)]
+    colExpr = Col colName :: Expr T.Text
+    go roundIdx pairs
+        | roundIdx > maxRounds =
+            assertFailure
+                ( label
+                    ++ ": did not converge within "
+                    ++ show maxRounds
+                    ++ " disambiguation rounds (pairs="
+                    ++ show pairs
+                    ++ ")"
+                )
+        | otherwise =
+            case byExampleOn @T.Text df colExpr pairs of
+                Solved best rest ->
+                    solvesOn label (Solved best rest) heldDf (map oracle heldIns)
+                Ambiguous _ row ->
+                    case columnAsList colExpr row of
+                        (x : _) -> go (roundIdx + 1) (pairs ++ [(x, oracle x)])
+                        [] -> assertFailure (label ++ ": Ambiguous returned empty distinguishing row")
+                other ->
+                    assertFailure (label ++ ": unexpected outcome " ++ show other)
+
+-- | Delimiter-presence extraction vs. constant fallback, even when values
+-- legitimately repeat in the column (testing against memorization loops).
+oracleDelimiterFallback :: Test
+oracleDelimiterFallback =
+    TestLabel "oracle convergence: delimiter fallback with repeated values" . TestCase $ do
+        let oracle t = case T.breakOn "-" t of
+                (pre, rest) | not (T.null rest) -> pre
+                _ -> "NONE"
+            pool =
+                [ "AX-101"
+                , "AX-101"
+                , "BZ-42"
+                , "99412"
+                , "99412"
+                , "99412"
+                , "Q7-8801"
+                , "771234"
+                , "771234"
+                , "12009"
+                , "MN-5"
+                ]
+            held = ["KP-300", "445566", "8812", "RT-9"]
+        convergesWithOracle
+            "delimiter fallback"
+            4
+            "code"
+            pool
+            oracle
+            ["AX-101", "BZ-42", "99412"]
+            held
+
+-- | All-numeric vs. alphabetic dispatch without any delimiter, exercising
+-- character-class predicates (digits / charShape).
+oracleCharClassDispatch :: Test
+oracleCharClassDispatch =
+    TestLabel "oracle convergence: numeric vs alpha without delimiters" . TestCase $ do
+        let oracle t
+                | T.all (\c -> c >= '0' && c <= '9') t = "NUM"
+                | otherwise = t
+            pool =
+                [ "12345"
+                , "12345"
+                , "987654"
+                , "ALPHA"
+                , "BETA"
+                , "42"
+                , "GAMMA"
+                , "7777"
+                ]
+            held = ["55555", "19", "DELTA", "OMEGA"]
+        convergesWithOracle
+            "char-class dispatch"
+            4
+            "token"
+            pool
+            oracle
+            ["12345", "ALPHA", "987654"]
+            held
+
+-- | Edge-case hygiene: empty and conflicting examples must return NoProgram.
+byExampleEdgeCases :: Test
+byExampleEdgeCases = TestLabel "byExample / byExampleOn edge cases" . TestCase $ do
+    let df = fromColumns [("s", DI.fromList ["a" :: T.Text, "b", "c"])]
+        c = Col "s" :: Expr T.Text
+        expectNoProgram msg out = case out of
+            NoProgram -> pure ()
+            other -> assertFailure (msg ++ ": expected NoProgram, got " ++ show other)
+    expectNoProgram "empty byExample" (byExample @T.Text c [])
+    expectNoProgram "empty byExampleOn" (byExampleOn @T.Text df c [])
+    expectNoProgram
+        "conflicting byExample"
+        (byExample @T.Text c [("a", "1"), ("a", "2")])
+    expectNoProgram
+        "conflicting byExampleOn"
+        (byExampleOn @T.Text df c [("a", "1"), ("a", "2")])
+
 tests :: [Test]
 tests =
     [ firstName
@@ -120,4 +281,9 @@ tests =
     , parseField
     , prefixSuffix
     , distinguishingRow
+    , byExampleTitle
+    , byExampleOnAmbiguous
+    , oracleDelimiterFallback
+    , oracleCharClassDispatch
+    , byExampleEdgeCases
     ]

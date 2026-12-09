@@ -18,7 +18,6 @@ import DataFrame.Internal.Interpreter (interpret)
 import DataFrame.DecisionTree.Regression (defaultRegTreeConfig)
 import DataFrame.LinearModel
 import DataFrame.Metrics
-import DataFrame.Operations.Merge ()
 
 -- Semigroup DataFrame (row concatenation)
 import DataFrame.Transform

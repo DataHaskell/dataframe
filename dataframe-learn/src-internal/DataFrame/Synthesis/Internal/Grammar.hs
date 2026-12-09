@@ -66,7 +66,7 @@ import DataFrame.Expression.Operators (
     (.||.),
  )
 import qualified DataFrame.Functions as F
-import DataFrame.Internal.Column (Columnable, toVector)
+import DataFrame.Internal.Column (Columnable, hasElemType, toVector)
 import DataFrame.Internal.DataFrame (DataFrame, getColumn)
 import DataFrame.Internal.Expression (
     Expr (..),
@@ -749,4 +749,12 @@ autoGrammar spec =
     grammarForCol :: T.Text -> Grammar
     grammarForCol nm = case getColumn nm df of
         Nothing -> mempty
-        Just _ -> strings <> arithmetic @Int <> symbolicRegression <> boolean
+        Just col
+            | hasElemType @T.Text col -> strings
+            | hasElemType @Int col -> arithmetic @Int <> comparisons @Int
+            | hasElemType @Double col -> symbolicRegression
+            | hasElemType @Bool col -> boolean
+            | hasElemType @Word8 col -> bitvector @Word8 <> comparisons @Word8
+            | hasElemType @Word32 col -> bitvector @Word32 <> comparisons @Word32
+            | hasElemType @[Int] col -> lists @Int <> arithmetic @Int <> comparisons @Int
+            | otherwise -> mempty
