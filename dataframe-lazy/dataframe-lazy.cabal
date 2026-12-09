@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-lazy
-version:            2.6.0.0
+version:            2.6.0.1
 synopsis:           Lazy query engine for the dataframe ecosystem.
 description:
     The lazy/streaming query engine: relational-algebra plans, optimizer,
@@ -46,9 +46,9 @@ library
                         attoparsec >= 0.12 && < 0.16,
                         bytestring >= 0.11 && < 0.14,
                         containers >= 0.6.7 && < 0.10,
-                        dataframe-core >= 2.8 && < 2.9,
+                        dataframe-core >= 2.8.1 && < 2.9,
                         dataframe-csv >= 2.3 && < 2.4,
-                        dataframe-operations >= 2.8 && < 2.9,
+                        dataframe-operations >= 2.8.1 && < 2.9,
                         dataframe-parquet >= 1.6 && < 1.7,
                         dataframe-parsing >= 2.2 && < 2.3,
                         dataframe-viz >= 1.5 && < 1.6,

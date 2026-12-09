@@ -30,6 +30,7 @@ import DataFrame.DecisionTree.Types (
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Expression (Expr (..), getColumns)
 import DataFrame.Internal.Interpreter (interpret)
+import DataFrame.These (These)
 import DataFrameApi ((=:))
 import qualified DataFrameApi as D
 
@@ -187,7 +188,7 @@ mergedColumnSplits = TestCase $ do
         merged = DI.mkMergedColumns leftCol rightCol
         labels = [if p then "pos" else "neg" :: T.Text | p <- positives]
         df = D.fromColumns ["label" =: labels, ("m", merged)]
-        ords = defaultColumnOrdering <> orderable @(DI.These Int Int)
+        ords = defaultColumnOrdering <> orderable @(These Int Int)
         e =
             fitDecisionTree @T.Text
                 defaultTreeConfig{maxTreeDepth = 1, columnOrdering = ords}

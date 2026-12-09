@@ -49,6 +49,7 @@ in Python or `#include` in C++:
 DataFrame is a Haskell library similar to pandas in Python:
 
 > import DataFrame.Expression.Operators
+> import DataFrame ((=:))
 > import qualified DataFrame as D
 > import qualified DataFrame.Functions as F
 > import qualified DataFrame.Hasktorch as DHT
