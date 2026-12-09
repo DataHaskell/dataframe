@@ -87,7 +87,6 @@ import qualified DataFrame.Internal.Column as C
 import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Operations.Aggregation as DA
 import qualified DataFrame.Operations.Core as D
-import DataFrame.Operations.Merge ()
 import qualified DataFrame.Operations.Permutation as D
 import qualified DataFrame.Operations.SetOps as DS
 import qualified DataFrame.Operations.Subset as D

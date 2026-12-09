@@ -18,7 +18,6 @@ import DataFrame.Internal.DataFrame (
     columnNames,
  )
 import DataFrame.Operations.Aggregation (distinct, groupBy, selectIndices)
-import DataFrame.Operations.Merge ()
 
 -- | All rows that appear in either dataframe, deduplicated.
 union :: DataFrame -> DataFrame -> DataFrame

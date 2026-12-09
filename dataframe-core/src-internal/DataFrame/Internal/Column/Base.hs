@@ -30,6 +30,7 @@ import Data.Maybe (fromMaybe, isNothing)
 import Data.Type.Equality (TestEquality (..))
 import DataFrame.Internal.Column.Bitmap
 import DataFrame.Internal.Column.Types
+import DataFrame.These (These (..))
 import DataFrame.Internal.Data.PackedText (
     PackedTextData (..),
     packedIndexText,

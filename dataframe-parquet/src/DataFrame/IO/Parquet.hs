@@ -181,7 +181,6 @@ import DataFrame.Internal.Expression (
     builtinOf,
     getColumns,
  )
-import DataFrame.Operations.Merge ()
 import qualified DataFrame.Operations.Subset as DS
 import DataFrame.Schema (
     Schema (..),

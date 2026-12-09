@@ -14,7 +14,6 @@ import qualified Data.Text as T
 import Data.Text (Text)
 import Granite.Svg
 import DataFrame.Expression.Operators
-import DataFrame.Operations.Merge ()
 ```
 
 ---
@@ -683,7 +682,7 @@ Real analyses often involve multiple tables. This chapter shows how to combine t
 
 ### Vertical concatenation with <>
 
-`(<>)` stacks two dataframes with compatible schemas. Columns missing from one side are padded with `Nothing`. The `import DataFrame.Operations.Merge ()` at the top of this file brings the `Semigroup` instance into scope.
+`(<>)` stacks two dataframes with compatible schemas. Columns missing from one side are padded with `Nothing`.
 
 ```haskell
 firstHalf  = D.take 5 housing

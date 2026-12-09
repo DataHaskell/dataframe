@@ -8,7 +8,7 @@ import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Internal.Column as DI
 import qualified DataFrame.Internal.DataFrame as DI
-import DataFrame.Operations.Merge ((|||))
+import DataFrame.Core ((|||))
 
 import Test.HUnit
 
@@ -202,6 +202,20 @@ horizontalMergePreservesBoth =
                 (M.size (DI.derivingExpressions merged))
             )
 
+horizontalMergeCollisionDropsStaleProvenance :: Test
+horizontalMergeCollisionDropsStaleProvenance =
+    let dfRight =
+            D.derive
+                "z"
+                (F.int "q")
+                (D.fromColumns [("q", DI.fromList [1 .. 5 :: Int])])
+        merged = withZ ||| dfRight
+     in TestCase
+            ( assertBool
+                "||| should drop derivingExpressions for colliding columns"
+                (M.notMember "z" (DI.derivingExpressions merged))
+            )
+
 tests :: [Test]
 tests =
     [ TestLabel "insertPreservesProvenance" insertPreservesProvenance
@@ -220,4 +234,7 @@ tests =
     , TestLabel "horizontalMergePreservesLeft" horizontalMergePreservesLeft
     , TestLabel "horizontalMergePreservesRight" horizontalMergePreservesRight
     , TestLabel "horizontalMergePreservesBoth" horizontalMergePreservesBoth
+    , TestLabel
+        "horizontalMergeCollisionDropsStaleProvenance"
+        horizontalMergeCollisionDropsStaleProvenance
     ]

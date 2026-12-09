@@ -46,7 +46,6 @@ import DataFrame.IO.Parquet (
  )
 import qualified DataFrame.IO.Parquet as Parquet
 import qualified DataFrame.Lazy as Lazy
-import DataFrame.Operations.Merge ()
 import qualified DataFrame.Operations.Subset as DS
 import DataFrame.Schema (Schema)
 import Network.HTTP.Simple (

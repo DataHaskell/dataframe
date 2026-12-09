@@ -33,8 +33,6 @@ import qualified DataFrame.Lazy.Internal.Optimizer as Opt
 import qualified DataFrame.Operations.Aggregation as Agg
 import qualified DataFrame.Operations.Core as Core
 import DataFrame.Operations.Join (JoinType (..))
-import DataFrame.Operations.Merge ()
-import qualified DataFrame.Operations.Merge as Merge
 import DataFrame.Operations.Permutation (SortOrder)
 import qualified DataFrame.Operations.Permutation as Perm
 import qualified DataFrame.Operations.SetOps as SetOps
@@ -481,7 +479,7 @@ fold f xs ldf = foldl (flip f) ldf xs
 
 -- | Place two results side by side.
 (|||) :: LazyDataFrame -> LazyDataFrame -> LazyDataFrame
-(|||) = barrier2 "|||" (Merge.|||)
+(|||) = barrier2 "|||" (D.|||)
 
 -- | Rows in either result, without duplicates.
 union :: LazyDataFrame -> LazyDataFrame -> LazyDataFrame

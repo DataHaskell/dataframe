@@ -27,6 +27,7 @@ import DataFrame.DecisionTree.Types (ColumnOrdering, withOrdFrom)
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column
 import DataFrame.Internal.Expression (Expr (..))
+import DataFrame.These (These)
 
 -- | What a column of element type @a@ offers a split.
 data ColumnKind a where

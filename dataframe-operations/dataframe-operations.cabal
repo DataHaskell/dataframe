@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-operations
-version:            2.8.0.0
+version:            2.8.1.0
 synopsis:           Column operations, expression DSL, and statistics for the dataframe ecosystem.
 description:
     Untyped column operations (select, filter, sort, join, groupBy,
@@ -42,7 +42,6 @@ library
                         DataFrame.Operations.Inference
                         DataFrame.Operations.Join
                         DataFrame.Operations.Join.Parallel
-                        DataFrame.Operations.Merge
                         DataFrame.Operations.Permutation
                         DataFrame.Operations.Reshape
                         DataFrame.Operations.SetOps

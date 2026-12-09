@@ -22,10 +22,6 @@ import Data.Word (Word16, Word32, Word64, Word8)
 
 type Columnable' a = (Typeable a, Show a, Eq a)
 
--- | Inline replacement for @Data.These.These@, avoiding the @these@ package.
-data These a b = This a | That b | These a b
-    deriving (Eq, Ord, Show, Read, Functor, Foldable, Traversable)
-
 -- | Column representations used to select the right 'toColumn' behaviour.
 data Rep
     = RBoxed

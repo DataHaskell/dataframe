@@ -73,6 +73,7 @@ module DataFrame.Internal.DataFrame (
     showElement,
     stripJust,
     (=:),
+    (|||),
 ) where
 
 import qualified Data.List as L
@@ -117,6 +118,8 @@ import DataFrame.Internal.Column (
     expandColumn,
     forceColumn,
     fromList,
+    leftExpandColumn,
+    mappendColumnsEither,
     materializeMerged,
     parBackpermute2Int,
     sliceColumn,
@@ -210,6 +213,68 @@ instance Eq DataFrame where
 instance Show DataFrame where
     show :: DataFrame -> String
     show = T.unpack . renderWith Plain defaultDisplayOptions
+
+-- | Vertically merge two dataframes, padding unshared columns with Nothing.
+instance Semigroup DataFrame where
+    (<>) :: DataFrame -> DataFrame -> DataFrame
+    (<>) a b =
+        let
+            addColumns a' b' df name
+                | snd (dataframeDimensions a') == 0 && snd (dataframeDimensions b') == 0 = df
+                | snd (dataframeDimensions a') == 0 = fromMaybe df $ do
+                    col <- getColumn name b'
+                    pure $ insertColumn name col df
+                | snd (dataframeDimensions b') == 0 = fromMaybe df $ do
+                    col <- getColumn name a'
+                    pure $ insertColumn name col df
+                | otherwise =
+                    let
+                        numRowsA = fst $ dataframeDimensions a'
+                        numRowsB = fst $ dataframeDimensions b'
+                        sumRows = numRowsA + numRowsB
+
+                        optA = getColumn name a'
+                        optB = getColumn name b'
+                     in
+                        case optB of
+                            Nothing -> case optA of
+                                Nothing ->
+                                    insertColumn name (fromList ([] :: [T.Text])) df
+                                Just a'' ->
+                                    insertColumn name (expandColumn sumRows a'') df
+                            Just b'' -> case optA of
+                                Nothing ->
+                                    insertColumn name (leftExpandColumn sumRows b'') df
+                                Just a'' ->
+                                    let concatedColumns = mappendColumnsEither a'' b''
+                                     in insertColumn name concatedColumns df
+            result = L.foldl' (addColumns a b) empty (columnNames a `L.union` columnNames b)
+         in
+            result
+                { derivingExpressions = derivingExpressions a <> derivingExpressions b
+                }
+
+instance Monoid DataFrame where
+    mempty = empty
+
+-- | Add two dataframes side by side/horizontally.
+-- Colliding columns are merged element-wise using 'These' via 'MergedColumn'.
+(|||) :: DataFrame -> DataFrame -> DataFrame
+(|||) a b =
+    let result =
+            L.foldl'
+                ( \acc name ->
+                    let colB = unsafeGetColumn name b
+                        col = maybe colB (`MergedColumn` colB) (getColumn name acc)
+                     in insertColumn name col acc
+                )
+                a
+                (columnNames b)
+        nonCollidingB = M.withoutKeys (derivingExpressions b) (M.keysSet (columnIndices a))
+     in result
+            { derivingExpressions =
+                derivingExpressions result <> nonCollidingB
+            }
 
 -- | Configures how a 'DataFrame' is rendered as truncated text.
 data TruncateConfig = TruncateConfig

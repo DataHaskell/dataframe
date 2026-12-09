@@ -40,7 +40,7 @@ import GHC.TypeLits (Symbol)
 
 import qualified Data.Text as T
 import DataFrame.Internal.Column (Columnable)
-import DataFrame.Internal.Column.Types (These (..))
+import DataFrame.These (These (..))
 import qualified DataFrame.Internal.DataFrame as D
 import DataFrame.Internal.Expression (Expr, NamedExpr, SomeExpr (..))
 
@@ -52,6 +52,12 @@ instance Show (TypedDataFrame cols) where
 
 instance Eq (TypedDataFrame cols) where
     (TDF a) == (TDF b) = a == b
+
+instance Semigroup (TypedDataFrame cols) where
+    (TDF a) <> (TDF b) = TDF (a <> b)
+
+instance Monoid (TypedDataFrame cols) where
+    mempty = TDF D.empty
 
 -- | A typed expression validated against schema @cols@, yielding @a@.
 newtype TExpr (cols :: [(Symbol, Type)]) a = TExpr {unTExpr :: Expr a}

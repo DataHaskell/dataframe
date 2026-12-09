@@ -9,9 +9,11 @@ module DataFrame.Core (
     insertColumn,
     columnNames,
     null,
+    (|||),
 
     -- * Columns
     Column,
+    These (..),
     fromList,
     fromVector,
     fromUnboxedVector,
@@ -106,6 +108,7 @@ import DataFrame.Internal.Column (
     toVector,
  )
 import DataFrame.Internal.Column.Types (Columnable')
+import DataFrame.These (These (..))
 import DataFrame.Internal.DataFrame (
     DataFrame,
     DisplayOption,
@@ -157,6 +160,7 @@ import DataFrame.Internal.DataFrame (
     withNestedFormat,
     withNullText,
     (=:),
+    (|||),
  )
 import DataFrame.Internal.Expression (
     Expr,

@@ -8,7 +8,6 @@ import qualified Data.Text as T
 import qualified DataFrame as D
 import qualified DataFrame.Internal.Column as Col
 import DataFrame.Internal.DataFrame hiding (cols, rows)
-import DataFrame.Operations.Merge ()
 import GenDataFrame ()
 import System.Random
 import Test.HUnit

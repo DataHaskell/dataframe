@@ -111,7 +111,6 @@ import DataFrame.Internal.DataFrame (
 import DataFrame.Internal.Expression (Expr (Col, Lit), normalize)
 import DataFrame.Internal.Interpreter (Ctx (..), eval, interpret, materialize)
 import DataFrame.Operations.Core ()
-import DataFrame.Operations.Merge ()
 import DataFrame.Operations.Transformations (apply)
 import System.Random (RandomGen, SplitGen (..))
 import Type.Reflection (

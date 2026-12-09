@@ -48,7 +48,6 @@ module DataFrame (
     module Aggregation,
     module Permutation,
     module Reshape,
-    module Merge,
     module SetOps,
     module Join,
     module Statistics,
@@ -167,9 +166,11 @@ import DataFrame.Core as CoreTypes (
     GroupedDataFrame,
     NamedExpr,
     Row,
+    These (..),
     TruncateConfig (..),
     columnNames,
     defaultTruncateConfig,
+    (|||),
     toNamedExpr,
     toSomeExpr,
     fromSomeExpr,
@@ -237,7 +238,6 @@ import DataFrame.Operations.Join as Join (
     leftJoin,
     rightJoin,
  )
-import DataFrame.Operations.Merge as Merge
 import DataFrame.Operations.SetOps as SetOps (
     difference,
     intersect,

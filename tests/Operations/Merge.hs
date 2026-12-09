@@ -4,7 +4,7 @@ module Operations.Merge where
 
 import qualified DataFrame as D
 import qualified DataFrame.Internal.Column as DI
-import DataFrame.Operations.Merge ((|||))
+import DataFrame.Core (These (..), (|||))
 import Test.HUnit
 
 df1 :: D.DataFrame
@@ -145,6 +145,19 @@ mergeVerticalDifferentTypesSameColumnName =
                 (dfIntA <> dfTextA)
             )
 
+mergeHorizontalCollidingColumns :: Test
+mergeHorizontalCollidingColumns =
+    let dfOther = D.fromColumns [("L", DI.fromList ["x" :: String, "y"])]
+     in TestCase
+            ( assertEqual
+                "Horizontal merge combines colliding columns using These"
+                ( D.fromColumns
+                    [ ("L", DI.fromList [These (10 :: Int) ("x" :: String), These 20 "y"])
+                    ]
+                )
+                (dfSide1 ||| dfOther)
+            )
+
 tests :: [Test]
 tests =
     [ TestLabel "mergeVerticalWAI" mergeVerticalWAI
@@ -154,6 +167,7 @@ tests =
     , TestLabel "mergeHorizontalWAI" mergeHorizontalWAI
     , TestLabel "mergeHorizontalWithEmptyRight" mergeHorizontalWithEmptyRight
     , TestLabel "mergeHorizontalWithEmptyLeft" mergeHorizontalWithEmptyLeft
+    , TestLabel "mergeHorizontalCollidingColumns" mergeHorizontalCollidingColumns
     , TestLabel
         "mergeVerticalDifferentTypesSameColumnName"
         mergeVerticalDifferentTypesSameColumnName

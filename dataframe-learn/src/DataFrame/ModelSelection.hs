@@ -17,7 +17,6 @@ import System.Random (mkStdGen, randoms)
 import DataFrame.Internal.DataFrame (DataFrame)
 import DataFrame.Internal.Expression (Expr)
 import DataFrame.Metrics (Metric, evaluate)
-import DataFrame.Operations.Merge ()
 import DataFrame.Operations.Subset (kFolds, rowsAtIndices)
 
 -- | Per-fold scores from k-fold cross-validation.

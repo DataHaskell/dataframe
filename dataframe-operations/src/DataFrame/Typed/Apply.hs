@@ -31,7 +31,7 @@ import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 import DataFrame.Errors (DataFrameException)
 import DataFrame.Internal.Column (Columnable)
 import qualified DataFrame.Operations.Core as D
-import qualified DataFrame.Operations.Merge as D
+import qualified DataFrame.Core as D
 import qualified DataFrame.Operations.Transformations as D
 import DataFrame.Typed.Freeze (unsafeFreeze)
 import DataFrame.Typed.Schema (

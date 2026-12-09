@@ -277,6 +277,12 @@ newtype TypedLazyDataFrame (cols :: [(Symbol, Type)]) = TLD {_unTLD :: LazyDataF
 instance Show (TypedLazyDataFrame cols) where
     show (TLD ldf) = "TypedLazyDataFrame { " ++ show ldf ++ " }"
 
+instance Semigroup (TypedLazyDataFrame cols) where
+    (TLD a) <> (TLD b) = TLD (a <> b)
+
+instance Monoid (TypedLazyDataFrame cols) where
+    mempty = TLD mempty
+
 -- | Scan a CSV file; the column types come from @cols@.
 scanCsv ::
     forall cols. (RuntimeSchema cols) => T.Text -> TypedLazyDataFrame cols
