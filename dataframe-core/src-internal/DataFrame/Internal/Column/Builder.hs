@@ -39,10 +39,7 @@ import Data.Bits (shiftR)
 import Data.STRef
 import Data.Text.Internal (Text (..))
 import Data.Word (Word8)
-import DataFrame.Internal.Column (
-    Column (UnboxedColumn),
-    Columnable,
- )
+import DataFrame.Internal.Column.Base (Column (UnboxedColumn), Columnable)
 import DataFrame.Internal.Column.Bitmap (packValidity)
 import DataFrame.Internal.Column.Merge (
     TextChunk (..),

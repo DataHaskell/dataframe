@@ -9,7 +9,7 @@ module DataFrame.Internal.Expression.Operators where
 import Data.Function ((&))
 import Data.Int (Int32, Int64)
 import qualified Data.Text as T
-import DataFrame.Internal.Column (Columnable)
+import DataFrame.Internal.Column.Base (Columnable)
 import DataFrame.Internal.Column.Types (Promote, PromoteDiv)
 import DataFrame.Internal.Expression (
     BinOpId (..),

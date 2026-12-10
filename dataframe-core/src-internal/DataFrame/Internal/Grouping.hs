@@ -30,15 +30,15 @@ import Data.Type.Equality (TestEquality (..), type (:~:) (Refl))
 import DataFrame.Errors
 import DataFrame.Internal.Algorithms.Hash
 import DataFrame.Internal.Algorithms.Rank.Radix (rankByHash)
-import DataFrame.Internal.Column (
+import DataFrame.Internal.Column.Base (
     Column (..),
     materializeMerged,
-    widenToInt,
  )
 import DataFrame.Internal.Column.Bitmap (
     Bitmap,
     bitmapTestBit,
  )
+import DataFrame.Internal.Column.Conversion (widenToInt)
 import DataFrame.Internal.Column.Encode (dictEncodeColumnUpTo)
 import DataFrame.Internal.Column.Types
 import DataFrame.Internal.Control.Concurrent (

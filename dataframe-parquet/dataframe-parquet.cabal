@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-parquet
-version:            1.6.2.0
+version:            1.6.2.1
 synopsis:           Parquet reader and writer for the dataframe ecosystem.
 description:
     @DataFrame.IO.Parquet@ — pure-Haskell Parquet 2.0 reader and writer
@@ -36,7 +36,6 @@ flag stress-tests
 
 library
     import:             warnings
-    ghc-options:        -O2
     exposed-modules:
                         DataFrame.IO.Parquet
                         DataFrame.IO.Parquet.Binary
@@ -62,7 +61,7 @@ library
                         containers >= 0.6.7 && < 0.10,
                         dataframe-core >= 2.8.1 && < 2.9,
                         dataframe-operations >= 2.8.1 && < 2.9,
-                        dataframe-parsing >= 2.2 && < 2.3,
+                        dataframe-parsing >= 2.3 && < 2.4,
                         primitive >= 0.7 && < 0.11,
                         directory >= 1.3.0.0 && < 2,
                         filepath >= 1.4 && < 2,
@@ -73,7 +72,7 @@ library
                         time >= 1.12 && < 2,
                         vector >= 0.13 && < 0.15,
                         zlib >= 0.5 && < 1,
-                        zstd >= 0.1.2.0 && < 0.3
+                        zstd-hs >= 0.1 && < 0.2
     hs-source-dirs:     src
     default-language:   Haskell2010
 

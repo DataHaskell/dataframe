@@ -55,8 +55,8 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Type.Equality (testEquality, (:~:) (..))
 import qualified Data.Vector as V
-import qualified Data.Vector.Algorithms.Merge as VA
 import qualified Data.Vector.Unboxed as VU
+import qualified DataFrame.Internal.Algorithms.Sort as VA
 import Type.Reflection (TypeRep, typeRep)
 
 -- | A one-hot feature column with its sklearn LEFT predicate.

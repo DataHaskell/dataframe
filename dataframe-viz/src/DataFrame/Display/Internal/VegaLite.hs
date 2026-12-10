@@ -39,14 +39,19 @@ module DataFrame.Display.Internal.VegaLite (
 ) where
 
 import qualified Control.Monad
-import Data.Aeson (ToJSON (toJSON), Value (Null), object, (.=))
-import qualified Data.Aeson.Key as K
-import Data.Aeson.Text (encodeToLazyText)
 import qualified Data.List as L
 import Data.Maybe (catMaybes, fromMaybe)
 import qualified Data.Text as T
 import qualified Data.Text.Lazy as TL
 import qualified Data.Vector as V
+import DataFrame.JSON (
+    ToJSON (toJSON),
+    Value,
+    encodeToLazyText,
+    object,
+    (.=),
+    pattern Null,
+ )
 import System.IO (hPutStrLn, stderr)
 import Type.Reflection (TypeRep, tyConName, typeRep, typeRepTyCon, pattern App)
 
@@ -271,7 +276,7 @@ specToValue fields spec
             ]
 
 -- | The mark/encoding/transform pairs of a unit spec (data is shared).
-unitPairs :: VLSpec -> [(K.Key, Value)]
+unitPairs :: VLSpec -> [(T.Text, Value)]
 unitPairs spec =
     catMaybes
         [ if null (vlTransforms spec)
@@ -286,7 +291,7 @@ markValue m = object ["type" .= markName m, "tooltip" .= True]
 
 encodingValue :: [ChannelEnc] -> Value
 encodingValue encs =
-    object [K.fromText (channelName (ceChannel e)) .= channelValue e | e <- encs]
+    object [channelName (ceChannel e) .= channelValue e | e <- encs]
 
 channelValue :: ChannelEnc -> Value
 channelValue e =
@@ -341,7 +346,7 @@ inlineRows fields =
     let uniq = L.nubBy (\a b -> rfName a == rfName b) fields
         vecs = [(rfName f, V.fromList (rfValues f)) | f <- uniq]
         n = maximum (0 : map (V.length . snd) vecs)
-        row i = object [K.fromText nm .= fromMaybe Null (vs V.!? i) | (nm, vs) <- vecs]
+        row i = object [nm .= fromMaybe Null (vs V.!? i) | (nm, vs) <- vecs]
      in toJSON [row i | i <- [0 .. n - 1]]
 
 -- | A div and one script that loads Vega in order, then draws the chart.

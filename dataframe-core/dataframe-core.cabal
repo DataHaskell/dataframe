@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-core
-version:            2.8.1.0
+version:            2.8.2.0
 synopsis:           Core data structures for the dataframe library.
 description:
     Minimal interchange-format types for the @dataframe@ ecosystem:
@@ -34,6 +34,7 @@ library
                         DataFrame.Core
                         DataFrame.Errors
                         DataFrame.Expression.Operators
+                        DataFrame.JSON
                         DataFrame.These
                         DataFrame.Typed.Core
                         DataFrame.Typed.Freeze
@@ -68,6 +69,11 @@ library
                         DataFrame.Internal.Column.Encode
                         DataFrame.Internal.Column.Merge
                         DataFrame.Internal.Column.Operations
+                        DataFrame.Internal.Column.Operations.Combine
+                        DataFrame.Internal.Column.Operations.Fold
+                        DataFrame.Internal.Column.Operations.Gather
+                        DataFrame.Internal.Column.Operations.Map
+                        DataFrame.Internal.Column.Operations.Primitives
                         DataFrame.Internal.Column.Properties
                         DataFrame.Internal.Column.Types
                         -- Backing data structures.
@@ -92,6 +98,7 @@ library
                         DataFrame.Internal.Row
                         DataFrame.Internal.Row.RowHash
     build-depends:      base >= 4 && < 5,
+                        bytestring >= 0.11 && < 0.14,
                         containers >= 0.6.7 && < 0.10,
                         primitive >= 0.7 && < 0.11,
                         random >= 1 && < 2,

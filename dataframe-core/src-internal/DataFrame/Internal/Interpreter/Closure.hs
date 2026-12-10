@@ -20,7 +20,7 @@ import qualified Data.Text as T
 import Data.Type.Equality (testEquality, (:~:) (Refl))
 import qualified Data.Vector as V
 import DataFrame.Errors
-import DataFrame.Internal.Column (Columnable)
+import DataFrame.Internal.Column.Base (Columnable)
 import DataFrame.Internal.Expression
 import Type.Reflection (TypeRep, Typeable, typeRep)
 
@@ -99,12 +99,20 @@ compile mode env leaves expr = case expr of
                 ( InternalException
                     ("unbound or ill-typed variable " <> T.pack (show expr))
                 )
-    Lam @arg body -> do
-        (cb, ls) <- compile mode (EnvCons (typeRep @arg) env) leaves body
-        let run slots =
-                let b = build cb slots
-                 in \i stack !x -> b i (x, stack)
-        Right (share env (Code (rowDep cb) (max 0 (freeVars cb - 1)) run), ls)
+    Lam body ->
+        let compileLam ::
+                forall arg res.
+                (Typeable arg) =>
+                Expr (arg -> res) ->
+                Expr res ->
+                Either DataFrameException (Code env (arg -> res), [SomeExpr])
+            compileLam _ b' = do
+                (cb, ls) <- compile mode (EnvCons (typeRep @arg) env) leaves b'
+                let run slots =
+                        let b = build cb slots
+                         in \i stack !x -> b i (x, stack)
+                Right (share env (Code (rowDep cb) (max 0 (freeVars cb - 1)) run), ls)
+         in compileLam expr body
     App f x -> do
         (cf, ls) <- compile mode env leaves f
         (cx, ls') <- compile mode env ls x

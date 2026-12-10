@@ -652,16 +652,24 @@ lowerExpr expr = case expr of
         ce <- lowerExpr e
         pure (Fix (EIf (SomeTypeRep (typeRep @a)) cc ct ce))
     Var k -> pure (Fix (EVar (SomeTypeRep (typeRep @a)) k))
-    Lam @arg (body :: Expr res) -> do
-        cb <- lowerExpr body
-        pure
-            ( Fix
-                ( ELam
-                    (SomeTypeRep (typeRep @a))
-                    (SomeTypeRep (typeRep @arg))
-                    cb
-                )
-            )
+    Lam body ->
+        let lowerLam ::
+                forall arg res.
+                (Typeable arg, Typeable res) =>
+                Expr (arg -> res) ->
+                Expr res ->
+                Lower (Fix ExprF)
+            lowerLam _ b' = do
+                cb <- lowerExpr b'
+                pure
+                    ( Fix
+                        ( ELam
+                            (SomeTypeRep (typeRep @a))
+                            (SomeTypeRep (typeRep @arg))
+                            cb
+                        )
+                    )
+         in lowerLam expr body
     App (f :: Expr (arg -> a)) (x :: Expr arg) -> do
         cf <- lowerExpr f
         cx <- lowerExpr x

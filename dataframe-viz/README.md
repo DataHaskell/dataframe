@@ -37,13 +37,12 @@ tiny `grammar` helper, against this in-memory frame. The `packages:` directive b
 local `dataframe-core` / `dataframe-operations` / `dataframe-viz` working trees:
 
 ```haskell
--- cabal: build-depends: text, aeson
+-- cabal: build-depends: text, containers
 -- cabal: packages: ../dataframe-core, ../dataframe-parsing
 -- cabal: packages: ../dataframe-operations, ../dataframe-viz
 -- cabal: default-extensions: OverloadedStrings, TypeApplications, OverloadedLabels
--- cabal: default-extensions: DataKinds, TypeOperators, FlexibleContexts
-import DataFrame.Internal.DataFrame (DataFrame, fromColumns)
-import DataFrame.Internal.Column (fromList)
+-- cabal: default-extensions: DataKinds, TypeOperators, FlexibleContexts, PatternSynonyms
+import DataFrame.Core (DataFrame, fromColumns, fromList)
 import DataFrame.Expression.Operators ((|>))
 import qualified DataFrame.Functions as F
 import DataFrame.Typed.Types (TypedDataFrame)
@@ -55,9 +54,8 @@ import qualified DataFrame.Display.Web.Plot as Plot
 import qualified DataFrame.Display.Web.Chart as Chart
 import qualified DataFrame.Display.Web.Chart.Typed as TPlot
 
-import Data.Aeson (Value (Object))
-import Data.Aeson.Text (encodeToLazyText)
-import qualified Data.Aeson.KeyMap as KM
+import DataFrame.JSON (Value, encodeToLazyText, pattern Object)
+import qualified Data.Map.Strict as M
 import qualified Data.Text.Lazy as TL
 
 df = fromColumns
@@ -73,7 +71,7 @@ region = F.text   "region"
 -- show a Vega-Lite spec without its (verbose) inlined data.
 -- Returns String so scripths prints it raw rather than show-escaped.
 grammar v = case v of
-    Object o -> TL.unpack (encodeToLazyText (Object (KM.delete "data" o)))
+    Object o -> TL.unpack (encodeToLazyText (Object (M.delete "data" o)))
     _        -> TL.unpack (encodeToLazyText v)
 ```
 
@@ -296,8 +294,8 @@ TPlot.scatter #income #value tdf
 
 Every tier produces the same outputs:
 
-- `toVegaSpec :: Chart -> Value` — the Vega-Lite spec as an aeson `Value`. Escape hatch for advanced
-  use, or hand-off to [`hvega`](https://hackage.haskell.org/package/hvega), which speaks the same spec.
+- `toVegaSpec :: Chart -> Value` — the Vega-Lite spec as a JSON `Value` (`DataFrame.JSON.Value`). Escape hatch for advanced
+  use (encode via `encode` / `encodeToLazyText` to pass to external Vega-Lite renderers).
 - `toHtml :: Chart -> String` — a self-contained HTML snippet (CDN `vega-embed`, data inlined, so it
   renders from a `file://` URL).
 - `showChart :: Chart -> IO ()` — write the HTML to a temp file and open the browser.

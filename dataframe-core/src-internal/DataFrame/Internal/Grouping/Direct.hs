@@ -26,7 +26,7 @@ import Type.Reflection (typeRep)
 import Control.Monad (when)
 import Control.Monad.ST (runST)
 import Data.Bits (countLeadingZeros, unsafeShiftL, unsafeShiftR, (.&.))
-import DataFrame.Internal.Column (Column (..))
+import DataFrame.Internal.Column.Base (Column (..))
 import DataFrame.Internal.Control.Concurrent (
     capabilities,
     chunksFor,

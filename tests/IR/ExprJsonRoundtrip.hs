@@ -6,9 +6,9 @@
 -- | Round-trip and wire-shape contract tests for the expression serializer.
 module IR.ExprJsonRoundtrip (tests) where
 
-import qualified Data.Aeson as Aeson
 import qualified Data.ByteString.Char8 as BS8
 import Data.Either (fromRight, isLeft)
+import qualified DataFrame.JSON as JSON
 import Test.HUnit
 
 import qualified Data.Vector.Unboxed as VU
@@ -121,7 +121,7 @@ limitationTests =
 -- Pin the wire shape Python decodes against: (x * 2) + 1 over doubles.
 contractTests :: [Test]
 contractTests =
-    [ TestCase $ case Aeson.eitherDecodeStrict (BS8.pack contractJson) >>= decodeExprAt @Double of
+    [ TestCase $ case JSON.eitherDecodeStrict (BS8.pack contractJson) >>= decodeExprAt @Double of
         Left err -> assertFailure ("contract decode failed: " <> err)
         Right e ->
             assertBool "contract interprets to [3,5,7]" (close (interpD df3 e) [3, 5, 7])

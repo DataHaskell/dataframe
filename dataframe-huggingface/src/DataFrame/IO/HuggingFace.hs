@@ -34,7 +34,6 @@ module DataFrame.IO.HuggingFace (
 
 import Control.Exception (try)
 import Control.Monad (forM, when)
-import Data.Aeson (FromJSON (..), eitherDecodeStrict, withObject, (.:))
 import qualified Data.ByteString as BS
 import qualified Data.List as L
 import qualified Data.Text as T
@@ -45,6 +44,7 @@ import DataFrame.IO.Parquet (
     defaultParquetReadOptions,
  )
 import qualified DataFrame.IO.Parquet as Parquet
+import DataFrame.JSON (FromJSON (..), eitherDecodeStrict, withObject, (.:))
 import qualified DataFrame.Lazy as Lazy
 import qualified DataFrame.Operations.Subset as DS
 import DataFrame.Schema (Schema)

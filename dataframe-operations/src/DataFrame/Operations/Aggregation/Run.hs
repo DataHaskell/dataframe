@@ -12,9 +12,9 @@ module DataFrame.Operations.Aggregation.Run (
 ) where
 
 import qualified Data.Text as T
-import qualified Data.Vector.Algorithms.Intro as VA
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
+import qualified DataFrame.Internal.Algorithms.Sort as VA
 
 import Control.Concurrent (getNumCapabilities)
 import Data.Type.Equality (TestEquality (..), type (:~:) (Refl))

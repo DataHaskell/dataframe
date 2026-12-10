@@ -29,7 +29,7 @@ import DataFrame.Internal.Algorithms.Hash (
     mixText,
     nullSalt,
  )
-import DataFrame.Internal.Column (
+import DataFrame.Internal.Column.Base (
     Column (..),
     materializeMerged,
  )

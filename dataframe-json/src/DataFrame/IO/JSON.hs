@@ -6,15 +6,13 @@ module DataFrame.IO.JSON (
 ) where
 
 import Control.Monad (forM)
-import Data.Aeson
-import qualified Data.Aeson.Key as K
-import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as LBS
+import qualified Data.Map.Strict as M
 import Data.Maybe (catMaybes)
-import Data.Scientific (toRealFloat)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Vector as V
+import DataFrame.JSON
 
 import qualified DataFrame.Internal.Column as D
 import qualified DataFrame.Internal.DataFrame as D
@@ -26,7 +24,7 @@ readJSONEither bs = do
     let cols :: [Text]
         cols =
             uniq
-                . concatMap (map K.toText . KM.keys)
+                . concatMap M.keys
                 . V.toList
                 $ rows
 
@@ -74,9 +72,8 @@ data ColType
 
 buildColumn :: V.Vector Object -> Text -> D.Column
 buildColumn rows colName =
-    let key = K.fromText colName
-        values :: V.Vector (Maybe Value)
-        values = V.map (KM.lookup key) rows
+    let values :: V.Vector (Maybe Value)
+        values = V.map (M.lookup colName) rows
         colType = detectColType values
      in case colType of
             CTString ->
@@ -120,7 +117,7 @@ asText (String s) = s
 asText v = T.pack (show v)
 
 asDouble :: Value -> Double
-asDouble (Number s) = toRealFloat @Double s
+asDouble (Number s) = s
 asDouble v = error $ "asDouble: non-number value: " <> show v
 
 asBool :: Value -> Bool

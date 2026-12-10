@@ -24,11 +24,9 @@ import qualified Data.Vector.Unboxed.Mutable as VUM
 import Control.Monad (foldM_, forM_, when)
 import Control.Monad.ST (runST, stToIO)
 import Data.Type.Equality (testEquality, (:~:) (Refl))
-import DataFrame.Internal.Column (
+import DataFrame.Internal.Column.Base (
     Column (..),
     Columnable,
-    isMergedColumn,
-    isPackedText,
     materializeMerged,
     materializePacked,
  )
@@ -36,6 +34,10 @@ import DataFrame.Internal.Column.Bitmap (
     Bitmap,
     Validity (Validity),
     concatValidity,
+ )
+import DataFrame.Internal.Column.Properties (
+    isMergedColumn,
+    isPackedText,
  )
 import DataFrame.Internal.Control.Concurrent (
     forkJoin_,

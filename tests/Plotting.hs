@@ -2,22 +2,31 @@
 {-# LANGUAGE DisambiguateRecordFields #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
 -- | Tests for the Vega-Lite plotting backend, including typed parity.
 module Plotting (tests, props) where
 
-import Data.Aeson (Value (Array, Null, Number, Object, String), decode, toJSON)
-import qualified Data.Aeson.Key as K
-import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as BL
 import Data.Function ((&))
 import qualified Data.List as L
+import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
+import DataFrame.JSON (
+    Value,
+    decode,
+    toJSON,
+    pattern Array,
+    pattern Null,
+    pattern Number,
+    pattern Object,
+    pattern String,
+ )
 import Test.HUnit
 import Test.QuickCheck (
     Gen,
@@ -59,7 +68,7 @@ mixedFrame =
         ]
 
 lookupKey :: T.Text -> Value -> Maybe Value
-lookupKey k (Object o) = KM.lookup (K.fromText k) o
+lookupKey k (Object o) = M.lookup k o
 lookupKey _ _ = Nothing
 
 jpath :: [T.Text] -> Value -> Maybe Value

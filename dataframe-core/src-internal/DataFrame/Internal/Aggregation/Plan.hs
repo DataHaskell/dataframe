@@ -20,7 +20,7 @@ import qualified Data.Vector.Unboxed as VU
 
 import DataFrame.Internal.Aggregation.Kernel.Distinct (distinctSupported)
 import DataFrame.Internal.Aggregation.Reduction (Reduction (..))
-import DataFrame.Internal.Column (Column (..))
+import DataFrame.Internal.Column.Base (Column (..))
 import DataFrame.Internal.DataFrame (
     DataFrame (derivingExpressions),
     GroupedDataFrame (..),

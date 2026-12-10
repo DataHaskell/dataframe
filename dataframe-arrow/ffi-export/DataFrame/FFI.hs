@@ -10,7 +10,6 @@
 module DataFrame.FFI where
 
 import Control.Exception (SomeException, try)
-import qualified Data.Aeson as Aeson
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Int (Int16, Int32, Int64, Int8)
@@ -23,6 +22,7 @@ import Data.Type.Equality (
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word16, Word32, Word64, Word8)
+import qualified DataFrame.JSON as JSON
 import Foreign (Ptr, castPtr, copyBytes, mallocBytes, poke, ptrToWordPtr)
 import Foreign.C.String (CString)
 import Foreign.C.Types (CChar, CInt (..))
@@ -40,8 +40,11 @@ import DataFrame.DecisionTree (
     predict,
  )
 import DataFrame.IO.Arrow (dataframeToArrow)
+import DataFrame.IO.CSV (defaultReadOptions, readSeparated, readTsv, writeCsv)
 import DataFrame.IO.CSV.Fast (fastReadCsvWithOpts)
-import DataFrame.IR (PlanNode, executePlan)
+import DataFrame.IO.JSON (readJSON)
+import qualified DataFrame.IO.Parquet as Parquet
+import DataFrame.IR (IOHandlers (..), PlanNode, executePlan)
 import DataFrame.IR.ExprJson (encodeExprToBytes)
 import DataFrame.Internal.Column (
     Column (..),
@@ -51,6 +54,46 @@ import DataFrame.Internal.Column (
  )
 import DataFrame.Internal.DataFrame (DataFrame, unsafeGetColumn)
 import DataFrame.Internal.Expression (Expr (Col))
+import qualified DataFrame.Lazy as Lazy
+import DataFrame.Schema (Schema, makeSchema, schemaType)
+
+defaultIOHandlers :: IOHandlers
+defaultIOHandlers =
+    IOHandlers
+        { onReadCsv = readSeparated defaultReadOptions
+        , onReadTsv = readTsv
+        , onReadParquet = Parquet.readParquet
+        , onReadJson = readJSON
+        , onWriteCsv = writeCsv
+        , onScanCsv = \path pairs -> do
+            schema <- buildSchema pairs
+            Lazy.run (Lazy.scanCsvWith fastReadCsvWithOpts schema (T.pack path))
+        , onScanParquet = \path pairs -> do
+            schema <- buildSchema pairs
+            Lazy.run (Lazy.scanParquet schema (T.pack path))
+        }
+
+buildSchema :: [(T.Text, T.Text)] -> IO Schema
+buildSchema pairs = makeSchema <$> mapM resolve pairs
+  where
+    resolve (name, tag) = case tag of
+        "int" -> return (name, schemaType @Int)
+        "int8" -> return (name, schemaType @Int8)
+        "int16" -> return (name, schemaType @Int16)
+        "int32" -> return (name, schemaType @Int32)
+        "int64" -> return (name, schemaType @Int64)
+        "double" -> return (name, schemaType @Double)
+        "float" -> return (name, schemaType @Float)
+        "bool" -> return (name, schemaType @Bool)
+        "text" -> return (name, schemaType @T.Text)
+        "string" -> return (name, schemaType @String)
+        other ->
+            ioError . userError $
+                "DataFrame.FFI.buildSchema: unsupported schema type tag '"
+                    ++ T.unpack other
+                    ++ "' for column '"
+                    ++ T.unpack name
+                    ++ "'"
 
 foreign export ccall "dfExecutePlan"
     dfExecutePlan :: CString -> Ptr Word64 -> Ptr Word64 -> IO CInt
@@ -64,8 +107,8 @@ dfExecutePlan planCS schemaOut arrayOut = do
             either
                 fail
                 return
-                (Aeson.eitherDecode (BL.fromStrict planBytes))
-        df <- executePlan fastReadCsvWithOpts node
+                (JSON.eitherDecode (BL.fromStrict planBytes))
+        df <- executePlan defaultIOHandlers node
         (sPtr, aPtr) <- dataframeToArrow df
         poke schemaOut (fromIntegral (ptrToWordPtr (castPtr sPtr)))
         poke arrayOut (fromIntegral (ptrToWordPtr (castPtr aPtr)))
@@ -108,15 +151,15 @@ dfFitDecisionTree planCS targetCS targetTypeCS configCS modelOut lenOut = do
             either
                 fail
                 return
-                (Aeson.eitherDecodeStrict configBytes :: Either String TreeConfigJson)
+                (JSON.eitherDecodeStrict configBytes :: Either String TreeConfigJson)
         let treeCfg = treeConfigFromJson cfgJson
 
         node <-
             either
                 fail
                 return
-                (Aeson.eitherDecodeStrict planBytes :: Either String PlanNode)
-        df <- executePlan fastReadCsvWithOpts node
+                (JSON.eitherDecodeStrict planBytes :: Either String PlanNode)
+        df <- executePlan defaultIOHandlers node
 
         let typeTag =
                 if targetTypeStr == "auto"
@@ -154,22 +197,22 @@ data TreeConfigJson = TreeConfigJson
     , jcEnableArithOps :: Maybe Bool
     }
 
-instance Aeson.FromJSON TreeConfigJson where
-    parseJSON = Aeson.withObject "TreeConfig" $ \o ->
+instance JSON.FromJSON TreeConfigJson where
+    parseJSON = JSON.withObject "TreeConfig" $ \o ->
         TreeConfigJson
-            <$> o Aeson..:? "max_depth"
-            <*> o Aeson..:? "min_samples_split"
-            <*> o Aeson..:? "min_leaf_size"
-            <*> o Aeson..:? "percentiles"
-            <*> o Aeson..:? "expression_pairs"
-            <*> o Aeson..:? "tao_iterations"
-            <*> o Aeson..:? "tao_convergence_tol"
-            <*> o Aeson..:? "max_expr_depth"
-            <*> o Aeson..:? "bool_expansion"
-            <*> o Aeson..:? "complexity_penalty"
-            <*> o Aeson..:? "enable_string_ops"
-            <*> o Aeson..:? "enable_cross_cols"
-            <*> o Aeson..:? "enable_arith_ops"
+            <$> o JSON..:? "max_depth"
+            <*> o JSON..:? "min_samples_split"
+            <*> o JSON..:? "min_leaf_size"
+            <*> o JSON..:? "percentiles"
+            <*> o JSON..:? "expression_pairs"
+            <*> o JSON..:? "tao_iterations"
+            <*> o JSON..:? "tao_convergence_tol"
+            <*> o JSON..:? "max_expr_depth"
+            <*> o JSON..:? "bool_expansion"
+            <*> o JSON..:? "complexity_penalty"
+            <*> o JSON..:? "enable_string_ops"
+            <*> o JSON..:? "enable_cross_cols"
+            <*> o JSON..:? "enable_arith_ops"
 
 treeConfigFromJson :: TreeConfigJson -> TreeConfig
 treeConfigFromJson j =

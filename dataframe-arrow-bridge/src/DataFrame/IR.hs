@@ -11,12 +11,10 @@
 module DataFrame.IR (
     PlanNode (..),
     AggSpec (..),
+    IOHandlers (..),
     executePlan,
 ) where
 
-import Data.Aeson (FromJSON (..), withObject, (.:))
-import qualified Data.Aeson as Aeson
-import Data.Aeson.Types (Parser)
 import qualified Data.ByteString as BS
 import Data.Int (Int16, Int32, Int64, Int8)
 import qualified Data.Text as T
@@ -28,6 +26,8 @@ import Data.Type.Equality (
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word16, Word32, Word64, Word8)
+import DataFrame.JSON (FromJSON (..), Parser, withObject, (.:))
+import qualified DataFrame.JSON as JSON
 import Foreign (wordPtrToPtr)
 import Type.Reflection (SomeTypeRep (..), eqTypeRep, typeRep)
 
@@ -35,15 +35,6 @@ import DataFrame.Expression.Operators ((.=))
 import DataFrame.Functions (count, mean, meanMaybe, sumMaybe)
 import qualified DataFrame.Functions as Functions
 import DataFrame.IO.Arrow (arrowToDataframe)
-import DataFrame.IO.CSV (
-    CsvReader,
-    defaultReadOptions,
-    readSeparated,
-    readTsv,
-    writeCsv,
- )
-import DataFrame.IO.JSON (readJSON)
-import qualified DataFrame.IO.Parquet as Parquet
 import DataFrame.IR.ExprJson (SomeExpr (..), decodeExprAny, decodeExprAt)
 import DataFrame.Internal.Column (
     Column (..),
@@ -52,7 +43,6 @@ import DataFrame.Internal.Column (
  )
 import DataFrame.Internal.DataFrame (DataFrame, unsafeGetColumn)
 import DataFrame.Internal.Expression (Expr (..), NamedExpr)
-import qualified DataFrame.Lazy as Lazy
 import DataFrame.Operations.Aggregation (aggregate, distinct, groupBy)
 import DataFrame.Operations.Core (insertVector, renameMany)
 import DataFrame.Operations.Join (JoinType (..), join)
@@ -61,7 +51,17 @@ import qualified DataFrame.Operations.Statistics as Stats
 import DataFrame.Operations.Subset (exclude, range, select)
 import qualified DataFrame.Operations.Subset as Subset
 import DataFrame.Operations.Transformations (derive)
-import DataFrame.Schema (Schema, makeSchema, schemaType)
+
+-- | Injectable IO callbacks decoupling 'DataFrame.IR' from file-format libs.
+data IOHandlers = IOHandlers
+    { onReadCsv :: FilePath -> IO DataFrame
+    , onReadTsv :: FilePath -> IO DataFrame
+    , onReadParquet :: FilePath -> IO DataFrame
+    , onReadJson :: FilePath -> IO DataFrame
+    , onWriteCsv :: FilePath -> DataFrame -> IO ()
+    , onScanCsv :: FilePath -> [(T.Text, T.Text)] -> IO DataFrame
+    , onScanParquet :: FilePath -> [(T.Text, T.Text)] -> IO DataFrame
+    }
 
 data AggSpec = AggSpec
     { aggName :: T.Text
@@ -80,9 +80,9 @@ data PlanNode
     | Sort [T.Text] Bool PlanNode
     | Limit Int PlanNode
     | -- | predicate JSON, child plan
-      Filter Aeson.Value PlanNode
+      Filter JSON.Value PlanNode
     | -- | column name, expr JSON, child plan
-      Derive T.Text Aeson.Value PlanNode
+      Derive T.Text JSON.Value PlanNode
     | Exclude [T.Text] PlanNode
     | Rename [(T.Text, T.Text)] PlanNode
     | Distinct PlanNode
@@ -152,12 +152,10 @@ instance FromJSON PlanNode where
             "ScanParquet" -> ScanParquet <$> o .: "path" <*> o .: "schema"
             _ -> fail $ "DataFrame.IR: unknown op: " ++ T.unpack op
 
-executePlan :: CsvReader -> PlanNode -> IO DataFrame
-executePlan _reader (ReadCsv path) =
-    readSeparated defaultReadOptions path
-executePlan _reader (ReadTsv path) =
-    readTsv path
-executePlan _reader (FromArrow schemaAddr arrayAddr) =
+executePlan :: IOHandlers -> PlanNode -> IO DataFrame
+executePlan io (ReadCsv path) = onReadCsv io path
+executePlan io (ReadTsv path) = onReadTsv io path
+executePlan _io (FromArrow schemaAddr arrayAddr) =
     arrowToDataframe
         (wordPtrToPtr (fromIntegral schemaAddr))
         (wordPtrToPtr (fromIntegral arrayAddr))
@@ -224,18 +222,14 @@ executePlan reader (Correlation a b node) = do
 executePlan reader (Frequencies colName node) = do
     df <- executePlan reader node
     runFrequencies colName df
-executePlan _reader (ReadParquet path) = Parquet.readParquet path
-executePlan _reader (ReadJson path) = readJSON path
-executePlan reader (WriteCsv path node) = do
-    df <- executePlan reader node
-    writeCsv path df
+executePlan io (ReadParquet path) = onReadParquet io path
+executePlan io (ReadJson path) = onReadJson io path
+executePlan io (WriteCsv path node) = do
+    df <- executePlan io node
+    onWriteCsv io path df
     return df
-executePlan reader (ScanCsv path schemaPairs) = do
-    schema <- buildSchema schemaPairs
-    Lazy.run (Lazy.scanCsvWith reader schema (T.pack path))
-executePlan _reader (ScanParquet path schemaPairs) = do
-    schema <- buildSchema schemaPairs
-    Lazy.run (Lazy.scanParquet schema (T.pack path))
+executePlan io (ScanCsv path schemaPairs) = onScanCsv io path schemaPairs
+executePlan io (ScanParquet path schemaPairs) = onScanParquet io path schemaPairs
 
 -- | Build a SortOrder from a column's runtime type.
 mkSortOrder :: Bool -> T.Text -> Column -> SortOrder
@@ -290,31 +284,6 @@ buildNamedExpr df (AggSpec name fn colName) =
 -- | Variance → standard deviation; sqrt of the underlying variance Expr.
 stdDevExpr :: (Columnable a, Real a, VU.Unbox a) => Expr a -> Expr Double
 stdDevExpr e = sqrt (Functions.variance e)
-
--- | Build a 'Schema' from a list of (col, type-tag) pairs sent over the wire.
-buildSchema :: [(T.Text, T.Text)] -> IO Schema
-buildSchema pairs = do
-    sch <- mapM resolve pairs
-    return (makeSchema sch)
-  where
-    resolve (name, tag) = case tag of
-        "int" -> return (name, schemaType @Int)
-        "int8" -> return (name, schemaType @Int8)
-        "int16" -> return (name, schemaType @Int16)
-        "int32" -> return (name, schemaType @Int32)
-        "int64" -> return (name, schemaType @Int64)
-        "double" -> return (name, schemaType @Double)
-        "float" -> return (name, schemaType @Float)
-        "bool" -> return (name, schemaType @Bool)
-        "text" -> return (name, schemaType @T.Text)
-        "string" -> return (name, schemaType @String)
-        other ->
-            ioError . userError $
-                "DataFrame.IR.buildSchema: unsupported schema type tag '"
-                    ++ T.unpack other
-                    ++ "' for column '"
-                    ++ T.unpack name
-                    ++ "'"
 
 -- | Dispatch 'frequencies' on the column's runtime element type.
 runFrequencies :: T.Text -> DataFrame -> IO DataFrame

@@ -59,17 +59,9 @@ import Data.Int (Int16, Int32, Int64, Int8)
 import Data.Word (Word64)
 import GHC.Float (castDoubleToWord64)
 
--- Specializations for common aggregation types to avoid dictionary overhead.
+-- Specializations for the primary hot types (Double and Int).
 {-# SPECIALIZE foldLinearGroups ::
     ((Double, Int) -> Double -> (Double, Int)) ->
-    (Double, Int) ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
-{-# SPECIALIZE foldLinearGroups ::
-    ((Double, Int) -> Float -> (Double, Int)) ->
     (Double, Int) ->
     Column ->
     VU.Vector Int ->
@@ -85,48 +77,7 @@ import GHC.Float (castDoubleToWord64)
     Either DataFrameException Column
     #-}
 {-# SPECIALIZE foldLinearGroups ::
-    ((Double, Int) -> Int8 -> (Double, Int)) ->
-    (Double, Int) ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
-{-# SPECIALIZE foldLinearGroups ::
-    ((Double, Int) -> Int16 -> (Double, Int)) ->
-    (Double, Int) ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
-{-# SPECIALIZE foldLinearGroups ::
-    ((Double, Int) -> Int32 -> (Double, Int)) ->
-    (Double, Int) ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
-{-# SPECIALIZE foldLinearGroups ::
-    ((Double, Int) -> Int64 -> (Double, Int)) ->
-    (Double, Int) ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
--- foldLinearGroups: count accumulator
-{-# SPECIALIZE foldLinearGroups ::
     (Int -> Double -> Int) ->
-    Int ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
-{-# SPECIALIZE foldLinearGroups ::
-    (Int -> Float -> Int) ->
     Int ->
     Column ->
     VU.Vector Int ->
@@ -142,39 +93,6 @@ import GHC.Float (castDoubleToWord64)
     Either DataFrameException Column
     #-}
 {-# SPECIALIZE foldLinearGroups ::
-    (Int -> Int8 -> Int) ->
-    Int ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
-{-# SPECIALIZE foldLinearGroups ::
-    (Int -> Int16 -> Int) ->
-    Int ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
-{-# SPECIALIZE foldLinearGroups ::
-    (Int -> Int32 -> Int) ->
-    Int ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
-{-# SPECIALIZE foldLinearGroups ::
-    (Int -> Int64 -> Int) ->
-    Int ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
--- foldLinearGroups: sum/min/max (acc == elem)
-{-# SPECIALIZE foldLinearGroups ::
     (Double -> Double -> Double) ->
     Double ->
     Column ->
@@ -182,48 +100,8 @@ import GHC.Float (castDoubleToWord64)
     Int ->
     Either DataFrameException Column
     #-}
-{-# SPECIALIZE foldLinearGroups ::
-    (Float -> Float -> Float) ->
-    Float ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
-{-# SPECIALIZE foldLinearGroups ::
-    (Int8 -> Int8 -> Int8) ->
-    Int8 ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
-{-# SPECIALIZE foldLinearGroups ::
-    (Int16 -> Int16 -> Int16) ->
-    Int16 ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
-{-# SPECIALIZE foldLinearGroups ::
-    (Int32 -> Int32 -> Int32) ->
-    Int32 ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
-{-# SPECIALIZE foldLinearGroups ::
-    (Int64 -> Int64 -> Int64) ->
-    Int64 ->
-    Column ->
-    VU.Vector Int ->
-    Int ->
-    Either DataFrameException Column
-    #-}
 
--- mapColumn: finalize
+-- mapColumn: hot paths (finalize, Double, Int, toDouble, Bool)
 {-# SPECIALIZE mapColumn ::
     ((Double, Int) -> Double) -> Column -> Either DataFrameException Column
     #-}
@@ -231,16 +109,11 @@ import GHC.Float (castDoubleToWord64)
     (Double -> Double) -> Column -> Either DataFrameException Column
     #-}
 {-# SPECIALIZE mapColumn ::
-    (Float -> Float) -> Column -> Either DataFrameException Column
-    #-}
-{-# SPECIALIZE mapColumn ::
     (Int -> Int) -> Column -> Either DataFrameException Column
     #-}
--- toDouble on an Int column (hot path for derived arithmetic)
 {-# SPECIALIZE mapColumn ::
     (Int -> Double) -> Column -> Either DataFrameException Column
     #-}
--- Bool-mapping unary ops (e.g. 'not')
 {-# SPECIALIZE mapColumn ::
     (Bool -> Bool) -> Column -> Either DataFrameException Column
     #-}

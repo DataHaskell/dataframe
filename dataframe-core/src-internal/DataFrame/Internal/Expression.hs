@@ -25,7 +25,7 @@ import Data.String
 import qualified Data.Text as T
 import Data.Type.Equality (TestEquality (testEquality), type (:~:) (Refl))
 import qualified Data.Vector.Generic as VG
-import DataFrame.Internal.Column
+import DataFrame.Internal.Column.Base (Columnable)
 import qualified DataFrame.Internal.Display.Pretty as P
 import DataFrame.Internal.Expression.OpId
 import Type.Reflection (SomeTypeRep (..), TypeRep, Typeable, typeOf, typeRep)
@@ -499,8 +499,11 @@ scopeErrors env e = case e of
                 ++ show (env !! k)
             ]
         | otherwise -> []
-    Lam @arg body -> scopeErrors (SomeTypeRep (typeRep @arg) : env) body
+    Lam body -> scopeErrors (lamArgRep e : env) body
     _ -> foldChildren (scopeErrors env) e
+  where
+    lamArgRep :: forall arg res. (Typeable arg) => Expr (arg -> res) -> SomeTypeRep
+    lamArgRep _ = SomeTypeRep (typeRep @arg)
 
 normalize :: Expr a -> Expr a
 normalize expr = case expr of

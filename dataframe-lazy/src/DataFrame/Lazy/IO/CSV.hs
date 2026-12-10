@@ -1,7 +1,6 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE ExplicitNamespaces #-}
 {-# LANGUAGE GADTs #-}
-{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -20,7 +19,6 @@ import qualified Data.Vector.Mutable as VM
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
 import Control.Monad (forM_, unless, when, zipWithM_)
-import Data.Attoparsec.Text (IResult (..), parseWith)
 import Data.Char (intToDigit)
 import Data.IORef
 import Data.Maybe (fromMaybe, isJust)
@@ -170,22 +168,10 @@ fillColumns n c mutableCols nullIndices unused handle = do
         atEOF <- hIsEOF handle
         input' <- readIORef input
         unless (atEOF && input' == mempty) $ do
-            parseWith (TIO.hGetChunk handle) (parseRow c) input' >>= \case
-                Fail _unconsumed ctx er -> do
-                    erpos <- hTell handle
-                    fail $
-                        "Failed to parse CSV file around "
-                            <> show erpos
-                            <> " byte; due: "
-                            <> show er
-                            <> "; context: "
-                            <> show ctx
-                Partial _ -> do
-                    fail "Partial handler is called"
-                Done (unconsumed :: T.Text) (row :: [T.Text]) -> do
-                    writeIORef input unconsumed
-                    modifyIORef rowsRead' (+ 1)
-                    zipWithM_ (writeValue mutableCols nullIndices i) [0 ..] row
+            (row, unconsumed) <- readSingleLine c input' handle
+            writeIORef input unconsumed
+            modifyIORef rowsRead' (+ 1)
+            zipWithM_ (writeValue mutableCols nullIndices i) [0 ..] row
     l <- readIORef input
     r <- readIORef rowsRead'
     pure (l, r)

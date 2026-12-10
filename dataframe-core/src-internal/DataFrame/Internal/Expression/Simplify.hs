@@ -24,7 +24,7 @@ import Data.Type.Equality (testEquality, (:~:) (Refl))
 import Type.Reflection (eqTypeRep, typeRep, (:~~:) (HRefl))
 import qualified Type.Reflection as R (pattern App)
 
-import DataFrame.Internal.Column (Columnable)
+import DataFrame.Internal.Column.Base (Columnable)
 import DataFrame.Internal.Expression (
     BinaryOp,
     Expr (..),

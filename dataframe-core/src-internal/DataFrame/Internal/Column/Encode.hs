@@ -28,7 +28,7 @@ import DataFrame.Internal.Algorithms.Hash (
     mixText,
     nullSalt,
  )
-import DataFrame.Internal.Column (Column (..))
+import DataFrame.Internal.Column.Base (Column (..))
 import DataFrame.Internal.Column.Bitmap (Bitmap, bitmapTestBit)
 import DataFrame.Internal.Data.HashTable (htInsert, newHashTable)
 import DataFrame.Internal.Data.PackedText (

@@ -5,10 +5,10 @@
 module Cart (tests) where
 
 import Control.Exception (SomeException, try)
-import Data.Aeson (FromJSON (..), eitherDecode, withObject, (.:))
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text as T
 import qualified Data.Vector as V
+import DataFrame.JSON (FromJSON (..), eitherDecode, withObject, (.:))
 import Test.HUnit
 
 import DataFrame.DecisionTree (

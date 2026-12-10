@@ -1,16 +1,23 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE TypeApplications #-}
 
 -- | Parity tests against scikit-learn using reference values in golden.json.
 module Learn.SklearnParity (tests) where
 
-import Data.Aeson (Value (..), decodeFileStrict')
-import qualified Data.Aeson.Key as K
-import qualified Data.Aeson.KeyMap as KM
+import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
+import DataFrame.JSON (
+    Value,
+    decodeFileStrict',
+    pattern Array,
+    pattern Null,
+    pattern Number,
+    pattern Object,
+ )
 import Test.HUnit
 
 import qualified DataFrame as D
@@ -38,7 +45,7 @@ loadGolden =
     fromMaybe (error "missing data/ml/golden.json") <$> decodeFileStrict' goldenPath
 
 (.!) :: Value -> T.Text -> Value
-(.!) (Object o) k = fromMaybe Null (KM.lookup (K.fromText k) o)
+(.!) (Object o) k = fromMaybe Null (M.lookup k o)
 (.!) _ _ = Null
 
 asNum :: Value -> Double

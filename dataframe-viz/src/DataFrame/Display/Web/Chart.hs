@@ -45,12 +45,12 @@ module DataFrame.Display.Web.Chart (
     box,
 ) where
 
-import Data.Aeson (Value, encode)
 import Data.Bits (xor)
 import qualified Data.ByteString.Lazy as BL
 import Data.Function ((&))
 import qualified Data.Text as T
 import Data.Word (Word64)
+import DataFrame.JSON (Value, encode)
 import Numeric (showHex)
 
 import DataFrame.Display.Internal.Common (Agg (..))

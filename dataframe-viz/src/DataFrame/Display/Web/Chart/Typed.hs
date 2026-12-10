@@ -47,9 +47,9 @@ module DataFrame.Display.Web.Chart.Typed (
     box,
 ) where
 
-import Data.Aeson (Value)
 import Data.Kind (Type)
 import qualified Data.Text as T
+import DataFrame.JSON (Value)
 
 import DataFrame.Display.Internal.Common (Agg (..))
 import DataFrame.Display.Internal.VegaLite (

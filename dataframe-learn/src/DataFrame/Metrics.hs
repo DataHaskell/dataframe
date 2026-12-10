@@ -38,8 +38,8 @@ import Data.Either (fromRight)
 import Data.List (nub, sort)
 import Data.Ord (comparing)
 import qualified Data.Text as T
-import qualified Data.Vector.Algorithms.Intro as VA
 import qualified Data.Vector.Unboxed as VU
+import qualified DataFrame.Internal.Algorithms.Sort as VA
 
 import DataFrame.Errors (DataFrameException (..))
 import DataFrame.Internal.Column (TypedColumn (..), toVector)

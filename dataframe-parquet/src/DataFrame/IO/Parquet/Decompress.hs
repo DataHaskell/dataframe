@@ -1,29 +1,17 @@
 module DataFrame.IO.Parquet.Decompress where
 
 import qualified Codec.Compression.GZip as GZip
-import qualified Codec.Compression.Zstd.Base as Zstd
+import qualified Codec.Compression.Zstd as Zstd
 import qualified Data.ByteString as BS
 import qualified Data.ByteString as LB
-import Data.ByteString.Internal (createAndTrim, toForeignPtr)
 import DataFrame.IO.Parquet.Thrift (CompressionCodec (..))
-import Foreign.ForeignPtr (withForeignPtr)
-import Foreign.Ptr (plusPtr)
 import qualified Snappy
 
 decompressData :: Int -> CompressionCodec -> BS.ByteString -> IO BS.ByteString
-decompressData uncompressedSize codec compressed = case codec of
-    (ZSTD _) -> createAndTrim uncompressedSize $ \dstPtr ->
-        let (srcFP, offset, compressedSize) = toForeignPtr compressed
-         in withForeignPtr srcFP $ \srcPtr -> do
-                result <-
-                    Zstd.decompress
-                        dstPtr
-                        uncompressedSize
-                        (srcPtr `plusPtr` offset)
-                        compressedSize
-                case result of
-                    Left e -> error $ "ZSTD error: " <> e
-                    Right actualSize -> return actualSize
+decompressData _uncompressedSize codec compressed = case codec of
+    (ZSTD _) -> case Zstd.decompress compressed of
+        Left e -> error ("ZSTD error: " <> show e)
+        Right res -> pure res
     (SNAPPY _) -> case Snappy.decompress compressed of
         Left e -> error (show e)
         Right res -> pure res

@@ -1,5 +1,4 @@
 {-# LANGUAGE CPP #-}
-{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
@@ -10,10 +9,7 @@ import qualified Data.Set as S
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 
-import Control.Applicative (many, (<|>))
-import Data.Attoparsec.Text hiding (decimal, double, signed)
 import Data.ByteString.Lex.Fractional
-import Data.Foldable (fold)
 import Data.Text.Read (decimal, double, signed)
 import Data.Time (Day, defaultTimeLocale, parseTimeM)
 import GHC.Stack (HasCallStack)
@@ -141,51 +137,82 @@ readDoubleEither s =
 {-# INLINE readDoubleEither #-}
 
 parseSep :: Char -> T.Text -> [T.Text]
-parseSep c s = either error id (parseOnly (record c) s)
+parseSep sep s = case parseRecordFromText sep True s of
+    Right (row, _) -> row
+    Left err -> error err
 {-# INLINE parseSep #-}
 
-record :: Char -> Parser [T.Text]
-record c =
-    field c `sepBy1` char c
-        <?> "record"
-{-# INLINE record #-}
-
-parseRow :: Char -> Parser [T.Text]
-parseRow c = (record c <* lineEnd) <?> "record-new-line"
-
-field :: Char -> Parser T.Text
-field c =
-    quotedField <|> unquotedField c
-        <?> "field"
-{-# INLINE field #-}
-
-unquotedTerminators :: Char -> S.Set Char
-unquotedTerminators sep = S.fromList [sep, '\n', '\r', '"']
-
-unquotedField :: Char -> Parser T.Text
-unquotedField sep =
-    takeWhile (not . (`S.member` terminators)) <?> "unquoted field"
+-- | Incrementally parse one CSV record; 'Nothing' means more input needed.
+parseRecordIncremental ::
+    Char -> Bool -> T.Text -> Either String (Maybe ([T.Text], T.Text))
+parseRecordIncremental sep atEOF = goFields []
   where
-    terminators = unquotedTerminators sep
-{-# INLINE unquotedField #-}
+    goFields acc t =
+        case parseField t of
+            Left err -> Left err
+            Right Nothing -> Right Nothing
+            Right (Just (fld, rest)) ->
+                let acc' = fld : acc
+                 in case T.uncons rest of
+                        Nothing ->
+                            if atEOF
+                                then Right (Just (reverse acc', T.empty))
+                                else Right Nothing
+                        Just (c, rest')
+                            | c == sep -> goFields acc' rest'
+                            | c == '\n' -> Right (Just (reverse acc', rest'))
+                            | c == '\r' ->
+                                case T.uncons rest' of
+                                    Just ('\n', rest'') -> Right (Just (reverse acc', rest''))
+                                    Nothing | not atEOF -> Right Nothing
+                                    _ -> Right (Just (reverse acc', rest'))
+                            | otherwise -> Left ("Unexpected character in CSV record: " <> show c)
 
-quotedField :: Parser T.Text
-quotedField = char '"' *> contents <* char '"' <?> "quoted field"
-  where
-    contents = fold <$> many (unquote <|> unescape)
-      where
-        unquote = takeWhile1 (notInClass "\"\\")
-        unescape =
-            char '\\' *> do
-                T.singleton <$> do
-                    char '\\' <|> char '"'
-{-# INLINE quotedField #-}
+    parseField t =
+        case T.uncons t of
+            Nothing ->
+                if atEOF then Right (Just (T.empty, T.empty)) else Right Nothing
+            Just ('"', rest) -> parseQuoted [] rest
+            _ ->
+                let (fld, rest) = T.break (\c -> c == sep || c == '\n' || c == '\r' || c == '"') t
+                 in if T.null rest && not atEOF
+                        then Right Nothing
+                        else Right (Just (fld, rest))
 
-lineEnd :: Parser ()
-lineEnd =
-    (endOfLine <|> endOfInput)
-        <?> "end of line"
-{-# INLINE lineEnd #-}
+    parseQuoted chunks t =
+        let (chunk, rest) = T.break (\c -> c == '"' || c == '\\') t
+         in case T.uncons rest of
+                Nothing ->
+                    if atEOF
+                        then Left "Unterminated quoted field in CSV"
+                        else Right Nothing
+                Just ('"', rest') ->
+                    case T.uncons rest' of
+                        -- RFC 4180 doubled quote "" inside a quoted field
+                        Just ('"', rest'') ->
+                            parseQuoted ("\"" : chunk : chunks) rest''
+                        Nothing | not atEOF -> Right Nothing
+                        _ -> Right (Just (T.concat (reverse (chunk : chunks)), rest'))
+                Just ('\\', rest') ->
+                    case T.uncons rest' of
+                        Nothing ->
+                            if atEOF
+                                then Left "Unterminated escape in quoted CSV field"
+                                else Right Nothing
+                        Just (esc, rest'')
+                            | esc == '\\' || esc == '"' ->
+                                parseQuoted (T.singleton esc : chunk : chunks) rest''
+                            | otherwise ->
+                                Left ("Invalid escape sequence in CSV quoted field: \\" <> [esc])
+                _ -> Left "Unexpected state in quoted CSV field"
+
+parseRecordFromText ::
+    Char -> Bool -> T.Text -> Either String ([T.Text], T.Text)
+parseRecordFromText sep atEOF input =
+    case parseRecordIncremental sep atEOF input of
+        Left err -> Left err
+        Right (Just res) -> Right res
+        Right Nothing -> Left "Incomplete CSV record"
 
 -- | First pass to count rows for exact allocation.
 countRows :: Char -> FilePath -> IO Int
@@ -194,24 +221,11 @@ countRows c path = withFile path ReadMode $ \h ->
   where
     go n input h = do
         isEOF <- hIsEOF h
-        if isEOF && input == mempty
+        if isEOF && T.null input
             then pure n
-            else
-                parseWith (TIO.hGetChunk h) (parseRow c) input >>= \case
-                    Fail unconsumed ctx er -> do
-                        erpos <- hTell h
-                        fail $
-                            "Failed to parse CSV file around "
-                                <> show erpos
-                                <> " byte; due: "
-                                <> show er
-                                <> "; context: "
-                                <> show ctx
-                                <> " "
-                                <> show unconsumed
-                    Partial _ -> fail $ "Partial handler is called; n = " <> show n
-                    Done (unconsumed :: T.Text) _ ->
-                        go (n + 1) unconsumed h
+            else do
+                (_, unconsumed) <- readSingleLine c input h
+                go (n + 1) unconsumed h
 {-# INLINE countRows #-}
 
 -- | Infer the Haskell type name from a text sample.
@@ -225,17 +239,30 @@ inferValueType s = case readInt s of
 
 -- | Read a single CSV row from a handle using the given separator.
 readSingleLine :: Char -> T.Text -> Handle -> IO ([T.Text], T.Text)
-readSingleLine c unused handle =
-    parseWith (TIO.hGetChunk handle) (parseRow c) unused >>= \case
-        Fail _unconsumed ctx er -> do
-            erpos <- hTell handle
-            fail $
-                "Failed to parse CSV file around "
-                    <> show erpos
-                    <> " byte; due: "
-                    <> show er
-                    <> "; context: "
-                    <> show ctx
-        Partial _ -> fail "Partial handler is called"
-        Done (unconsumed :: T.Text) (row :: [T.Text]) ->
-            return (row, unconsumed)
+readSingleLine c unused handle = go unused
+  where
+    go buf = do
+        atEOF <- hIsEOF handle
+        case parseRecordIncremental c atEOF buf of
+            Left err -> do
+                erpos <- hTell handle
+                fail $
+                    "Failed to parse CSV file around "
+                        <> show erpos
+                        <> " byte; due: "
+                        <> err
+            Right (Just res) -> return res
+            Right Nothing -> do
+                chunk <- TIO.hGetChunk handle
+                if T.null chunk
+                    then case parseRecordIncremental c True buf of
+                        Left err -> do
+                            erpos <- hTell handle
+                            fail $
+                                "Failed to parse CSV file around "
+                                    <> show erpos
+                                    <> " byte; due: "
+                                    <> err
+                        Right (Just res) -> return res
+                        Right Nothing -> fail "Unexpected EOF while parsing CSV row"
+                    else go (buf <> chunk)

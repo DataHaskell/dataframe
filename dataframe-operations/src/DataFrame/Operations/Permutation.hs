@@ -22,11 +22,10 @@ module DataFrame.Operations.Permutation (
 import qualified Data.List as L
 import qualified Data.Text as T
 import qualified Data.Vector as V
-import qualified Data.Vector.Algorithms.Merge as VA
-import qualified Data.Vector.Algorithms.Radix as Radix
 import qualified Data.Vector.Generic as VG
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
+import qualified DataFrame.Internal.Algorithms.Sort as VA
 
 import Control.Exception (throw)
 import Control.Monad (forM_, when)
@@ -324,7 +323,7 @@ radixByKey keys
             !varying = VU.foldl' (\acc k -> acc .|. (k `xor` k0)) 0 keys
             !passes = (64 - countLeadingZeros varying + 7) `div` 8
         pairs <- VU.thaw (VU.imap (\i k -> (k, i)) keys)
-        Radix.sortBy
+        VA.radixSortBy
             passes
             256
             (\p (k, _) -> fromIntegral ((k `unsafeShiftR` (8 * p)) .&. 255))

@@ -6,7 +6,7 @@ module DataFrame.Transform.Serialize (
     loadTransformFromFile,
 ) where
 
-import qualified Data.Aeson as Aeson
+import qualified DataFrame.JSON as JSON
 
 import DataFrame.Expr.Serialize (
     decodeNamedExprs,
@@ -17,11 +17,11 @@ import DataFrame.Expr.Serialize (
 import DataFrame.Transform (Transform (..))
 
 -- | Encode a transform's output expressions to JSON.
-encodeTransform :: Transform -> Either String Aeson.Value
+encodeTransform :: Transform -> Either String JSON.Value
 encodeTransform = encodeNamedExprs . transformOutputs
 
 -- | Decode a transform produced by 'encodeTransform'.
-decodeTransform :: Aeson.Value -> Either String Transform
+decodeTransform :: JSON.Value -> Either String Transform
 decodeTransform = fmap Transform . decodeNamedExprs
 
 -- | Encode a transform and write it to a file. No file is written on failure.

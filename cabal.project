@@ -1,4 +1,5 @@
 multi-repl: True
+semaphore: True
 
 packages:
     .

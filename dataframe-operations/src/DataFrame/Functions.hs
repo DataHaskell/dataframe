@@ -55,7 +55,7 @@ import DataFrame.Internal.Expression.Operators.Nullable (
     NullLift2Result,
  )
 import DataFrame.Internal.Expression.Reflect (Dict (..), ordDict)
-import Text.Regex.TDFA
+import DataFrame.Internal.Regex (regexMatch, regexMatchAll, regexMatchSpans)
 import Type.Reflection (typeRep)
 import Prelude hiding (maximum, minimum)
 import Prelude as P
@@ -643,14 +643,14 @@ match :: T.Text -> Expr T.Text -> Expr (Maybe T.Text)
 match regex =
     liftBuiltin
         (UMatch regex)
-        ((\r -> if T.null r then Nothing else Just r) . (=~ regex))
+        (regexMatch regex)
         Nothing
 
 matchAll :: T.Text -> Expr T.Text -> Expr [T.Text]
 matchAll regex =
     liftBuiltin
         (UMatchAll regex)
-        (getAllTextMatches . (=~ regex))
+        (regexMatchAll regex)
         Nothing
 
 parseDate ::
@@ -716,9 +716,10 @@ positionOf :: Occurrence -> T.Text -> MatchBoundary -> Expr T.Text -> Expr Int
 positionOf occ regex boundary =
     liftBuiltin (UPositionOf occ regex boundary) position Nothing
   where
+    spansOf = regexMatchSpans regex
     position :: T.Text -> Int
     position t =
-        let found = getAllMatches (t =~ regex) :: [(MatchOffset, MatchLength)]
+        let found = spansOf t
             chosen = case occ of
                 First -> take 1 found
                 Last -> take 1 (reverse found)

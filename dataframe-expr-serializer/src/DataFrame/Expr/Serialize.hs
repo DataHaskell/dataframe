@@ -29,13 +29,12 @@ module DataFrame.Expr.Serialize (
 
 import Control.Exception (IOException, try)
 import Control.Monad (when)
-import Data.Aeson (object, (.:), (.=))
-import qualified Data.Aeson as Aeson
-import qualified Data.Aeson.Types as Aeson
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text as T
+import DataFrame.JSON (object, (.:), (.=))
+import qualified DataFrame.JSON as JSON
 
 import DataFrame.IR.ExprJson (
     SomeExpr (..),
@@ -50,33 +49,33 @@ import DataFrame.Internal.Expression (Expr, NamedExpr)
 
 -- | Decode a single expression from a strict JSON 'BS.ByteString'.
 decodeExprFromBytes :: BS.ByteString -> Either String SomeExpr
-decodeExprFromBytes bs = Aeson.eitherDecodeStrict bs >>= decodeExprAny
+decodeExprFromBytes bs = JSON.eitherDecodeStrict bs >>= decodeExprAny
 
 -- | Encode an ordered pipeline of named expressions into a versioned envelope.
-encodeNamedExprs :: [NamedExpr] -> Either String Aeson.Value
+encodeNamedExprs :: [NamedExpr] -> Either String JSON.Value
 encodeNamedExprs nes = do
     outs <- traverse encodeOne nes
     Right $ object ["version" .= (1 :: Int), "outputs" .= outs]
   where
-    encodeOne :: NamedExpr -> Either String Aeson.Value
+    encodeOne :: NamedExpr -> Either String JSON.Value
     encodeOne (name, SomeExpr e) = do
         ev <- encodeExpr e
         Right $ object ["name" .= name, "expr" .= ev]
 
 -- | Decode a pipeline produced by 'encodeNamedExprs'.
-decodeNamedExprs :: Aeson.Value -> Either String [NamedExpr]
-decodeNamedExprs = Aeson.parseEither parsePipeline
+decodeNamedExprs :: JSON.Value -> Either String [NamedExpr]
+decodeNamedExprs = JSON.parseEither parsePipeline
   where
-    parsePipeline = Aeson.withObject "Pipeline" $ \o -> do
-        ver <- o .: "version" :: Aeson.Parser Int
+    parsePipeline = JSON.withObject "Pipeline" $ \o -> do
+        ver <- o .: "version" :: JSON.Parser Int
         when (ver /= 1) $
             fail $
                 "DataFrame.Expr.Serialize: unsupported pipeline version " <> show ver
         outs <- o .: "outputs"
         traverse parseOne outs
-    parseOne :: Aeson.Value -> Aeson.Parser NamedExpr
-    parseOne = Aeson.withObject "PipelineOutput" $ \o -> do
-        name <- o .: "name" :: Aeson.Parser T.Text
+    parseOne :: JSON.Value -> JSON.Parser NamedExpr
+    parseOne = JSON.withObject "PipelineOutput" $ \o -> do
+        name <- o .: "name" :: JSON.Parser T.Text
         rawExpr <- o .: "expr"
         SomeExpr e <- parseSomeExpr rawExpr
         return (name, SomeExpr e)
@@ -96,19 +95,19 @@ loadExprAtFromFile ::
     forall a. (Columnable a) => FilePath -> IO (Either String (Expr a))
 loadExprAtFromFile fp = (>>= decode) <$> readBytes fp
   where
-    decode bs = Aeson.eitherDecodeStrict bs >>= decodeExprAt @a
+    decode bs = JSON.eitherDecodeStrict bs >>= decodeExprAt @a
 
 -- | Encode a pipeline and write it to a file. No file is written on failure.
 savePipelineToFile :: FilePath -> [NamedExpr] -> IO (Either String ())
 savePipelineToFile fp nes = case encodeNamedExprs nes of
     Left err -> pure (Left err)
-    Right v -> writeBytes fp (BL.toStrict (Aeson.encode v))
+    Right v -> writeBytes fp (BL.toStrict (JSON.encode v))
 
 -- | Load a pipeline produced by 'savePipelineToFile'.
 loadPipelineFromFile :: FilePath -> IO (Either String [NamedExpr])
 loadPipelineFromFile fp = (>>= decode) <$> readBytes fp
   where
-    decode bs = Aeson.eitherDecodeStrict bs >>= decodeNamedExprs
+    decode bs = JSON.eitherDecodeStrict bs >>= decodeNamedExprs
 
 writeBytes :: FilePath -> BS.ByteString -> IO (Either String ())
 writeBytes fp bs = first showIO <$> try (BS.writeFile fp bs)

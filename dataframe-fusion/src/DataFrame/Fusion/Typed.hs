@@ -46,12 +46,12 @@ module DataFrame.Fusion.Typed (
     AGG.as,
 ) where
 
-import qualified Data.Aeson as Aeson
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Kind (Type)
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as T
+import qualified DataFrame.JSON as JSON
 import Foreign.C.String (CString, withCString)
 import Foreign.Ptr (nullPtr)
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
@@ -116,7 +116,7 @@ select ::
     IO (DataFrame (SubsetSchema names cols))
 select (DF plan) = do
     let names = symbolVals @names
-        json = BL.toStrict (Aeson.encode names)
+        json = BL.toStrict (JSON.encode names)
     withPlan plan $ \pp ->
         withCStringBS json $ \cjson -> do
             ph <- runPlanOp (F.df_plan_select pp cjson)
@@ -161,23 +161,23 @@ aggregate ::
     Grouped keys cols ->
     IO (DataFrame (Append (GroupKeyColumns keys cols) (Reverse aggs)))
 aggregate build (GD keys plan) = do
-    let keysJson = BL.toStrict (Aeson.encode keys)
+    let keysJson = BL.toStrict (JSON.encode keys)
     aggEntries <- traverse encodeAggEntry (taggToNamedExprs (build TAggNil))
-    let aggsJson = BL.toStrict (Aeson.encode aggEntries)
+    let aggsJson = BL.toStrict (JSON.encode aggEntries)
     withPlan plan $ \pp ->
         withCStringBS keysJson $ \cKeys ->
             withCStringBS aggsJson $ \cAggs -> do
                 ph <- runPlanOp (F.df_plan_groupby_aggregate pp cKeys cAggs)
                 return (DF ph)
   where
-    encodeAggEntry :: IE.NamedExpr -> IO Aeson.Value
+    encodeAggEntry :: IE.NamedExpr -> IO JSON.Value
     encodeAggEntry (name, IE.SomeExpr e) = case encodeExprToBytes e of
-        Right bs -> case Aeson.decode (BL.fromStrict bs) :: Maybe Aeson.Value of
+        Right bs -> case JSON.decode (BL.fromStrict bs) :: Maybe JSON.Value of
             Just v ->
                 return $
-                    Aeson.object
-                        [ "name" Aeson..= name
-                        , "expr" Aeson..= v
+                    JSON.object
+                        [ "name" JSON..= name
+                        , "expr" JSON..= v
                         ]
             Nothing ->
                 error
@@ -209,7 +209,7 @@ joinWith ::
     DataFrame right ->
     IO (DataFrame left)
 joinWith how leftKey rightKey (DF leftPlan) (DF rightPlan) = do
-    let onJson = BL.toStrict (Aeson.encode [[leftKey, rightKey]])
+    let onJson = BL.toStrict (JSON.encode [[leftKey, rightKey]])
     withPlan leftPlan $ \lp ->
         withPlan rightPlan $ \rp ->
             withCString (T.unpack how) $ \cHow ->
@@ -227,16 +227,16 @@ sortBy ::
     DataFrame cols ->
     IO (DataFrame cols)
 sortBy orders (DF plan) = do
-    let json = BL.toStrict (Aeson.encode (map encodeOrder orders))
+    let json = BL.toStrict (JSON.encode (map encodeOrder orders))
     withPlan plan $ \pp ->
         withCStringBS json $ \cjson -> do
             ph <- runPlanOp (F.df_plan_sort_by pp cjson)
             return (DF ph)
   where
     encodeOrder (c, o) =
-        Aeson.object
-            [ "col" Aeson..= c
-            , "asc" Aeson..= isAsc o
+        JSON.object
+            [ "col" JSON..= c
+            , "asc" JSON..= isAsc o
             ]
     isAsc Ascending = True
     isAsc Descending = False

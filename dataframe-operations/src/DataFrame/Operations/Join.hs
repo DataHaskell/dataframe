@@ -47,13 +47,13 @@ import qualified Data.Set as S
 import qualified Data.Text as T
 import Data.Type.Equality (TestEquality (..))
 import qualified Data.Vector as VB
-import qualified Data.Vector.Algorithms.Merge as VA
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 import Data.Word (Word64)
 import DataFrame.Errors (
     DataFrameException (ColumnsNotFoundException),
  )
+import qualified DataFrame.Internal.Algorithms.Sort as VA
 import DataFrame.Internal.Algorithms.Sort.Radix.Parallel (parSortByHash)
 import DataFrame.Internal.Column as D (
     Column (BoxedColumn, UnboxedColumn),

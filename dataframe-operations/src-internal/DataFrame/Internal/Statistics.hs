@@ -5,10 +5,10 @@
 module DataFrame.Internal.Statistics where
 
 import qualified Data.Vector as V
-import qualified Data.Vector.Algorithms.Intro as VA
 import qualified Data.Vector.Mutable as VM
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
+import qualified DataFrame.Internal.Algorithms.Sort as VA
 
 import Control.Exception (throw)
 import Control.Monad.ST (runST)
