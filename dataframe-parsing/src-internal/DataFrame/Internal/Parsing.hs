@@ -1,6 +1,8 @@
 {-# LANGUAGE CPP #-}
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE UnboxedTuples #-}
 
 module DataFrame.Internal.Parsing where
 
@@ -9,9 +11,10 @@ import qualified Data.Set as S
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 
-import Data.ByteString.Lex.Fractional
 import Data.Text.Read (decimal, double, signed)
 import Data.Time (Day, defaultTimeLocale, parseTimeM)
+import DataFrame.Internal.Parsing.Fast.Double (parseDoubleField#)
+import GHC.Exts (Double (..))
 import GHC.Stack (HasCallStack)
 import System.IO (
     Handle,
@@ -97,13 +100,9 @@ readByteStringInt s
 
 readByteStringDouble :: (HasCallStack) => C.ByteString -> Maybe Double
 readByteStringDouble s =
-    let
-        readFunc = if C.any (\c -> c == 'e' || c == 'E') s then readExponential else readDecimal
-     in
-        case readSigned readFunc (C.strip s) of
-            Nothing -> Nothing
-            Just (value, "") -> Just value
-            Just (_value, _) -> Nothing
+    case parseDoubleField# s 0 (C.length s) of
+        (# 0#, _ #) -> Nothing
+        (# _, d #) -> Just (D# d)
 {-# INLINE readByteStringDouble #-}
 
 readDouble :: (HasCallStack) => T.Text -> Maybe Double

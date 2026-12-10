@@ -8,8 +8,10 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as C
 import qualified Data.Text.Encoding as TE
 
+import Data.Char (isDigit)
+import Data.Ratio ((%))
 import Data.Word (Word64, Word8)
-import GHC.Float (castDoubleToWord64)
+import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 import Test.QuickCheck
 
 import DataFrame.Internal.Parsing (
@@ -155,6 +157,69 @@ instance Arbitrary Field where
 bitsOf :: Maybe Double -> Maybe Word64
 bitsOf = fmap castDoubleToWord64
 
+-- | Independent exact IEEE 754 reference parser via 'Rational'.
+exactReferenceDouble :: BS.ByteString -> Maybe Double
+exactReferenceDouble bs =
+    let s = C.unpack (C.strip bs)
+     in case s of
+            "" -> Nothing
+            '-' : rest -> fmap negate (parseUnsigned rest)
+            '+' : rest -> parseUnsigned rest
+            _ -> parseUnsigned s
+  where
+    parseUnsigned s =
+        let (intPart, r1) = span isDigit s
+         in if null intPart
+                then Nothing
+                else case r1 of
+                    '.' : r2 ->
+                        let (fracPart, r3) = span isDigit r2
+                         in if null fracPart
+                                then Nothing
+                                else parseExp intPart fracPart r3
+                    _ -> parseExp intPart "" r1
+
+    parseExp intPart fracPart r = case r of
+        "" -> Just (toDouble intPart fracPart 0)
+        c : r1 | c == 'e' || c == 'E' ->
+            let (eneg, r2) = case r1 of
+                    '-' : xs -> (True, xs)
+                    '+' : xs -> (False, xs)
+                    _ -> (False, r1)
+                (expDigits, r3) = span isDigit r2
+             in if null expDigits || not (null r3)
+                    then Nothing
+                    else
+                        let eVal = clampExp (read expDigits :: Integer)
+                            eSigned = if eneg then negate eVal else eVal
+                         in Just (toDouble intPart fracPart eSigned)
+        _ -> Nothing
+
+    clampExp :: Integer -> Int
+    clampExp n
+        | n > 10000 = 10000
+        | otherwise = fromInteger n
+
+    toDouble :: String -> String -> Int -> Double
+    toDouble intPart fracPart e =
+        let digits = dropWhile (== '0') (intPart ++ fracPart)
+         in case digits of
+                "" -> 0.0
+                _ ->
+                    let mant = read digits :: Integer
+                        q = e - length fracPart
+                        -- Bound exponent before computing 10^|q| to avoid huge Integers.
+                        approxLog10 = length digits - 1 + q
+                     in if approxLog10 > 310
+                            then 1 / 0
+                            else
+                                if approxLog10 < -330
+                                    then 0.0
+                                    else
+                                        if q >= 0
+                                            then fromInteger (mant * (10 ^ q))
+                                            else fromRational (mant % (10 ^ negate q))
+
 -- | Embed a field in junk and parse it through the slice interface.
 slicedOn ::
     (BS.ByteString -> Int -> Int -> a) ->
@@ -177,17 +242,27 @@ prop_intSlice (Field pre) (Field f) (Field post) =
 
 prop_doubleParity :: Field -> Property
 prop_doubleParity (Field f) =
+    bitsOf (parseDoubleField f) === bitsOf (exactReferenceDouble f)
+
+prop_doubleReadByteStringParity :: Field -> Property
+prop_doubleReadByteStringParity (Field f) =
     bitsOf (parseDoubleField f) === bitsOf (readByteStringDouble f)
 
 prop_doubleShowRoundTrip :: Double -> Property
 prop_doubleShowRoundTrip d =
     let f = C.pack (show d)
-     in bitsOf (parseDoubleField f) === bitsOf (readByteStringDouble f)
+     in bitsOf (parseDoubleField f) === bitsOf (exactReferenceDouble f)
+
+prop_doubleFiniteBitsRoundTrip :: Word64 -> Property
+prop_doubleFiniteBitsRoundTrip w =
+    let d = castWord64ToDouble w
+     in not (isNaN d || isInfinite d) ==>
+            bitsOf (parseDoubleField (C.pack (show d))) === Just w
 
 prop_doubleSlice :: Field -> Field -> Field -> Property
 prop_doubleSlice (Field pre) (Field f) (Field post) =
     bitsOf (slicedOn parseDoubleFieldSlice pre f post)
-        === bitsOf (readByteStringDouble f)
+        === bitsOf (exactReferenceDouble f)
 
 prop_boolParity :: Field -> Property
 prop_boolParity (Field f) = parseBoolField f === readByteStringBool f
@@ -227,7 +302,9 @@ tests =
     , ("intShowRoundTrip", property prop_intShowRoundTrip)
     , ("intSlice", property prop_intSlice)
     , ("doubleParity", property prop_doubleParity)
+    , ("doubleReadByteStringParity", property prop_doubleReadByteStringParity)
     , ("doubleShowRoundTrip", property prop_doubleShowRoundTrip)
+    , ("doubleFiniteBitsRoundTrip", property prop_doubleFiniteBitsRoundTrip)
     , ("doubleSlice", property prop_doubleSlice)
     , ("boolParity", property prop_boolParity)
     , ("boolSlice", property prop_boolSlice)
