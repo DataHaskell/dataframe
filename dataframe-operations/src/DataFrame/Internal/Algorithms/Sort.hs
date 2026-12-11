@@ -1,4 +1,5 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE MonoLocalBinds #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | Vendored mutable vector merge sort, 3-way introselect, and LSD radix sort.
@@ -36,6 +37,7 @@ sortBy cmp mv = do
         buf <- VGM.new n
         mergeSort buf 0 n
   where
+    insertionSort :: Int -> Int -> m ()
     insertionSort !lo !hi = go (lo + 1)
       where
         go !i
@@ -55,6 +57,7 @@ sortBy cmp mv = do
                         shift x (j - 1)
                     _ -> VGM.unsafeWrite mv (j + 1) x
 
+    mergeSort :: v (PrimState m) e -> Int -> Int -> m ()
     mergeSort buf !lo !hi
         | hi - lo <= 16 = insertionSort lo hi
         | otherwise = do
@@ -67,11 +70,13 @@ sortBy cmp mv = do
                 GT -> merge buf lo mid hi
                 _ -> pure ()
 
+    merge :: v (PrimState m) e -> Int -> Int -> Int -> m ()
     merge buf !lo !mid !hi = do
         let !len = hi - lo
         VGM.unsafeCopy (VGM.unsafeSlice lo len buf) (VGM.unsafeSlice lo len mv)
         go lo mid lo
       where
+        go :: Int -> Int -> Int -> m ()
         go !i !j !k
             | i >= mid =
                 when (j < hi) $
@@ -105,6 +110,7 @@ select mv !k = do
         let !maxDepth = 2 * (64 - countLeadingZeros n)
         quickSelect maxDepth 0 (n - 1) (k - 1)
   where
+    insertionSort :: Int -> Int -> m ()
     insertionSort !lo !hi = go (lo + 1)
       where
         go !i
@@ -123,6 +129,7 @@ select mv !k = do
                         shift x (j - 1)
                     _ -> VGM.unsafeWrite mv (j + 1) x
 
+    quickSelect :: Int -> Int -> Int -> Int -> m ()
     quickSelect !depth !lo !hi !target
         | lo >= hi = pure ()
         | hi - lo <= 16 = insertionSort lo (hi + 1)
@@ -146,8 +153,10 @@ select mv !k = do
                 then quickSelect (depth - 1) lo (lt - 1) target
                 else when (target > gt) $ quickSelect (depth - 1) (gt + 1) hi target
 
+    partition3 :: Int -> Int -> e -> m (Int, Int)
     partition3 !lo !hi !pivot = go lo lo hi
       where
+        go :: Int -> Int -> Int -> m (Int, Int)
         go !lt !i !gt
             | i > gt = pure (lt, gt)
             | otherwise = do

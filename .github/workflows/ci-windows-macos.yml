@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-15]
-        ghc: ["9.6.7", "9.12.2"]
+        ghc: ["9.6.7", "9.12.2", "9.14.1"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
