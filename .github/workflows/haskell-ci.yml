@@ -331,6 +331,7 @@ jobs:
           echo "package dataframe-fastcsv" >> cabal.project
           echo "    ghc-options: -Werror=incomplete-patterns -Werror=incomplete-uni-patterns" >> cabal.project
           cat >> cabal.project <<EOF
+          allow-newer: hegg:containers
           EOF
           # MANUAL PATCH (re-apply after `haskell-ci regenerate`): `text` and
           # `parsec` are excluded from the installed-pin. GHCs bundling text < 2.1

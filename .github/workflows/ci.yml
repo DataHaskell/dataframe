@@ -23,15 +23,28 @@ jobs:
           ghc-version: ${{ matrix.ghc }}
           cabal-version: latest
 
+      # hasktorch-0.2.2.0 requires template-haskell < 2.24, which excludes
+      # GHC 9.14.1 (template-haskell-2.24). Use cabal.project.ci on 9.14.1
+      # until hasktorch supports GHC 9.14.
+      - name: Select project file
+        run: |
+          if [ "${{ matrix.ghc }}" = "9.14.1" ]; then
+            echo "PROJECT_FILE=cabal.project.ci" >> $GITHUB_ENV
+          else
+            echo "PROJECT_FILE=cabal.project" >> $GITHUB_ENV
+          fi
+
       # dataframe-fusion's DataFusion crate links against bzip2, xz and zlib;
       # the default ubuntu-latest image doesn't ship the -dev packages.
       - name: Install system C libraries for dataframe-fusion
+        if: matrix.ghc != '9.14.1'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libbz2-dev liblzma-dev zlib1g-dev
 
       - name: Set LIBTORCH_HOME
+        if: matrix.ghc != '9.14.1'
         run: echo "LIBTORCH_HOME=$HOME/.cache/libtorch" >> $GITHUB_ENV
 
       # The repo's cabal.project already lists every satellite
@@ -43,7 +56,7 @@ jobs:
       # pre-existing satellites. No regeneration needed.
 
       - name: Freeze
-        run: cabal freeze
+        run: cabal freeze --project-file=${{ env.PROJECT_FILE }}
 
       - name: Cache
         uses: actions/cache@v4
@@ -51,13 +64,15 @@ jobs:
           path: |
             ${{ steps.setup.outputs.cabal-store }}
             ${{ env.LIBTORCH_HOME }}
-          key: ${{ runner.os }}-ghc-${{ matrix.ghc }}-${{ hashFiles('cabal.project.freeze') }}
+          key: ${{ runner.os }}-ghc-${{ matrix.ghc }}-${{ hashFiles('cabal.project.freeze', 'cabal.project.ci.freeze') }}
           restore-keys: ${{ runner.os }}-ghc-${{ matrix.ghc }}-
 
       - name: Build all packages
         run: |
-          ./examples/setup_torch.sh
-          cabal build all
+          if [ "${{ matrix.ghc }}" != "9.14.1" ]; then
+            ./examples/setup_torch.sh
+          fi
+          cabal build all --project-file=${{ env.PROJECT_FILE }}
 
       - name: Test all packages
-        run: cabal test all
+        run: cabal test all --project-file=${{ env.PROJECT_FILE }}
