@@ -53,6 +53,7 @@ CABALS=( "$ROOT/dataframe.cabal" "$ROOT"/dataframe-*/dataframe-*.cabal )
 # helpers are written to files up front and invoked by path.
 cat > "$WORK/inventory.py" <<'PY'
 # For each cabal path arg, print: name<TAB>ver<TAB>path<TAB>ahead<TAB>onhackage<TAB>haslib
+from concurrent.futures import ThreadPoolExecutor
 import json, re, sys, urllib.request, urllib.error
 
 def field(path, key):
@@ -73,19 +74,25 @@ def published(name):
     url = f"https://hackage.haskell.org/package/{name}/preferred"
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=10) as r:
             return set(json.load(r).get("normal-version", [])), True
     except urllib.error.HTTPError as e:
         return set(), (e.code != 404)
     except Exception:
         return set(), True  # network error: assume exists, don't mislabel as new
 
-for path in sys.argv[1:]:
+def check_one(path):
     name, ver = field(path, "name"), field(path, "version")
-    if not name or not ver: continue
+    if not name or not ver:
+        return None
     vers, exists = published(name)
     publib = 'yes' if has_public_lib(path) else 'no'
-    print(f"{name}\t{ver}\t{path}\t{'yes' if ver not in vers else 'no'}\t{'yes' if exists else 'no'}\t{publib}")
+    return f"{name}\t{ver}\t{path}\t{'yes' if ver not in vers else 'no'}\t{'yes' if exists else 'no'}\t{publib}"
+
+with ThreadPoolExecutor(max_workers=12) as pool:
+    for line in pool.map(check_one, sys.argv[1:]):
+        if line:
+            print(line)
 PY
 
 cat > "$WORK/bounds.py" <<'PY'

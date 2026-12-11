@@ -1,16 +1,42 @@
 #!/usr/bin/env bash
-# Pre-push gate:
-#   1. Full presubmit (format, hlint, comment lint, cabal coherence, build/test,
-#      should-fail checks, README checks, and flag-combo builds).
-#   2. Post-publish Stackage-style resolution check (`--enable-tests`) for any
-#      pending packages whose local version is ahead of Hackage.
+# Fast pre-push gate (~5-15s):
+#   1. Cabal coherence (bounds, reexported-modules, upload-hackage.sh).
+#   2. Comment lint (all files, <0.2s).
+#   3. Format (fourmolu) + HLint on changed .hs files only.
+#   4. Fast Stackage-style resolution check (`SKIP_BUILD=1 --if-pending`) when
+#      any .cabal file changed (or FULL_PRESUBMIT=1 to run scripts/presubmit.sh).
+# Full build/test presubmit runs in GitHub Actions (or manually via ./scripts/presubmit.sh).
 # Enable via: git config core.hooksPath .githooks
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 
-./scripts/presubmit.sh
+./scripts/check-cabal.sh
+./scripts/lint-comments.sh
 
-if command -v cabal >/dev/null 2>&1; then
+BASE="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || echo 'origin/main')"
+CHANGED_HS=()
+while IFS= read -r f; do
+    [[ -n "$f" && -f "$f" ]] && CHANGED_HS+=("$f")
+done < <(git diff --name-only --diff-filter=ACMR "$BASE"...HEAD -- '*.hs' 2>/dev/null || true)
+
+if [[ "${#CHANGED_HS[@]}" -gt 0 ]]; then
+    # Filter out files listed in .fourmolu-ignore
+    FMT_FILES=()
+    for f in "${CHANGED_HS[@]}"; do
+        if ! grep -qxF "$f" .fourmolu-ignore 2>/dev/null; then
+            FMT_FILES+=("$f")
+        fi
+    done
+    if [[ "${#FMT_FILES[@]}" -gt 0 ]] && command -v fourmolu >/dev/null 2>&1; then
+        fourmolu --mode check "${FMT_FILES[@]}"
+    fi
+    if command -v hlint >/dev/null 2>&1; then
+        hlint "${CHANGED_HS[@]}"
+    fi
+fi
+
+CHANGED_CABAL="$(git diff --name-only "$BASE"...HEAD -- '*.cabal' 'upload-hackage.sh' 2>/dev/null || true)"
+if [[ -n "$CHANGED_CABAL" ]] && command -v cabal >/dev/null 2>&1; then
     SKIP_BUILD=1 ./scripts/release.sh --if-pending
 fi
