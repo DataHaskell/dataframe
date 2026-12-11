@@ -4,15 +4,6 @@
 {-# LANGUAGE UnboxedTuples #-}
 
 -- | Fast, bit-exact IEEE 754 round-to-nearest-even @Double@ slice parser.
---
--- Combines four stages:
---
---   1. Single-pass unboxed pointer scanning into @(Word64#, Int#)@.
---   2. Clinger (1990) hardware FP fast path for short exact inputs.
---   3. Eisel-Lemire (2020) + Mushtak-Lemire (2022) 128-bit fast path
---      ("DataFrame.Internal.Parsing.Fast.Double.Pow5").
---   4. Exact 'Integer' fallback ("DataFrame.Internal.Parsing.Fast.Double.Exact")
---      for >19-digit truncated boundary inputs.
 module DataFrame.Internal.Parsing.Fast.Double (parseDoubleField#) where
 
 #include "MachDeps.h"
@@ -40,8 +31,7 @@ import DataFrame.Internal.Parsing.Fast.Double.Pow5 (
     pow5MinExp,
  )
 
-----------------------------------------------------------------
--- ASCII byte constants & pointer helpers
+-- * ASCII byte constants & pointer helpers
 
 asciiZero, asciiDot, asciiPlus, asciiMinus, asciiLowerE, asciiUpperE :: Word8
 asciiZero = 0x30 -- '0'
@@ -102,17 +92,15 @@ skipStripEndAddr# addr# = go
         | otherwise = end#
 {-# INLINE skipStripEndAddr# #-}
 
-----------------------------------------------------------------
--- Public entry point
+-- * Public entry point
 
--- | Parse a whole strip-tolerant @Double@ field from @[start, end0)@.
--- Result is @(# ok, value #)@ with @ok@ 0 or 1.
+-- | Parse a strip-tolerant @Double@ slice; returns @(# ok, value #)@.
 parseDoubleField# :: BS.ByteString -> Int -> Int -> (# Int#, Double# #)
 parseDoubleField# (BSI.BS (ForeignPtr baseAddr# fpc) _) (I# start#) (I# end0#) =
     runRW# $ \s0 ->
         case parseSlice# baseAddr# start# end0# of
             (# ok#, d# #) -> case touch# fpc s0 of
-                _ -> (# ok#, d# #)
+                !_ -> (# ok#, d# #)
 {-# INLINE parseDoubleField# #-}
 
 parseSlice# :: Addr# -> Int# -> Int# -> (# Int#, Double# #)
@@ -145,8 +133,7 @@ parseSlice# baseAddr# start# end0#
     !end# = skipStripEndAddr# baseAddr# i0# end0#
 {-# NOINLINE parseSlice# #-}
 
-----------------------------------------------------------------
--- IEEE 754 binary64 constants
+-- * IEEE 754 binary64 constants
 
 doubleMaxExactMantissa :: Word64
 doubleMaxExactMantissa = 9007199254740991 -- 2^53 - 1
@@ -161,12 +148,9 @@ doubleMantissaMask = 0x000FFFFFFFFFFFFF -- 2^52 - 1
 log2TenScaled :: Int
 log2TenScaled = 152170 + 65536
 
-----------------------------------------------------------------
--- Stage 1: Fast unboxed scanner into (# consumed, mantissa, exp10, truncated #)
+-- * Stage 1: Fast unboxed scanner
 
--- | Scan an unsigned decimal or exponential number starting at @addr#@
--- of length @len#@. All internal loops are local join points operating on
--- unboxed @Word64#@ and @Int#@ registers.
+-- | Scan unsigned decimal/exponential into @(# consumed, mant, exp10, tr #)@.
 scanNumber# :: Addr# -> Int# -> (# Int#, Word64#, Int#, Int# #)
 scanNumber# addr# len#
     | isTrue# (len# <=# 0#) || not (isDigitByte (peekByte addr# 0#)) =
@@ -295,13 +279,17 @@ scanNumber# addr# len#
                         else acc#
              in scanExpDigits (j# +# 1#) acc'# neg# mant# exp10# trunc#
         | otherwise =
-            (# j#, mant#, if isTrue# (neg# /=# 0#) then exp10# -# acc# else exp10# +# acc#, trunc# #)
+            (#
+                j#
+                , mant#
+                , if isTrue# (neg# /=# 0#) then exp10# -# acc# else exp10# +# acc#
+                , trunc#
+            #)
       where
         d = peekByte addr# j# - asciiZero
 {-# INLINE scanNumber# #-}
 
-----------------------------------------------------------------
--- Multi-stage conversion dispatch
+-- * Multi-stage conversion dispatch
 
 convertDouble :: Addr# -> Int# -> Word64 -> Int -> Bool -> Double
 convertDouble addr# n# !mant !exp10 !truncated
@@ -328,8 +316,7 @@ bracketDouble addr# n# !mant !exp10
     !hiBits = eiselLemireDoubleBits (mant + 1) exp10
 {-# NOINLINE bracketDouble #-}
 
-----------------------------------------------------------------
--- Stage 2: Clinger (1990) hardware FP fast path
+-- * Stage 2: Clinger (1990) hardware FP fast path
 
 clingerDouble :: Word64 -> Int -> Double
 clingerDouble !mant !exp10
@@ -365,16 +352,15 @@ pow10Double e = case e of
     _ -> 1e22
 {-# INLINE pow10Double #-}
 
-----------------------------------------------------------------
--- Stage 3: Eisel-Lemire (2020) + Mushtak-Lemire (2022)
+-- * Stage 3: Eisel-Lemire (2020) + Mushtak-Lemire (2022)
 
 lookupPow5Host :: Int -> (# Word64, Word64 #)
+#ifdef WORDS_BIGENDIAN
 lookupPow5Host !q =
     let !(# hi0, lo0 #) = lookupPow5LE q
-#ifdef WORDS_BIGENDIAN
      in (# byteSwap64 hi0, byteSwap64 lo0 #)
 #else
-     in (# hi0, lo0 #)
+lookupPow5Host !q = lookupPow5LE q
 #endif
 {-# INLINE lookupPow5Host #-}
 
@@ -392,7 +378,7 @@ computeProduct !wNorm !q =
             else (# upper0, lower0 #)
 {-# INLINE computeProduct #-}
 
--- | Apply round-to-nearest-even to a shifted significand with round bit in bit 0.
+-- | Round-to-nearest-even on shifted significand with round bit in bit 0.
 roundEvenMantissa :: Word64 -> Word64 -> Int -> Int -> Word64
 roundEvenMantissa !upper !lower !shiftAmt !q =
     let !mant0 = upper `unsafeShiftR` shiftAmt
@@ -442,7 +428,8 @@ roundSubnormalDouble !upper !subShift
 roundNormalDouble :: Word64 -> Word64 -> Int -> Int -> Int -> Word64
 roundNormalDouble !upper !lower !p2 !shiftAmt !q
     | p2' >= 2047 = doubleInfBits
-    | otherwise = (fromIntegral p2' `unsafeShiftL` 52) .|. (mant' .&. doubleMantissaMask)
+    | otherwise =
+        (fromIntegral p2' `unsafeShiftL` 52) .|. (mant' .&. doubleMantissaMask)
   where
     !mant1 = roundEvenMantissa upper lower shiftAmt q
     !(# p2', mant' #)
@@ -474,12 +461,9 @@ mul64x64 a b =
 #endif
 {-# INLINE mul64x64 #-}
 
-----------------------------------------------------------------
--- Stage 4 exact scanner (>19-digit boundary inputs)
+-- * Stage 4 exact scanner (>19-digit boundary inputs)
 
--- | Re-scan an already-validated @[addr#, addr# + len#)@ slice into an exact
--- @(mantissa :: Integer, exp10 :: Int)@ pair, capping significant digits at
--- @maxDig@ and collapsing any non-zero trailing digits into a sticky @1@.
+-- | Re-scan validated slice into exact @(mantissa, exp10)@ with sticky bit.
 scanExactInteger :: Int -> Addr# -> Int# -> (Integer, Int)
 scanExactInteger !maxDig addr# len# =
     exactSkipLead maxDig addr# len# 0#
@@ -524,7 +508,8 @@ exactIntDigits !maxDig addr# len# i# !acc !ndig !exp10 !sticky
 exactDot ::
     Int -> Addr# -> Int# -> Int# -> Integer -> Int -> Int -> Bool -> (Integer, Int)
 exactDot !maxDig addr# len# i# !acc !ndig !exp10 !sticky
-    | not (hasFractionalPart addr# len# i#) = exactFinish addr# len# i# acc exp10 sticky
+    | not (hasFractionalPart addr# len# i#) =
+        exactFinish addr# len# i# acc exp10 sticky
     | ndig == 0 = exactSkipFracZeros maxDig addr# len# (i# +# 1#) exp10
     | otherwise = exactFracDigits maxDig addr# len# (i# +# 1#) acc ndig exp10 sticky
 

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Pre-push gate:
+#   1. Full presubmit (format, hlint, comment lint, cabal coherence, build/test,
+#      should-fail checks, README checks, and flag-combo builds).
+#   2. Post-publish Stackage-style resolution check (`--enable-tests`) for any
+#      pending packages whose local version is ahead of Hackage.
+# Enable via: git config core.hooksPath .githooks
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+./scripts/presubmit.sh
+
+if command -v cabal >/dev/null 2>&1; then
+    SKIP_BUILD=1 ./scripts/release.sh --if-pending
+fi

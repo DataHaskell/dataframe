@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Pre-commit gate: fast (<0.2s, offline) cabal coherence check.
+# Enable via: git config core.hooksPath .githooks
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+./scripts/check-cabal.sh

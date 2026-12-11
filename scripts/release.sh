@@ -7,22 +7,30 @@
 # final step prints the exact `cabal upload --publish` commands in dependency
 # order for you to run.
 #
-# The decisive check is step 6: it resolves the *post-publish world* — the
-# packages being released come from freshly built sdists, everything else comes
-# from the real Hackage index. This is what catches the class of failure that
-# took down dataframe-2.1.0.2 (a satellite's bound excluded a sibling that the
-# meta required), which a plain `cabal build all` over the local tree cannot
-# see, because locally every package resolves to its in-repo version.
+# Key gates (hardened against Stackage/Hackage release failures):
+#   2a. Inter-package version-bound consistency across all local .cabal files.
+#   2b. Static reexported-modules verification (catches stale re-exports like
+#       removed modules before sdist/upload).
+#   3.  Clean local build + full test suite.
+#   4/5. `cabal check` + `cabal sdist` for every release-set package.
+#   6a. Post-publish Stackage-style resolution simulation (`--dry-run --enable-tests`)
+#       combining freshly unpacked release-set sdists with ALL other Hackage-
+#       published dataframe-* packages (catches lagging siblings whose Hackage
+#       bounds would break against the new release).
+#   6b. Post-publish sdist build (`cabal build --enable-tests` on unpacked sdists,
+#       unless SKIP_BUILD=1) — catches missing extra-source-files, broken
+#       reexported-modules, and test-suite compilation errors in the actual tarballs.
 #
 # Usage:
 #   scripts/release.sh                                   # report pending packages, then stop
+#   scripts/release.sh --pending                         # verify all pending packages
 #   scripts/release.sh dataframe-operations dataframe    # verify exactly this set
 #   PROJECT=cabal.project scripts/release.sh <pkgs...>   # build/test against a different project
 #   SKIP_BUILD=1 scripts/release.sh <pkgs...>            # skip the slow build+test
 #
 # Env:
-#   PROJECT     cabal project file for build/test/sdist  (default: cabal.project.ci)
-#   SKIP_BUILD  if set, skip `cabal build all` / `cabal test all`
+#   PROJECT     cabal project file for local build/test  (default: cabal.project.ci)
+#   SKIP_BUILD  if set, skip local build/test and sdist build (still runs solver + static checks)
 
 set -euo pipefail
 
@@ -44,7 +52,7 @@ CABALS=( "$ROOT/dataframe.cabal" "$ROOT"/dataframe-*/dataframe-*.cabal )
 # bash 3.2 (macOS) mishandles heredocs nested inside $(...), so the Python
 # helpers are written to files up front and invoked by path.
 cat > "$WORK/inventory.py" <<'PY'
-# For each cabal path arg, print: name<TAB>ver<TAB>path<TAB>ahead<TAB>onhackage
+# For each cabal path arg, print: name<TAB>ver<TAB>path<TAB>ahead<TAB>onhackage<TAB>haslib
 import json, re, sys, urllib.request, urllib.error
 
 def field(path, key):
@@ -53,6 +61,13 @@ def field(path, key):
             m = re.match(rf'^\s*{key}\s*:\s*(\S+)', line, re.I)
             if m: return m.group(1).strip()
     return None
+
+def has_public_lib(path):
+    with open(path) as f:
+        for line in f:
+            if re.match(r'^library\s*$', line):
+                return True
+    return False
 
 def published(name):
     url = f"https://hackage.haskell.org/package/{name}/preferred"
@@ -69,7 +84,8 @@ for path in sys.argv[1:]:
     name, ver = field(path, "name"), field(path, "version")
     if not name or not ver: continue
     vers, exists = published(name)
-    print(f"{name}\t{ver}\t{path}\t{'yes' if ver not in vers else 'no'}\t{'yes' if exists else 'no'}")
+    publib = 'yes' if has_public_lib(path) else 'no'
+    print(f"{name}\t{ver}\t{path}\t{'yes' if ver not in vers else 'no'}\t{'yes' if exists else 'no'}\t{publib}")
 PY
 
 cat > "$WORK/bounds.py" <<'PY'
@@ -111,16 +127,79 @@ if bad:
 print("  all inter-package bounds admit the local sibling versions")
 PY
 
+cat > "$WORK/reexports.py" <<'PY'
+# Assert every reexported-modules entry in every public library is actually
+# exported by one of its declared build-depends siblings.
+import re, sys
+
+exposed_by = {}
+for path in sys.argv[1:]:
+    text = open(path).read()
+    m_name = re.search(r'^\s*name\s*:\s*(\S+)', text, re.M | re.I)
+    if not m_name: continue
+    pkg = m_name.group(1)
+    stanzas = re.split(r'(?m)^(?=(?:library|foreign-library|executable|test-suite|benchmark|common|flag)\b)', text)
+    for st in stanzas:
+        first = st.splitlines()[0].strip() if st.splitlines() else ""
+        if first == "library":
+            m = re.search(r'exposed-modules:(.*?)(?:\n\s+[a-z-]+:|\n\s+if\b|\Z)', st, re.S)
+            if m:
+                mods = set(re.findall(r'[A-Z][A-Za-z0-9_.]*', m.group(1)))
+                exposed_by[pkg] = exposed_by.get(pkg, set()) | mods
+
+bad = []
+for path in sys.argv[1:]:
+    text = open(path).read()
+    m_name = re.search(r'^\s*name\s*:\s*(\S+)', text, re.M | re.I)
+    if not m_name: continue
+    pkg = m_name.group(1)
+    stanzas = re.split(r'(?m)^(?=(?:library|foreign-library|executable|test-suite|benchmark|common|flag)\b)', text)
+    for st in stanzas:
+        first = st.splitlines()[0].strip() if st.splitlines() else ""
+        if first != "library": continue
+        deps = set(re.findall(r'\b(dataframe(?:-[a-z0-9-]+)?)\b', st))
+        avail = set(exposed_by.get(pkg, set()))
+        for d in deps:
+            avail |= exposed_by.get(d, set())
+        for m in re.finditer(r'reexported-modules:(.*?)(?:\n\s+[a-z-]+:|\n\s+if\b|\Z)', st, re.S):
+            for mod in re.findall(r'[A-Z][A-Za-z0-9_.]*', m.group(1)):
+                if mod not in avail:
+                    bad.append(f"  {pkg}: reexported-module '{mod}' is not exported by any dependency")
+if bad:
+    print("Broken reexported-modules:"); print("\n".join(bad)); sys.exit(1)
+print("  all reexported-modules resolve to exposed modules in dependencies")
+PY
+
 cat > "$WORK/probedeps.py" <<'PY'
-# Read RELEASE_SET (name<TAB>ver<TAB>path lines) on stdin; print probe deps.
+# Build a Stackage-style dependency list for probe.cabal:
+#   - Every package in RELEASE_SET (with a public library) pinned to == ver.
+#   - Every OTHER Hackage-published dataframe-* package (with a public library,
+#     excluding optional non-Stackage bindings like dataframe-hasktorch)
+#     included unpinned so the solver verifies the whole family coexists.
 import sys
-lines = [l for l in sys.stdin.read().splitlines() if l.strip()]
-names = [l.split("\t")[0] for l in lines]
-vers = {l.split("\t")[0]: l.split("\t")[1] for l in lines}
-if "dataframe" in names:
-    print(f"dataframe == {vers['dataframe']}")
-else:
-    print(", ".join(f"{n} == {vers[n]}" for n in names))
+
+inv_lines = [l for l in open(sys.argv[1]).read().splitlines() if l.strip()]
+rel_lines = [l for l in sys.stdin.read().splitlines() if l.strip()]
+
+rel_vers = {}
+for l in rel_lines:
+    n, v, _ = l.split("\t")
+    rel_vers[n] = v
+
+# Packages with external non-Hackage/C-only deps excluded from the Stackage probe.
+EXCLUDE_FROM_PROBE = {"dataframe-hasktorch"}
+
+deps = []
+for l in inv_lines:
+    n, v, _p, _ahead, onhackage, haslib = l.split("\t")
+    if haslib != "yes" or n in EXCLUDE_FROM_PROBE:
+        continue
+    if n in rel_vers:
+        deps.append(f"{n} == {rel_vers[n]}")
+    elif onhackage == "yes":
+        deps.append(n)
+
+print(", ".join(deps))
 PY
 
 cat > "$WORK/topo.py" <<'PY'
@@ -149,37 +228,55 @@ PY
 
 # ---------------------------------------------------------------------------
 # 1. Determine the release set.
-#    No args  -> print pending packages (local version ahead of Hackage), stop.
-#    Args     -> release exactly those packages.
+#    No args   -> print pending packages (local version ahead of Hackage), stop.
+#    --pending -> release every package whose local version is ahead of Hackage.
+#    Args      -> release exactly those packages.
 # ---------------------------------------------------------------------------
 note "1. Determining release set"
 INVENTORY="$(python3 "$WORK/inventory.py" "${CABALS[@]}")"
+printf '%s\n' "$INVENTORY" > "$WORK/inventory.tsv"
 
 if [ "$#" -eq 0 ]; then
     printf '\nNo release set given. Pending packages (local version ahead of Hackage):\n\n'
     echo "$INVENTORY" | awk -F'\t' '$4=="yes" && $5=="yes"{printf "    %-26s %s   (update to published package)\n",$1,$2}'
     echo "$INVENTORY" | awk -F'\t' '$4=="yes" && $5=="no" {printf "    %-26s %s   (NEVER published — first upload)\n",$1,$2}'
-    printf '\nRe-run with the explicit set you intend to release, e.g.:\n'
+    printf '\nRe-run with --pending or the explicit set you intend to release, e.g.:\n'
+    printf '    scripts/release.sh --pending\n'
     printf '    scripts/release.sh dataframe-operations dataframe-parquet dataframe-th dataframe\n\n'
     exit 0
 fi
 
 RELEASE_SET=""
-for want in "$@"; do
-    line="$(echo "$INVENTORY" | awk -F'\t' -v n="$want" '$1==n{print $1"\t"$2"\t"$3}')"
-    [ -n "$line" ] || die "unknown package '$want' (not a local dataframe package)"
-    RELEASE_SET="${RELEASE_SET}${line}
+if [ "$#" -eq 1 ] && [ "$1" = "--pending" ]; then
+    RELEASE_SET="$(echo "$INVENTORY" | awk -F'\t' '$4=="yes"{print $1"\t"$2"\t"$3}')"
+    [ -n "$RELEASE_SET" ] || die "no pending packages (all local versions are already on Hackage)"
+elif [ "$#" -eq 1 ] && [ "$1" = "--if-pending" ]; then
+    RELEASE_SET="$(echo "$INVENTORY" | awk -F'\t' '$4=="yes"{print $1"\t"$2"\t"$3}')"
+    if [ -z "$RELEASE_SET" ]; then
+        ok "no pending packages ahead of Hackage; skipping post-publish resolution check"
+        exit 0
+    fi
+else
+    for want in "$@"; do
+        line="$(echo "$INVENTORY" | awk -F'\t' -v n="$want" '$1==n{print $1"\t"$2"\t"$3}')"
+        [ -n "$line" ] || die "unknown package '$want' (not a local dataframe package)"
+        RELEASE_SET="${RELEASE_SET}${line}
 "
-done
+    done
+fi
 RELEASE_SET="$(printf '%s' "$RELEASE_SET" | sed '/^[[:space:]]*$/d')"
 echo "$RELEASE_SET" | while IFS=$'\t' read -r n v _; do printf '    release: %-26s %s\n' "$n" "$v"; done
 
 # ---------------------------------------------------------------------------
-# 2. Bound invariants (fast, runs before anything slow).
+# 2. Static invariants (fast, runs before anything slow).
 # ---------------------------------------------------------------------------
-note "2. Checking inter-package version-bound consistency"
+note "2a. Checking inter-package version-bound consistency"
 python3 "$WORK/bounds.py" "${CABALS[@]}" || die "bound invariants violated (see above)"
 ok "bound invariants hold"
+
+note "2b. Checking reexported-modules across public libraries"
+python3 "$WORK/reexports.py" "${CABALS[@]}" || die "reexported-modules check failed (see above)"
+ok "reexported-modules valid"
 
 # ---------------------------------------------------------------------------
 # 3. Clean build + full test suite (proves the new local set compiles & is green).
@@ -194,40 +291,56 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 4. cabal check + 5. sdist for each release-set package.
+# 4/5. cabal check + sdist for each release-set package.
 # ---------------------------------------------------------------------------
 note "4/5. cabal check + sdist for each release-set package"
 SDIST_DIR="$WORK/sdist"
 mkdir -p "$SDIST_DIR"
-# One `sdist all` avoids the meta's lib/exe target ambiguity; then assert each
-# release-set tarball is present (missing => PROJECT doesn't list that package).
-cabal sdist all --project-file="$PROJECT" --output-directory "$SDIST_DIR" >/dev/null 2>&1 \
-    || die "cabal sdist all failed"
+SDIST_TARGETS=()
 while IFS=$'\t' read -r name ver path; do
     [ -n "$name" ] || continue
     ( cd "$(dirname "$path")" && cabal check ) || die "cabal check failed for $name"
+    if [ "$name" = "dataframe" ]; then
+        SDIST_TARGETS+=( "." )
+    else
+        SDIST_TARGETS+=( "$name" )
+    fi
+done <<<"$RELEASE_SET"
+
+cabal sdist --project-file=cabal.project --output-directory "$SDIST_DIR" "${SDIST_TARGETS[@]}" >/dev/null 2>&1 \
+    || die "cabal sdist failed"
+
+while IFS=$'\t' read -r name ver _; do
+    [ -n "$name" ] || continue
     [ -f "$SDIST_DIR/${name}-${ver}.tar.gz" ] \
-        || die "sdist ${name}-${ver}.tar.gz not produced — is $name listed in $PROJECT?"
+        || die "sdist ${name}-${ver}.tar.gz not produced — is $name listed in cabal.project?"
     ok "checked + sdist'd $name-$ver"
 done <<<"$RELEASE_SET"
 
 # ---------------------------------------------------------------------------
-# 6. Post-publish resolution simulation. THE gate that catches the 2.1.0.2
-#    failure: release-set packages come from the fresh sdists, everything else
-#    resolves from the live Hackage index.
+# 6. Post-publish Stackage-style resolution & sdist build simulation.
+#    Release-set packages come from the freshly built sdists; every other
+#    published dataframe-* sibling resolves from the live Hackage index.
+#    `--enable-tests` ensures test-suite bounds & compilation are checked too.
 # ---------------------------------------------------------------------------
-note "6. Post-publish resolution simulation (release set local, rest from Hackage)"
+note "6a. Post-publish Stackage-style resolution simulation (with --enable-tests)"
 SIM="$WORK/sim"
 mkdir -p "$SIM/pkgs"
 PKG_LINES=""
+SIM_BUILD_PKGS=()
 while IFS=$'\t' read -r name ver _; do
     [ -n "$name" ] || continue
     tar -xzf "$SDIST_DIR/${name}-${ver}.tar.gz" -C "$SIM/pkgs"
     PKG_LINES="${PKG_LINES}    pkgs/${name}-${ver}/
 "
+    # Skip packages requiring external C/Rust libs during local sdist build
+    case "$name" in
+        dataframe-hasktorch|dataframe-arrow|dataframe-fusion) ;;
+        *) SIM_BUILD_PKGS+=( "${name}:all" ) ;;
+    esac
 done <<<"$RELEASE_SET"
 
-PROBE_DEPS="$(printf '%s\n' "$RELEASE_SET" | python3 "$WORK/probedeps.py")"
+PROBE_DEPS="$(printf '%s\n' "$RELEASE_SET" | python3 "$WORK/probedeps.py" "$WORK/inventory.tsv")"
 cat > "$SIM/probe.cabal" <<EOF
 cabal-version: 3.0
 name: probe
@@ -242,11 +355,20 @@ packages: .
 $PKG_LINES
 EOF
 
-( cd "$SIM" && cabal build --dry-run probe 2>&1 ) | tee "$SIM/plan.txt" | grep -E "dataframe|Error|Could not" || true
-if grep -qiE "could not resolve|Error:" "$SIM/plan.txt"; then
-    die "post-publish resolution FAILED — publishing this set would break 'cabal install'"
+( cd "$SIM" && cabal build --dry-run --enable-tests all 2>&1 ) | tee "$SIM/plan.txt" | grep -E "dataframe|Error|Could not" || true
+if grep -qiE "could not resolve|Error:|rejecting:" "$SIM/plan.txt"; then
+    die "post-publish resolution FAILED — publishing this set would break Hackage/Stackage"
 fi
-ok "post-publish world resolves cleanly"
+ok "post-publish world resolves cleanly (including all published siblings & tests)"
+
+if [ -n "${SKIP_BUILD:-}" ]; then
+    note "6b. Unpacked sdist build + test compile  (SKIPPED via SKIP_BUILD)"
+elif [ "${#SIM_BUILD_PKGS[@]}" -gt 0 ]; then
+    note "6b. Building unpacked release sdists + test suites against post-publish plan"
+    ( cd "$SIM" && cabal build --enable-tests "${SIM_BUILD_PKGS[@]}" 2>&1 ) | tail -10 \
+        || die "unpacked sdist build/test compilation FAILED"
+    ok "all unpacked release sdists + test suites compile cleanly"
+fi
 
 # ---------------------------------------------------------------------------
 # 7. Topological upload order + commands. STOP here (no upload).

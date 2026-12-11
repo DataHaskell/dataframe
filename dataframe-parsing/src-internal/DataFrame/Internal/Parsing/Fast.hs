@@ -54,7 +54,7 @@ parseIntFieldSlice bs start end =
         (# _, n #) -> Just (I# n)
 {-# INLINE parseIntFieldSlice #-}
 
--- | Strip-tolerant @Double@ parse of a whole field (IEEE 754 round-to-nearest-even).
+-- | Strip-tolerant IEEE 754 round-to-nearest-even @Double@ field parser.
 parseDoubleField :: BS.ByteString -> Maybe Double
 parseDoubleField bs = parseDoubleFieldSlice bs 0 (BS.length bs)
 {-# INLINE parseDoubleField #-}

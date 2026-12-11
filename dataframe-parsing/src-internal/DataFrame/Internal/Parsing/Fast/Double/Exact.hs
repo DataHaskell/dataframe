@@ -1,12 +1,6 @@
 {-# LANGUAGE BangPatterns #-}
 
--- | Stage 4 exact arbitrary-precision fallback for decimal-to-IEEE-754
--- 'Double' conversion. Invoked only when an input has more than 19 significant
--- digits and sits on a rounding boundary that the 128-bit fast path cannot
--- disambiguate.
---
--- Uses direct 'Integer' bit-shifts and a single 'quotRem' (avoiding
--- 'Data.Ratio' and its 'gcd' overhead).
+-- | Exact arbitrary-precision fallback for IEEE 754 binary64 conversion.
 module DataFrame.Internal.Parsing.Fast.Double.Exact (
     exactDoubleBits,
     doubleMaxExactDigits,
@@ -15,7 +9,7 @@ module DataFrame.Internal.Parsing.Fast.Double.Exact (
 import Data.Bits (Bits (..), countLeadingZeros)
 import Data.Word (Word64)
 
--- | Maximum significant decimal digits needed for exact IEEE 754 binary64 rounding.
+-- | Max significant decimal digits needed for exact binary64 rounding.
 doubleMaxExactDigits :: Int
 doubleMaxExactDigits = 768
 
@@ -56,7 +50,7 @@ initialShift !num !den !q =
     let !e0 = q + integerBitLength num - integerBitLength den
      in max (e0 - (fmtPrecision - 1)) fmtMinSubnormalExp
 
--- | Compute @(sig, rem, den')@ such that @(num / den) * 2^(q - k) = sig + rem / den'@.
+-- | Compute @(sig, rem, den')@ for @(num / den) * 2^(q - k)@.
 divideAtShift :: Integer -> Integer -> Int -> Int -> (Integer, Integer, Integer)
 divideAtShift !num !den !q !k
     | s >= 0 = let !(sig, r) = (num `unsafeShiftL` s) `quotRem` den in (sig, r, den)
@@ -67,7 +61,7 @@ divideAtShift !num !den !q !k
   where
     !s = q - k
 
--- | Adjust shift @k@ by at most 1 so @sig@ has the exact target significand width.
+-- | Adjust shift @k@ by at most 1 so @sig@ has exact significand width.
 alignSignificand ::
     Integer -> Integer -> Int -> Int -> (Int, Integer, Integer, Integer)
 alignSignificand !num !den !q !k
@@ -99,7 +93,8 @@ carrySignificand !k !sig
 packIEEEBits :: Int -> Integer -> Word64
 packIEEEBits !k !sig
     | sig < minNormalSig = fromInteger sig
-    | biasedExp >= fmtMaxBiasedExp = fromIntegral fmtMaxBiasedExp `unsafeShiftL` fracBits
+    | biasedExp >= fmtMaxBiasedExp =
+        fromIntegral fmtMaxBiasedExp `unsafeShiftL` fracBits
     | otherwise =
         (fromIntegral biasedExp `unsafeShiftL` fracBits)
             .|. (fromInteger sig .&. mantMask)

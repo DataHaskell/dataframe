@@ -181,18 +181,19 @@ exactReferenceDouble bs =
 
     parseExp intPart fracPart r = case r of
         "" -> Just (toDouble intPart fracPart 0)
-        c : r1 | c == 'e' || c == 'E' ->
-            let (eneg, r2) = case r1 of
-                    '-' : xs -> (True, xs)
-                    '+' : xs -> (False, xs)
-                    _ -> (False, r1)
-                (expDigits, r3) = span isDigit r2
-             in if null expDigits || not (null r3)
-                    then Nothing
-                    else
-                        let eVal = clampExp (read expDigits :: Integer)
-                            eSigned = if eneg then negate eVal else eVal
-                         in Just (toDouble intPart fracPart eSigned)
+        c : r1
+            | c == 'e' || c == 'E' ->
+                let (eneg, r2) = case r1 of
+                        '-' : xs -> (True, xs)
+                        '+' : xs -> (False, xs)
+                        _ -> (False, r1)
+                    (expDigits, r3) = span isDigit r2
+                 in if null expDigits || not (null r3)
+                        then Nothing
+                        else
+                            let eVal = clampExp (read expDigits :: Integer)
+                                eSigned = if eneg then negate eVal else eVal
+                             in Just (toDouble intPart fracPart eSigned)
         _ -> Nothing
 
     clampExp :: Integer -> Int
@@ -208,7 +209,7 @@ exactReferenceDouble bs =
                 _ ->
                     let mant = read digits :: Integer
                         q = e - length fracPart
-                        -- Bound exponent before computing 10^|q| to avoid huge Integers.
+                        -- Bound exponent before computing 10^|q|.
                         approxLog10 = length digits - 1 + q
                      in if approxLog10 > 310
                             then 1 / 0

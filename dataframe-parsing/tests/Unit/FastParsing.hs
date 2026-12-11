@@ -111,7 +111,7 @@ pinnedDoubles =
     , ("1_000", Nothing)
     , ("Infinity", Nothing)
     , ("NaN", Nothing)
-    , -- Exact IEEE 754 round-to-nearest-even cases (Clinger, Eisel-Lemire, Stage 4)
+    , -- Exact IEEE 754 round-to-nearest-even cases.
       ("2.2250738585072011e-308", Just 2.225073858507201e-308)
     , ("5e-324", Just 5e-324)
     , ("2.2250738585072014e-308", Just 2.2250738585072014e-308)

@@ -65,3 +65,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: One-line, 80-column comments
         run: ./scripts/lint-comments.sh
+
+  check-cabal:
+    name: Cabal coherence (bounds & re-exports)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify inter-package bounds, reexported-modules, and upload list
+        run: ./scripts/check-cabal.sh

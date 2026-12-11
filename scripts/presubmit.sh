@@ -10,6 +10,7 @@ cd "$(dirname "$0")/.."
 ./scripts/format.sh
 ./scripts/lint.sh
 ./scripts/lint-comments.sh
+./scripts/check-cabal.sh
 
 # Default cabal.project lists every satellite (dataframe-core, dataframe-parsing,
 # dataframe-operations, dataframe-csv, dataframe-json, dataframe-parquet,
