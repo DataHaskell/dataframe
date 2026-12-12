@@ -56,7 +56,7 @@ import Type.Reflection (
  )
 
 import Data.Equality.Analysis (Analysis (..))
-import Data.Equality.Extraction (CostFunction, extractBest)
+import Data.Equality.Extraction (CostFunction, costOnly, extractBest)
 import Data.Equality.Graph (
     ClassId,
     EClass (..),
@@ -473,6 +473,7 @@ saturateBounded maxIters nodeCap sched rewrites = go 0 IM.empty
         ]
     extractQuery (rw :| _) = extractQuery rw
     extractQuery (lhs := _) = compileToQuery lhs
+    extractQuery (lhs :=> _) = compileToQuery lhs
     go !iter !stats
         | iter >= maxIters = pure ()
         | otherwise = do
@@ -500,18 +501,18 @@ saturateBounded maxIters nodeCap sched rewrites = go 0 IM.empty
         Database ExprF ->
         Int ->
         ( [(Rewrite ExprInfo ExprF, Match, VarsState)]
-        , IM.IntMap (Stat BackoffScheduler)
+        , IM.IntMap (Stat ExprF BackoffScheduler)
         ) ->
         (Int, Rewrite ExprInfo ExprF, ((Query ExprF, Var), VarsState)) ->
         ( [(Rewrite ExprInfo ExprF, Match, VarsState)]
-        , IM.IntMap (Stat BackoffScheduler)
+        , IM.IntMap (Stat ExprF BackoffScheduler)
         )
     stepRule db iter (!acc, !stMap) (rwId, rw, (q, vss)) =
         case IM.lookup rwId stMap of
-            Just s | isBanned @BackoffScheduler iter s -> (acc, stMap)
+            Just s | isBanned @ExprF @BackoffScheduler iter s -> (acc, stMap)
             cur ->
                 let ms = ematch db q
-                    stMap' = updateStats sched iter rwId cur stMap ms
+                    stMap' = updateStats sched iter rwId rw cur stMap ms
                     tagged = [(rw, m, vss) | m <- ms]
                  in (tagged ++ acc, stMap')
     applyMatch ::
@@ -529,6 +530,7 @@ saturateBounded maxIters nodeCap sched rewrites = go 0 IM.empty
         eclass' <- reprPat vss subst rhs
         _ <- merge eclass eclass'
         pure ()
+    applyMatch (_ :=> _, _, _) = pure ()
     reprPat ::
         VarsState -> Subst -> ExprF (Pattern ExprF) -> EGraphM ExprInfo ExprF ClassId
     reprPat vss subst node = do
@@ -542,8 +544,8 @@ saturateBounded maxIters nodeCap sched rewrites = go 0 IM.empty
         resolveChild (NonVariablePattern p) = reprPat vss subst p
 
 -- | Build an extraction cost function from 'ExprCost'.
-buildCostFn :: ExprCost -> CostFunction ExprF Int
-buildCostFn mode = case mode of
+buildCostFn :: ExprCost -> CostFunction anl ExprF Int
+buildCostFn mode = costOnly $ case mode of
     AstSize -> \node -> nodeWeight AstSize node + sum node
     DepthCost -> \node -> 1 + foldr max 0 node
     WeightedOps ws ->

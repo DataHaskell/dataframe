@@ -332,15 +332,19 @@ saturateSREGraph maxIters nodeCap sreg =
     stepRule ::
         Database SRF ->
         Int ->
-        ([(Rewrite SkelInfo SRF, Match, VarsState)], IM.IntMap (Stat BackoffScheduler)) ->
+        ( [(Rewrite SkelInfo SRF, Match, VarsState)]
+        , IM.IntMap (Stat SRF BackoffScheduler)
+        ) ->
         CompiledRule ->
-        ([(Rewrite SkelInfo SRF, Match, VarsState)], IM.IntMap (Stat BackoffScheduler))
+        ( [(Rewrite SkelInfo SRF, Match, VarsState)]
+        , IM.IntMap (Stat SRF BackoffScheduler)
+        )
     stepRule db iter (!acc, !stMap) (rwId, rw, (q, vss)) =
         case IM.lookup rwId stMap of
-            Just s | isBanned @BackoffScheduler iter s -> (acc, stMap)
+            Just s | isBanned @SRF @BackoffScheduler iter s -> (acc, stMap)
             cur ->
                 let ms = take 400 (ematch db q)
-                    stMap' = updateStats sched iter rwId cur stMap ms
+                    stMap' = updateStats sched iter rwId rw cur stMap ms
                     tagged = [(rw, m, vss) | m <- ms]
                  in (tagged ++ acc, stMap')
     applyMatch ::
@@ -358,6 +362,7 @@ saturateSREGraph maxIters nodeCap sreg =
         eclass' <- reprPat vss subst rhs
         _ <- merge eclass eclass'
         pure ()
+    applyMatch (_ :=> _, _, _) = pure ()
     reprPat ::
         VarsState -> Subst -> SRF (Pattern SRF) -> EGraphM SkelInfo SRF ClassId
     reprPat vss subst node = do
@@ -392,6 +397,7 @@ compileRules rws =
   where
     extractQuery (r :| _) = extractQuery r
     extractQuery (lhs := _) = compileToQuery lhs
+    extractQuery (lhs :=> _) = compileToQuery lhs
 
 notZero :: String -> RewriteCondition SkelInfo SRF
 notZero var vss subst egr =
