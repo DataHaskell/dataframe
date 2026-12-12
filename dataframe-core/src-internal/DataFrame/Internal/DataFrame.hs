@@ -86,7 +86,7 @@ import Control.Exception (throw)
 import Data.Function (on)
 import Data.Int (Int16, Int32, Int64, Int8)
 import Data.List (sortBy, (\\))
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Type.Equality (
     TestEquality (testEquality),
     type (:~:) (Refl),
@@ -126,6 +126,7 @@ import DataFrame.Internal.Column (
     takeColumn,
  )
 import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
+import DataFrame.Internal.Column.Merge (concatColumns)
 import DataFrame.Internal.Data.PackedText (packedIndexText)
 import DataFrame.Internal.Expression hiding (App)
 import Text.Printf (printf)
@@ -256,6 +257,45 @@ instance Semigroup DataFrame where
 
 instance Monoid DataFrame where
     mempty = empty
+    mconcat [] = empty
+    mconcat [df] = df
+    mconcat dfs = case filter (\d -> snd (dataframeDimensions d) > 0) dfs of
+        [] -> empty{derivingExpressions = allExprs}
+        [single] -> single{derivingExpressions = allExprs}
+        nonEmpty@(df0 : rest) ->
+            let idx0 = columnIndices df0
+                ncols = M.size idx0
+                homogeneousCol j =
+                    let c0 = columns df0 V.! j
+                     in all (\d -> sameMergeableColumn c0 (columns d V.! j)) rest
+             in if all (\d -> columnIndices d == idx0) rest
+                    && all homogeneousCol [0 .. ncols - 1]
+                    then
+                        let mergedCols =
+                                V.generate ncols $ \j ->
+                                    concatColumns [columns d V.! j | d <- nonEmpty]
+                            totalRows = sum [fst (dataframeDimensions d) | d <- nonEmpty]
+                         in DataFrame
+                                { columns = mergedCols
+                                , columnIndices = idx0
+                                , dataframeDimensions = (totalRows, ncols)
+                                , derivingExpressions = allExprs
+                                }
+                    else foldr (<>) empty dfs
+      where
+        allExprs = M.unions (map derivingExpressions dfs)
+
+sameMergeableColumn :: Column -> Column -> Bool
+sameMergeableColumn (UnboxedColumn _ (_ :: VU.Vector a)) (UnboxedColumn _ (_ :: VU.Vector b)) =
+    isJust (testEquality (typeRep @a) (typeRep @b))
+sameMergeableColumn (BoxedColumn _ (_ :: V.Vector a)) (BoxedColumn _ (_ :: V.Vector b)) =
+    isJust (testEquality (typeRep @a) (typeRep @b))
+sameMergeableColumn (PackedText _ _) (PackedText _ _) = True
+sameMergeableColumn (PackedText _ _) (BoxedColumn _ (_ :: V.Vector b)) =
+    isJust (testEquality (typeRep @T.Text) (typeRep @b))
+sameMergeableColumn (BoxedColumn _ (_ :: V.Vector a)) (PackedText _ _) =
+    isJust (testEquality (typeRep @a) (typeRep @T.Text))
+sameMergeableColumn _ _ = False
 
 -- | Merge dataframes horizontally, combining colliding columns with 'These'.
 (|||) :: DataFrame -> DataFrame -> DataFrame

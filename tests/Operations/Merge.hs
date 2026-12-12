@@ -152,6 +152,48 @@ mergeHorizontalCollidingColumns =
                 (dfSide1 ||| dfOther)
             )
 
+mergeMconcatHomogeneous :: Test
+mergeMconcatHomogeneous =
+    TestCase
+        ( assertEqual
+            "mconcat merges homogeneous frames with interspersed empty"
+            ( D.fromColumns
+                [ "A" =: [1 :: Int, 2, 3, 1, 2]
+                , "B" =: ['a', 'b', 'c', 'a', 'b']
+                ]
+            )
+            (mconcat [D.empty, df1, D.empty, df2, df1, D.empty])
+        )
+
+mergeMconcatHeterogeneous :: Test
+mergeMconcatHeterogeneous =
+    TestCase $ do
+        let dfIntA = D.fromColumns ["A" =: [1 :: Int, 2]]
+            dfTextA = D.fromColumns ["A" =: ["x" :: String, "y"]]
+        assertEqual
+            "mconcat falls back for disjoint schemas"
+            (dfOnlyA <> dfOnlyB)
+            (mconcat [dfOnlyA, dfOnlyB])
+        assertEqual
+            "mconcat falls back for different column types"
+            (dfIntA <> dfTextA)
+            (mconcat [dfIntA, dfTextA])
+
+mergeMconcatOptional :: Test
+mergeMconcatOptional =
+    TestCase $ do
+        let nonNull = D.fromColumns ["A" =: ([1, 2] :: [Int])]
+            allJust = D.fromColumns ["A" =: ([Just 3, Just 4] :: [Maybe Int])]
+            allNull = D.fromColumns ["A" =: ([Nothing, Nothing] :: [Maybe Int])]
+            zeroOpt = D.fromColumns ["A" =: ([] :: [Maybe Int])]
+            check label dfs =
+                assertEqual label (foldr (<>) D.empty dfs) (mconcat dfs)
+        check "nonNull + allJust" [nonNull, allJust]
+        check "allJust + nonNull" [allJust, nonNull]
+        check "allNull + nonNull" [allNull, nonNull]
+        check "0-row optional + nonNull" [zeroOpt, nonNull]
+        check "nonNull + 0-row optional" [nonNull, zeroOpt]
+
 tests :: [Test]
 tests =
     [ TestLabel "mergeVerticalWAI" mergeVerticalWAI
@@ -165,4 +207,7 @@ tests =
     , TestLabel
         "mergeVerticalDifferentTypesSameColumnName"
         mergeVerticalDifferentTypesSameColumnName
+    , TestLabel "mergeMconcatHomogeneous" mergeMconcatHomogeneous
+    , TestLabel "mergeMconcatHeterogeneous" mergeMconcatHeterogeneous
+    , TestLabel "mergeMconcatOptional" mergeMconcatOptional
     ]
