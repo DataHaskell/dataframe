@@ -127,8 +127,10 @@ import DataFrame.Internal.Column (
  )
 import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
 import DataFrame.Internal.Column.Merge (concatColumns)
+import DataFrame.Internal.Control.Concurrent (parThreshold)
 import DataFrame.Internal.Data.PackedText (packedIndexText)
 import DataFrame.Internal.Expression hiding (App)
+import GHC.Conc (par, pseq)
 import Text.Printf (printf)
 import Type.Reflection (
     SomeTypeRep (..),
@@ -260,8 +262,8 @@ instance Monoid DataFrame where
     mconcat [] = empty
     mconcat [df] = df
     mconcat dfs = case filter (\d -> snd (dataframeDimensions d) > 0) dfs of
-        [] -> empty{derivingExpressions = allExprs}
-        [single] -> single{derivingExpressions = allExprs}
+        [] -> allExprs `seq` empty{derivingExpressions = allExprs}
+        [single] -> allExprs `seq` single{derivingExpressions = allExprs}
         nonEmpty@(df0 : rest) ->
             let idx0 = columnIndices df0
                 ncols = M.size idx0
@@ -271,19 +273,42 @@ instance Monoid DataFrame where
              in if all (\d -> columnIndices d == idx0) rest
                     && all homogeneousCol [0 .. ncols - 1]
                     then
-                        let mergedCols =
-                                V.generate ncols $ \j ->
-                                    concatColumns [columns d V.! j | d <- nonEmpty]
-                            totalRows = sum [fst (dataframeDimensions d) | d <- nonEmpty]
-                         in DataFrame
-                                { columns = mergedCols
-                                , columnIndices = idx0
-                                , dataframeDimensions = (totalRows, ncols)
-                                , derivingExpressions = allExprs
-                                }
+                        let totalRows = sum [fst (dataframeDimensions d) | d <- nonEmpty]
+                            mergeCol j = concatColumns [columns d V.! j | d <- nonEmpty]
+                            mergedCols
+                                | ncols > 1 && totalRows * ncols >= parThreshold =
+                                    V.fromList (parMapCols mergeCol [0 .. ncols - 1])
+                                | otherwise = V.generate ncols mergeCol
+                         in totalRows `seq`
+                                mergedCols `seq`
+                                    allExprs `seq`
+                                        DataFrame
+                                            { columns = mergedCols
+                                            , columnIndices = idx0
+                                            , dataframeDimensions = (totalRows, ncols)
+                                            , derivingExpressions = allExprs
+                                            }
                     else foldr (<>) empty dfs
       where
         allExprs = M.unions (map derivingExpressions dfs)
+
+parMapCols :: (a -> Column) -> [a] -> [Column]
+parMapCols f xs =
+    let ys = spawn xs
+     in foldr pseq ys ys
+  where
+    forceMaybe Nothing = ()
+    forceMaybe (Just bm) = bm `pseq` ()
+    forceSpine (UnboxedColumn mb v) = forceMaybe mb `pseq` v `pseq` ()
+    forceSpine (BoxedColumn mb v) = forceMaybe mb `pseq` v `pseq` ()
+    forceSpine (PackedText mb p) = forceMaybe mb `pseq` p `pseq` ()
+    forceSpine (MergedColumn l r) = forceSpine l `pseq` forceSpine r
+    forceCol c = forceSpine c `pseq` c
+    spawn [] = []
+    spawn (x : rest) =
+        let y = forceCol (f x)
+            ys = spawn rest
+         in y `par` (ys `pseq` (y : ys))
 
 sameMergeableColumn :: Column -> Column -> Bool
 sameMergeableColumn (UnboxedColumn _ (_ :: VU.Vector a)) (UnboxedColumn _ (_ :: VU.Vector b)) =
