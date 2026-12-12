@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-arrow-bridge
-version:            1.2.0.0
+version:            1.2.1.0
 synopsis:           Arrow C Data Interface bridge and plan IR for the dataframe ecosystem.
 
 description:
@@ -39,7 +39,11 @@ library
     import:             warnings
     hs-source-dirs:     src
     exposed-modules:    DataFrame.IO.Arrow
+                        DataFrame.IO.Arrow.Internal
                         DataFrame.IR
+    other-modules:      DataFrame.IO.Arrow.Concat
+                        DataFrame.IO.Arrow.Export
+                        DataFrame.IO.Arrow.Import
     -- The expr/pipeline JSON codec lives in its own lightweight package;
     -- re-export it so the Python FFI and Haskell consumers keep importing
     -- @DataFrame.IR.ExprJson@ unchanged.
@@ -50,6 +54,22 @@ library
                         dataframe-core >= 2.8.2 && < 2.9,
                         dataframe-expr-serializer >= 1.5 && < 1.6,
                         dataframe-operations >= 2.8 && < 2.9,
+                        text >= 2.1 && < 3,
+                        vector >= 0.13 && < 0.15
+    default-language:   Haskell2010
+
+test-suite tests
+    import:             warnings
+    type:               exitcode-stdio-1.0
+    main-is:            Main.hs
+    other-modules:      Fixture
+    hs-source-dirs:     tests
+    ghc-options:        -threaded -rtsopts "-with-rtsopts=-N"
+    build-depends:      base >= 4 && < 5,
+                        dataframe-arrow-bridge,
+                        dataframe-core >= 2.8.2 && < 2.9,
+                        HUnit >= 1.6 && < 1.8,
+                        QuickCheck >= 2 && < 3,
                         text >= 2.1 && < 3,
                         vector >= 0.13 && < 0.15
     default-language:   Haskell2010
