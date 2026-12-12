@@ -343,7 +343,7 @@ while IFS=$'\t' read -r name ver _; do
     # Skip packages requiring external C/Rust libs during local sdist build
     case "$name" in
         dataframe-hasktorch|dataframe-arrow|dataframe-fusion) ;;
-        *) SIM_BUILD_PKGS+=( "${name}:all" ) ;;
+        *) SIM_BUILD_PKGS+=( "${name}" ) ;;
     esac
 done <<<"$RELEASE_SET"
 
