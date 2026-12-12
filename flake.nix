@@ -8,10 +8,6 @@
       url = "github:abhinav/pinch";
       flake = false;
     };
-    network-run = {
-      url = "github:kazu-yamamoto/network-run";
-      flake = false;
-    };
     granite = {
       url = "github:mchav/granite";
       flake = false;
@@ -36,7 +32,6 @@
         hsPkgs = pkgs.haskellPackages.extend (
           self: super: {
             haskell-ci = inputs.haskell-ci-flake.packages.${system}.default;
-            network-run = self.callCabal2nix "network-run" inputs.network-run { };
             dataframe-arrow = self.callCabal2nix "dataframe-arrow" ./dataframe-arrow { };
             dataframe-core = self.callCabal2nix "dataframe-core" ./dataframe-core { };
             dataframe-csv = self.callCabal2nix "dataframe-csv" ./dataframe-csv { };
@@ -55,7 +50,7 @@
             };
             dataframe-operations = self.callCabal2nix "dataframe-operations" ./dataframe-operations { };
             dataframe-parquet = self.callCabal2nix "dataframe-parquet" ./dataframe-parquet {
-              pinch = self.callCabal2nix "pinch" inputs.pinch { };
+              pinch-core = self.callCabal2nix "pinch-core" "${inputs.pinch}/pinch-core" { };
             };
             dataframe-parquet-th = self.callCabal2nix "dataframe-parquet-th" ./dataframe-parquet-th { };
             dataframe-parsing = self.callCabal2nix "dataframe-parsing" ./dataframe-parsing { };
