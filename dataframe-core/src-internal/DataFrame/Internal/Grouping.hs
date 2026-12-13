@@ -26,6 +26,7 @@ import Control.Exception (throw)
 import Control.Monad
 import Control.Monad.ST (ST, runST)
 import Data.Bits (unsafeShiftR, (.&.))
+import Data.Int (Int32)
 import Data.Type.Equality (TestEquality (..), type (:~:) (Refl))
 import DataFrame.Errors
 import DataFrame.Internal.Algorithms.Hash
@@ -41,15 +42,21 @@ import DataFrame.Internal.Column.Bitmap (
 import DataFrame.Internal.Column.Conversion (widenToInt)
 import DataFrame.Internal.Column.Encode (dictEncodeColumnUpTo)
 import DataFrame.Internal.Column.Types
-import DataFrame.Internal.Control.Concurrent (
+import DataFrame.Internal.Control.Parallel (
+    capabilities,
     chunksFor,
-    forkJoin,
+    concatUnboxed,
+    parBoundsWith,
+    parChunksWith,
+    parGenerateUnboxedST,
     parThreshold,
+    rwhnfUnit,
     shouldParallelize,
  )
 import DataFrame.Internal.Data.HashTable (htInsert, newHashTable)
 import DataFrame.Internal.Data.PackedText (
     PackedOffsets (..),
+    PackedSel (..),
     PackedTextData (..),
     offCount,
     packedLength,
@@ -57,7 +64,13 @@ import DataFrame.Internal.Data.PackedText (
     selAt,
     sliceEqBytes,
  )
-import DataFrame.Internal.DataFrame (DataFrame (..), GroupedDataFrame (..))
+import DataFrame.Internal.DataFrame (
+    DataFrame (..),
+    DictKeyCodes (..),
+    GroupLookup (..),
+    GroupedDataFrame (..),
+    IntKeyRange (..),
+ )
 import DataFrame.Internal.Grouping.Direct (
     ascendingCodeGroups,
     directGroupThreshold,
@@ -65,11 +78,9 @@ import DataFrame.Internal.Grouping.Direct (
  )
 import qualified DataFrame.Internal.Grouping.Direct as GD
 import DataFrame.Internal.Grouping.Partitioned (
-    parallelAssignGroups,
+    parallelAssignGroupsCols,
     rtgFromVisOffs,
  )
-import DataFrame.Internal.Row.RowHash (computeRowHashesWithIO)
-import System.IO.Unsafe (unsafePerformIO)
 import Type.Reflection (typeRep)
 
 -- | O(k * n) group the dataframe by the given key columns via a hash table.
@@ -109,10 +120,17 @@ tryDirectGroup names df = do
             ([name], [col]) -> tryDictGroup (nRows df) df [name] col
             _ -> Nothing
 
+-- | Specialized unboxed payload of a single direct key, when available.
+data FusedKeyRepr
+    = FKRShift !(VU.Vector Int) !Int
+    | FKRSel32 !(VU.Vector Int32)
+    | FKRGeneric
+
 -- | One key column of a fused multi-key direct grouping.
 data FusedKey = FusedKey
     { fkCode :: Int -> Int
     , fkDomain :: !Int
+    , fkRepr :: !FusedKeyRepr
     }
 
 -- | Classify a key column for the fused multi-key direct path.
@@ -123,19 +141,29 @@ fusedKey col@(UnboxedColumn Nothing (_ :: VU.Vector a))
         let (!mn, !mx) = rangeOf v
             !range = mx - mn + 1
          in if range >= 1 && range <= directGroupThreshold
-                then Just (FusedKey (\i -> VU.unsafeIndex v i - mn) range)
+                then
+                    Just
+                        ( FusedKey
+                            (\i -> VU.unsafeIndex v i - mn)
+                            range
+                            (FKRShift v mn)
+                        )
                 else Nothing
 fusedKey (PackedText Nothing p)
     | Just sel <- ptSel p
     , ptCanonicalSel p =
         let offs = ptOffsets p
             !card = offCount offs - 1
+            repr = case sel of
+                Sel32 s -> FKRSel32 s
+                Sel64 _ -> FKRGeneric
          in if card >= 1 && card <= directGroupThreshold
                 then
                     Just
                         ( FusedKey
                             (\i -> let c = selAt sel i in if c >= card then -1 else c)
                             card
+                            repr
                         )
                 else Nothing
 fusedKey _ = Nothing
@@ -154,32 +182,48 @@ fusedDirectGroup names df keys = do
     domain <- fusedDomain (map fkDomain keys)
     let n = nRows df
         codeAt' = fusedCodeAt keys
-    if GD.useTwoLevel n domain
-        then do
-            -- Wide domains use the radix engine; valueIndices stays deferred.
-            (rtg, offs, reps, nGroups) <-
-                GD.directLayoutLazy codeAt' n domain ascendingCodeGroups
-            Just
-                ( GroupedInternal
-                    df
-                    names
-                    (GD.visFromRowToGroup n nGroups offs rtg)
-                    offs
-                    rtg
-                    reps
-                )
-        else do
-            (offs, reps, counts, ctg, hists, nGroups) <-
-                directLayoutLazy codeAt' n domain ascendingCodeGroups
-            Just
-                ( GroupedInternal
-                    df
-                    names
-                    (visFromCodes codeAt' counts ctg offs hists n domain)
-                    offs
-                    (rtgFromCodes codeAt' ctg n)
-                    reps
-                )
+        fastCode = case keys of
+            [FusedKey _ _ (FKRShift v mn)] -> GD.OffsetIntCode v mn
+            [FusedKey _ _ (FKRSel32 s)] -> GD.DictCode32 s
+            _ -> GD.ComputedCode codeAt'
+    (offs, reps, ctg, nGroups) <-
+        if GD.useTwoLevel n domain
+            then GD.directLayoutLazyFast fastCode codeAt' n domain ascendingCodeGroups
+            else directLayoutLazy codeAt' n domain ascendingCodeGroups
+    let !identity = isIdentityMap ctg
+        mCtg = if identity then Nothing else Just ctg
+        gidFn =
+            if identity
+                then codeAt'
+                else VU.unsafeIndex ctg . codeAt'
+        gl = case keys of
+            [FusedKey _ d (FKRShift v mn)] ->
+                OffsetIntKey (IntKeyRange v mn d) mCtg
+            [FusedKey _ d (FKRSel32 s)] ->
+                DictCodeKey (DictKeyCodes s d) mCtg
+            [FusedKey _ d1 (FKRSel32 s1), FusedKey _ d2 (FKRSel32 s2)] ->
+                DictPairKey (DictKeyCodes s1 d1) (DictKeyCodes s2 d2) mCtg
+            [FusedKey _ d1 (FKRSel32 s1), FusedKey _ d2 (FKRShift v2 mn2)] ->
+                DictAndOffsetIntKey (DictKeyCodes s1 d1) (IntKeyRange v2 mn2 d2) mCtg
+            [FusedKey _ d1 (FKRShift v1 mn1), FusedKey _ d2 (FKRShift v2 mn2)] ->
+                OffsetIntPairKey (IntKeyRange v1 mn1 d1) (IntKeyRange v2 mn2 d2) mCtg
+            _ -> ComputedGroupId gidFn
+        ~vis
+            | GD.useVisTwoLevel n nGroups =
+                GD.visFromGroupAt n nGroups offs gidFn
+            | otherwise =
+                visFromCodes codeAt' ctg offs n nGroups
+        ~rtg = rtgFromCodes codeAt' ctg n
+    Just
+        ( GroupedInternal
+            df
+            names
+            vis
+            offs
+            rtg
+            reps
+            (Just gl)
+        )
 
 -- | Product of the per-key domains, or 'Nothing' past the direct threshold.
 fusedDomain :: [Int] -> Maybe Int
@@ -244,12 +288,9 @@ groupByPar :: [T.Text] -> DataFrame -> GroupedDataFrame
 groupByPar names df =
     let !n = nRows df
         indicesToGroup = keyColIndices names df
-        -- Merged key columns are exotic; hash their eager form.
         selectedCols = map (materializeMerged . (columns df V.!)) indicesToGroup
         !eqRow = eqKeyRow df indicesToGroup
-        (vis, os) = unsafePerformIO $ do
-            hashes <- computeRowHashesWithIO True n selectedCols
-            parallelAssignGroups n hashes eqRow
+        (vis, os) = parallelAssignGroupsCols n selectedCols eqRow
      in -- rowToGroup stays an unforced argument (the module is -XStrict).
         Grouped df names vis os (rtgFromVisOffs n vis os)
 {-# NOINLINE groupByPar #-}
@@ -450,89 +491,96 @@ directRowChunks = chunksFor parThreshold
 directCodeSlices :: Int -> [(Int, Int)]
 directCodeSlices = chunksFor 4096
 
+-- | Packed per-chunk histogram: packed counts/first-rows and validity flag.
+data PackedHist = PackedHist !(VU.Vector Int) !Bool
+
+phOk :: PackedHist -> Bool
+phOk (PackedHist _ ok) = ok
+
+-- | Unpacked per-chunk histogram for frames with >= 2^31 rows.
+data WideHist = WideHist !(VU.Vector Int) !(VU.Vector Int) !Bool
+
+whOk :: WideHist -> Bool
+whOk (WideHist _ _ ok) = ok
+
+-- | Merged counts and first-occurrence rows over one code slice.
+data CodeTotals = CodeTotals !(VU.Vector Int) !(VU.Vector Int)
+
+-- | One row chunk bucketed by group id: group offsets and row indices.
+data GroupBucket = GroupBucket !(VU.Vector Int) !(VU.Vector Int)
+
 -- | The eager phases of the direct counting-sort grouping.
 directLayoutLazy ::
     (Int -> Int) ->
     Int ->
     Int ->
     (VU.Vector Int -> (VU.Vector Int, Int)) ->
-    Maybe
-        ( VU.Vector Int
-        , VU.Vector Int
-        , VU.Vector Int
-        , VU.Vector Int
-        , [VU.Vector Int]
-        , Int
-        )
+    Maybe (VU.Vector Int, VU.Vector Int, VU.Vector Int, Int)
 directLayoutLazy codeAt n card mkGroups
     | n <= 0 || card <= 0 = Nothing
-    | n < packedRowLimit = unsafePerformIO $ do
-        -- Packed variant: count and first row share one word per code.
-        let chunks = directRowChunks n
-        parts <- forkJoin [histFirstChunkPacked codeAt card lo hi | (lo, hi) <- chunks]
-        if not (all snd parts)
-            then pure Nothing
-            else finishLayout card mkGroups (map fst parts) $ \histsM totalsM firstAllM lo hi ->
-                sumFirstSlicePacked histsM totalsM firstAllM lo hi
-    | otherwise = unsafePerformIO $ do
-        -- Fallback for huge frames: separate count and firstOcc arrays.
-        let chunks = directRowChunks n
-        parts <- forkJoin [histFirstChunk codeAt card lo hi | (lo, hi) <- chunks]
-        if not (all (\(_, _, ok) -> ok) parts)
-            then pure Nothing
-            else
-                finishLayout
-                    card
-                    mkGroups
-                    (map (\(h, _, _) -> h) parts)
-                    ( \histsM totalsM firstAllM lo hi ->
-                        sumFirstSlice histsM (map (\(_, f, _) -> f) parts) totalsM firstAllM lo hi
-                    )
+    | n < packedRowLimit =
+        let parts =
+                parChunksWith
+                    rwhnfUnit
+                    (directRowChunks n)
+                    (histFirstChunkPacked codeAt card)
+         in if not (all phOk parts)
+                then Nothing
+                else
+                    let slices =
+                            parChunksWith
+                                rwhnfUnit
+                                (directCodeSlices card)
+                                (sumFirstSlicePacked [h | PackedHist h _ <- parts])
+                        !counts = concatUnboxed [c | CodeTotals c _ <- slices]
+                        !firstAll = concatUnboxed [f | CodeTotals _ f <- slices]
+                     in Just (finishLayout card mkGroups counts firstAll)
+    | otherwise =
+        let parts =
+                parChunksWith
+                    rwhnfUnit
+                    (directRowChunks n)
+                    (histFirstChunk codeAt card)
+         in if not (all whOk parts)
+                then Nothing
+                else
+                    let slices =
+                            parChunksWith
+                                rwhnfUnit
+                                (directCodeSlices card)
+                                ( sumFirstSlice
+                                    [h | WideHist h _ _ <- parts]
+                                    [f | WideHist _ f _ <- parts]
+                                )
+                        !counts = concatUnboxed [c | CodeTotals c _ <- slices]
+                        !firstAll = concatUnboxed [f | CodeTotals _ f <- slices]
+                     in Just (finishLayout card mkGroups counts firstAll)
 {-# NOINLINE directLayoutLazy #-}
 
--- | Shared tail of 'directLayoutLazy': merge, normalise and build the layout.
+-- | Shared tail of 'directLayoutLazy': normalise and build offsets and reps.
 finishLayout ::
     Int ->
     (VU.Vector Int -> (VU.Vector Int, Int)) ->
-    [VUM.IOVector Int] ->
-    ( [VUM.IOVector Int] ->
-      VUM.IOVector Int ->
-      VUM.IOVector Int ->
-      Int ->
-      Int ->
-      IO ()
-    ) ->
-    IO
-        ( Maybe
-            ( VU.Vector Int
-            , VU.Vector Int
-            , VU.Vector Int
-            , VU.Vector Int
-            , [VU.Vector Int]
-            , Int
-            )
-        )
-finishLayout card mkGroups histsM mergeSlice = do
-    totalsM <- VUM.new card
-    firstAllM <- VUM.new card
-    _ <-
-        forkJoin
-            [ mergeSlice histsM totalsM firstAllM lo hi
-            | (lo, hi) <- directCodeSlices card
-            ]
-    counts <- VU.unsafeFreeze totalsM
-    firstAll <- VU.unsafeFreeze firstAllM
+    VU.Vector Int ->
+    VU.Vector Int ->
+    (VU.Vector Int, VU.Vector Int, VU.Vector Int, Int)
+finishLayout card mkGroups counts firstAll =
     let (codeToGroup, nGroups) = mkGroups counts
-    offs <- scanGroupOffsets counts codeToGroup nGroups
-    repsM <- VUM.new nGroups
-    _ <-
-        forkJoin
-            [ scatterRepsSlice counts codeToGroup firstAll repsM lo hi
-            | (lo, hi) <- directCodeSlices card
-            ]
-    reps <- VU.unsafeFreeze repsM
-    hists <- mapM VU.unsafeFreeze histsM
-    pure (Just (offs, reps, counts, codeToGroup, hists, nGroups))
+        !offs = scanGroupOffsets counts codeToGroup nGroups
+        !reps = VU.create $ do
+            repsM <- VUM.new nGroups
+            let go !c
+                    | c >= card = pure ()
+                    | VU.unsafeIndex counts c == 0 = go (c + 1)
+                    | otherwise = do
+                        VUM.unsafeWrite
+                            repsM
+                            (VU.unsafeIndex codeToGroup c)
+                            (VU.unsafeIndex firstAll c)
+                        go (c + 1)
+            go 0
+            pure repsM
+     in (offs, reps, codeToGroup, nGroups)
 
 -- | Row limit for the packed count/first-row encoding (@row + 1 < 2^31@).
 packedRowLimit :: Int
@@ -553,9 +601,8 @@ isIdentityMap m = go 0
         | otherwise = go (i + 1)
 
 -- | Histogram one row chunk with the packed count and first-row encoding.
-histFirstChunkPacked ::
-    (Int -> Int) -> Int -> Int -> Int -> IO (VUM.IOVector Int, Bool)
-histFirstChunkPacked codeAt card lo hi = do
+histFirstChunkPacked :: (Int -> Int) -> Int -> Int -> Int -> PackedHist
+histFirstChunkPacked codeAt card lo hi = runST $ do
     acc <- VUM.replicate card (0 :: Int)
     let go !i
             | i >= hi = pure True
@@ -571,42 +618,37 @@ histFirstChunkPacked codeAt card lo hi = do
                             (if x == 0 then packedCountOne + (i + 1) else x + packedCountOne)
                         go (i + 1)
     ok <- go lo
-    pure (acc, ok)
+    PackedHist <$> VU.unsafeFreeze acc <*> pure ok
 
 -- | Per-code totals and first occurrences from the packed chunk histograms.
-sumFirstSlicePacked ::
-    [VUM.IOVector Int] ->
-    VUM.IOVector Int ->
-    VUM.IOVector Int ->
-    Int ->
-    Int ->
-    IO ()
-sumFirstSlicePacked hists totals firstAll lo hi = go lo
-  where
-    go !c
-        | c >= hi = pure ()
-        | otherwise = do
-            let sumP [] !acc !firstRow = pure (acc, firstRow)
-                sumP (h : hs) !acc !firstRow = do
-                    x <- VUM.unsafeRead h c
-                    let !cnt = x `unsafeShiftR` 31
-                    VUM.unsafeWrite h c cnt
-                    if firstRow < 0 && x /= 0
-                        then sumP hs (acc + cnt) ((x .&. (packedCountOne - 1)) - 1)
-                        else sumP hs (acc + cnt) firstRow
-            (s, fo) <- sumP hists 0 (-1)
-            VUM.unsafeWrite totals c s
-            VUM.unsafeWrite firstAll c fo
-            go (c + 1)
+sumFirstSlicePacked :: [VU.Vector Int] -> Int -> Int -> CodeTotals
+sumFirstSlicePacked hists lo hi = runST $ do
+    let !len = hi - lo
+    totals <- VUM.unsafeNew len
+    firstAll <- VUM.unsafeNew len
+    let go !c
+            | c >= hi = pure ()
+            | otherwise = do
+                let !j = c - lo
+                    sumP [] !acc !firstRow = (acc, firstRow)
+                    sumP (h : hs) !acc !firstRow =
+                        let !x = VU.unsafeIndex h c
+                            !cnt = x `unsafeShiftR` 31
+                            !fo =
+                                if firstRow < 0 && x /= 0
+                                    then (x .&. (packedCountOne - 1)) - 1
+                                    else firstRow
+                         in sumP hs (acc + cnt) fo
+                    (!s, !fo) = sumP hists 0 (-1)
+                VUM.unsafeWrite totals j s
+                VUM.unsafeWrite firstAll j fo
+                go (c + 1)
+    go lo
+    CodeTotals <$> VU.unsafeFreeze totals <*> VU.unsafeFreeze firstAll
 
 -- | Histogram one row chunk into a private count plus first occurrences.
-histFirstChunk ::
-    (Int -> Int) ->
-    Int ->
-    Int ->
-    Int ->
-    IO (VUM.IOVector Int, VUM.IOVector Int, Bool)
-histFirstChunk codeAt card lo hi = do
+histFirstChunk :: (Int -> Int) -> Int -> Int -> Int -> WideHist
+histFirstChunk codeAt card lo hi = runST $ do
     acc <- VUM.replicate card (0 :: Int)
     firstOcc <- VUM.replicate card (-1 :: Int)
     let go !i
@@ -621,39 +663,40 @@ histFirstChunk codeAt card lo hi = do
                         when (x == 0) (VUM.unsafeWrite firstOcc c i)
                         go (i + 1)
     ok <- go lo
-    pure (acc, firstOcc, ok)
+    WideHist
+        <$> VU.unsafeFreeze acc
+        <*> VU.unsafeFreeze firstOcc
+        <*> pure ok
 
 -- | Per-code totals over one code slice, plus each code's first occurrence.
-sumFirstSlice ::
-    [VUM.IOVector Int] ->
-    [VUM.IOVector Int] ->
-    VUM.IOVector Int ->
-    VUM.IOVector Int ->
-    Int ->
-    Int ->
-    IO ()
-sumFirstSlice hists firsts totals firstAll lo hi = go lo
-  where
-    go !c
-        | c >= hi = pure ()
-        | otherwise = do
-            let sumP [] [] !acc !firstRow = pure (acc, firstRow)
-                sumP (h : hs) (f : fs) !acc !firstRow = do
-                    x <- VUM.unsafeRead h c
-                    if firstRow < 0 && x > 0
-                        then do
-                            fo <- VUM.unsafeRead f c
-                            sumP hs fs (acc + x) fo
-                        else sumP hs fs (acc + x) firstRow
-                sumP _ _ _ _ = error "sumFirstSlice: mismatched partials"
-            (s, fo) <- sumP hists firsts 0 (-1)
-            VUM.unsafeWrite totals c s
-            VUM.unsafeWrite firstAll c fo
-            go (c + 1)
+sumFirstSlice :: [VU.Vector Int] -> [VU.Vector Int] -> Int -> Int -> CodeTotals
+sumFirstSlice hists firsts lo hi = runST $ do
+    let !len = hi - lo
+    totals <- VUM.unsafeNew len
+    firstAll <- VUM.unsafeNew len
+    let go !c
+            | c >= hi = pure ()
+            | otherwise = do
+                let !j = c - lo
+                    sumP [] [] !acc !firstRow = (acc, firstRow)
+                    sumP (h : hs) (f : fs) !acc !firstRow =
+                        let !x = VU.unsafeIndex h c
+                            !fo =
+                                if firstRow < 0 && x > 0
+                                    then VU.unsafeIndex f c
+                                    else firstRow
+                         in sumP hs fs (acc + x) fo
+                    sumP _ _ _ _ = error "sumFirstSlice: mismatched partials"
+                    (!s, !fo) = sumP hists firsts 0 (-1)
+                VUM.unsafeWrite totals j s
+                VUM.unsafeWrite firstAll j fo
+                go (c + 1)
+    go lo
+    CodeTotals <$> VU.unsafeFreeze totals <*> VU.unsafeFreeze firstAll
 
 -- | Exclusive prefix scan of per-group counts into the offsets array.
-scanGroupOffsets :: VU.Vector Int -> VU.Vector Int -> Int -> IO (VU.Vector Int)
-scanGroupOffsets counts codeToGroup nGroups = do
+scanGroupOffsets :: VU.Vector Int -> VU.Vector Int -> Int -> VU.Vector Int
+scanGroupOffsets counts codeToGroup nGroups = VU.create $ do
     let !card = VU.length counts
     grpCount <- VUM.new nGroups
     let gather !c
@@ -674,132 +717,162 @@ scanGroupOffsets counts codeToGroup nGroups = do
                 c <- VUM.unsafeRead grpCount g
                 scan (g + 1) (acc + c)
     scan 0 0
-    VU.unsafeFreeze offsM
-
--- | Scatter representative rows for every occupied code, in parallel.
-scatterRepsSlice ::
-    VU.Vector Int ->
-    VU.Vector Int ->
-    VU.Vector Int ->
-    VUM.IOVector Int ->
-    Int ->
-    Int ->
-    IO ()
-scatterRepsSlice counts codeToGroup firstAll repsM lo hi = go lo
-  where
-    go !c
-        | c >= hi = pure ()
-        | VU.unsafeIndex counts c == 0 = go (c + 1)
-        | otherwise = do
-            VUM.unsafeWrite
-                repsM
-                (VU.unsafeIndex codeToGroup c)
-                (VU.unsafeIndex firstAll c)
-            go (c + 1)
+    pure offsM
 
 -- | Deferred @rowToGroup@: one parallel per-row pass through @codeToGroup@.
 rtgFromCodes :: (Int -> Int) -> VU.Vector Int -> Int -> VU.Vector Int
-rtgFromCodes codeAt codeToGroup n = unsafePerformIO $ do
-    rtgM <- VUM.new n
+rtgFromCodes codeAt codeToGroup n =
     let identity = isIdentityMap codeToGroup
-    _ <-
-        forkJoin
-            [ ( if identity
-                    then rtgChunkIdentity codeAt rtgM lo hi
-                    else rtgChunk codeAt codeToGroup rtgM lo hi
-              )
-            | (lo, hi) <- directRowChunks n
-            ]
-    VU.unsafeFreeze rtgM
+     in parGenerateUnboxedST parThreshold n $ \rtgM !lo !hi ->
+            if identity
+                then rtgChunkIdentity codeAt rtgM lo hi
+                else rtgChunk codeAt codeToGroup rtgM lo hi
 {-# NOINLINE rtgFromCodes #-}
 
--- | @rtg[i] = codeToGroup (codeAt i)@ over one row chunk (disjoint writes).
+-- | @rtg[j] = codeToGroup (codeAt (lo + j))@ over one 0-based row slice.
 rtgChunk ::
-    (Int -> Int) -> VU.Vector Int -> VUM.IOVector Int -> Int -> Int -> IO ()
-rtgChunk codeAt codeToGroup rtgM lo hi = go lo
+    (Int -> Int) -> VU.Vector Int -> VUM.MVector s Int -> Int -> Int -> ST s ()
+rtgChunk codeAt codeToGroup rtgM !lo !hi = go 0
   where
-    go !i
-        | i >= hi = pure ()
+    !len = hi - lo
+    go !j
+        | j >= len = pure ()
         | otherwise = do
-            VUM.unsafeWrite rtgM i (VU.unsafeIndex codeToGroup (codeAt i))
-            go (i + 1)
+            VUM.unsafeWrite rtgM j (VU.unsafeIndex codeToGroup (codeAt (lo + j)))
+            go (j + 1)
 
 -- | 'rtgChunk' without the remap lookup (codeToGroup is the identity).
 rtgChunkIdentity ::
-    (Int -> Int) -> VUM.IOVector Int -> Int -> Int -> IO ()
-rtgChunkIdentity codeAt rtgM lo hi = go lo
+    (Int -> Int) -> VUM.MVector s Int -> Int -> Int -> ST s ()
+rtgChunkIdentity codeAt rtgM !lo !hi = go 0
   where
-    go !i
-        | i >= hi = pure ()
+    !len = hi - lo
+    go !j
+        | j >= len = pure ()
         | otherwise = do
-            VUM.unsafeWrite rtgM i (codeAt i)
-            go (i + 1)
+            VUM.unsafeWrite rtgM j (codeAt (lo + j))
+            go (j + 1)
+
+-- | Split groups into contiguous ranges balanced by row count.
+groupBounds :: VU.Vector Int -> Int -> Int -> VU.Vector Int
+groupBounds offs nGroups caps = VU.create $ do
+    b <- VUM.new (caps + 1)
+    let !nRows = VU.unsafeIndex offs nGroups
+        !per = max 1 ((nRows + caps - 1) `div` caps)
+        adv !target !gg
+            | gg >= nGroups = nGroups
+            | VU.unsafeIndex offs gg >= target = gg
+            | otherwise = adv target (gg + 1)
+        go !w !prev
+            | w >= caps = VUM.unsafeWrite b caps nGroups
+            | otherwise = do
+                let !target = min nRows (w * per)
+                    !g = adv target prev
+                VUM.unsafeWrite b w g
+                go (w + 1) g
+    VUM.unsafeWrite b 0 0
+    go 1 0
+    pure b
 
 -- | Deferred stable placement building @valueIndices@ from per-row codes.
 visFromCodes ::
     (Int -> Int) ->
     VU.Vector Int ->
     VU.Vector Int ->
-    VU.Vector Int ->
-    [VU.Vector Int] ->
     Int ->
     Int ->
     VU.Vector Int
-visFromCodes codeAt counts codeToGroup offs hists n card = unsafePerformIO $ do
-    let chunks = directRowChunks n
-    -- Private mutable copies of the histograms, rewritten into write cursors.
-    cursors <- mapM VU.thaw hists
-    _ <-
-        forkJoin
-            [ seedCursorSlice counts codeToGroup offs cursors lo hi
-            | (lo, hi) <- directCodeSlices card
-            ]
-    vis <- VUM.new n
-    _ <-
-        forkJoin
-            [ placeVisChunk codeAt cursor vis lo hi
-            | ((lo, hi), cursor) <- zip chunks cursors
-            ]
-    VU.unsafeFreeze vis
+visFromCodes codeAt codeToGroup offs n nGroups
+    | n <= 0 || nGroups <= 0 = VU.empty
+    | not (shouldParallelize parThreshold n) =
+        visFromCodesSeq codeAt codeToGroup offs n nGroups
+    | otherwise =
+        let buckets =
+                parChunksWith
+                    rwhnfUnit
+                    (directRowChunks n)
+                    (bucketChunkByGroup codeAt codeToGroup nGroups)
+            !caps = capabilities
+            !bounds = groupBounds offs nGroups caps
+         in concatUnboxed $
+                parBoundsWith rwhnfUnit caps bounds (gatherGroupRange offs buckets)
 {-# NOINLINE visFromCodes #-}
 
--- | Rewrite each chunk's histogram copy in place into its write cursor.
-seedCursorSlice ::
+visFromCodesSeq ::
+    (Int -> Int) ->
     VU.Vector Int ->
     VU.Vector Int ->
-    VU.Vector Int ->
-    [VUM.IOVector Int] ->
     Int ->
     Int ->
-    IO ()
-seedCursorSlice counts codeToGroup offs cursors lo hi = go lo
-  where
-    go !c
-        | c >= hi = pure ()
-        | VU.unsafeIndex counts c == 0 = go (c + 1)
-        | otherwise = do
-            let !g = VU.unsafeIndex codeToGroup c
-                loop [] !_ = pure ()
-                loop (cur : rest) !acc = do
-                    t <- VUM.unsafeRead cur c
-                    VUM.unsafeWrite cur c acc
-                    loop rest (acc + t)
-            loop cursors (VU.unsafeIndex offs g)
-            go (c + 1)
+    VU.Vector Int
+visFromCodesSeq codeAt codeToGroup offs n nGroups = VU.create $ do
+    cursor <- VUM.unsafeNew nGroups
+    VU.unsafeCopy cursor (VU.unsafeSlice 0 nGroups offs)
+    visM <- VUM.unsafeNew n
+    let place !i
+            | i >= n = pure ()
+            | otherwise = do
+                let !g = VU.unsafeIndex codeToGroup (codeAt i)
+                p <- VUM.unsafeRead cursor g
+                VUM.unsafeWrite visM p i
+                VUM.unsafeWrite cursor g (p + 1)
+                place (i + 1)
+    place 0
+    pure visM
 
--- | Stable placement over one row chunk via its advancing cursors.
-placeVisChunk ::
-    (Int -> Int) -> VUM.IOVector Int -> VUM.IOVector Int -> Int -> Int -> IO ()
-placeVisChunk codeAt cursor vis lo hi = go lo
-  where
-    go !i
-        | i >= hi = pure ()
-        | otherwise = do
-            let !c = codeAt i
-            pos <- VUM.unsafeRead cursor c
-            VUM.unsafeWrite vis pos i
-            VUM.unsafeWrite cursor c (pos + 1)
-            go (i + 1)
+bucketChunkByGroup ::
+    (Int -> Int) -> VU.Vector Int -> Int -> Int -> Int -> GroupBucket
+bucketChunkByGroup codeAt codeToGroup nGroups !lo !hi = runST $ do
+    hist <- VUM.replicate nGroups (0 :: Int)
+    let count !i
+            | i >= hi = pure ()
+            | otherwise = do
+                VUM.unsafeModify hist (+ 1) (VU.unsafeIndex codeToGroup (codeAt i))
+                count (i + 1)
+    count lo
+    gOffs <- VUM.unsafeNew (nGroups + 1)
+    let prefix !g !acc
+            | g >= nGroups = VUM.unsafeWrite gOffs nGroups acc
+            | otherwise = do
+                VUM.unsafeWrite gOffs g acc
+                c <- VUM.unsafeRead hist g
+                VUM.unsafeWrite hist g acc
+                prefix (g + 1) (acc + c)
+    prefix 0 0
+    rowsM <- VUM.unsafeNew (hi - lo)
+    let scatter !i
+            | i >= hi = pure ()
+            | otherwise = do
+                let !g = VU.unsafeIndex codeToGroup (codeAt i)
+                pos <- VUM.unsafeRead hist g
+                VUM.unsafeWrite hist g (pos + 1)
+                VUM.unsafeWrite rowsM pos i
+                scatter (i + 1)
+    scatter lo
+    GroupBucket <$> VU.unsafeFreeze gOffs <*> VU.unsafeFreeze rowsM
+
+gatherGroupRange ::
+    VU.Vector Int -> [GroupBucket] -> Int -> Int -> VU.Vector Int
+gatherGroupRange offs buckets !gs !ge =
+    let !visLen = VU.unsafeIndex offs ge - VU.unsafeIndex offs gs
+     in if visLen <= 0
+            then VU.empty
+            else VU.create $ do
+                dst <- VUM.unsafeNew visLen
+                let copyChunks !g !o [] = pure o
+                    copyChunks !g !o (GroupBucket gOffs rowsV : rest) = do
+                        let !s = VU.unsafeIndex gOffs g
+                            !len = VU.unsafeIndex gOffs (g + 1) - s
+                        when (len > 0) $
+                            VU.unsafeCopy
+                                (VUM.unsafeSlice o len dst)
+                                (VU.unsafeSlice s len rowsV)
+                        copyChunks g (o + len) rest
+                    copyGrp !g !off
+                        | g >= ge = pure ()
+                        | otherwise = copyChunks g off buckets >>= copyGrp (g + 1)
+                copyGrp gs 0
+                pure dst
 
 -- | Fold a value-mix over an unboxed column into the running hash vector.
 hashUnboxed ::

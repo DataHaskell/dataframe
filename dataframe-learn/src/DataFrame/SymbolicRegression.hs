@@ -12,11 +12,10 @@ module DataFrame.SymbolicRegression (
     SRModel (..),
 ) where
 
-import Control.Exception (SomeException, evaluate, throw, try)
+import Control.Exception (throw)
 import qualified Data.List as L
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
-import System.IO.Unsafe (unsafePerformIO)
 
 import DataFrame.Expression.Optimize (
     fastMathOptimizeConfig,
@@ -165,16 +164,13 @@ fitSymbolicRegression cfg target df =
                 let dSz = fromIntegral (max 1 (candSz - curSz))
                     relGain = (curMse - candMse) / max 1e-30 curMse
                  in if relGain >= 0.002 * dSz then cand else cur
-    safeActualMse e =
-        unsafePerformIO $ do
-            res <- try (evaluate (actualMse e)) :: IO (Either SomeException Double)
-            pure $ case res of
-                Right m -> Just m
-                Left _ -> Nothing
-    actualMse e =
-        let predicted = materialize df e
-         in VU.sum (VU.zipWith (\p y -> (p - y) * (p - y)) predicted target')
-                / nD
+    safeActualMse e = case columnAsDoubleVector e df of
+        Right predicted ->
+            Just
+                ( VU.sum (VU.zipWith (\p y -> (p - y) * (p - y)) predicted target')
+                    / nD
+                )
+        Left _ -> Nothing
     translate =
         optimizeExprWith fastMathOptimizeConfig . toDataFrameExpr nameVec . simplify
 

@@ -38,8 +38,10 @@ import DataFrame.Internal.Binary (
  )
 import DataFrame.Internal.Column (hasElemType, hasMissing)
 import DataFrame.Internal.DataFrame (unsafeGetColumn)
-import GHC.IO (unsafePerformIO)
 import Test.HUnit
+
+assertEqualIO :: (Eq a, Show a) => String -> a -> IO a -> Assertion
+assertEqualIO label expected action = assertEqual label expected =<< action
 
 testBothReadParquetPaths :: ((FilePath -> IO D.DataFrame) -> Test) -> Test
 testBothReadParquetPaths mkTest =
@@ -63,128 +65,116 @@ assertColumnNullability label expected df =
 allTypesPlain :: Test
 allTypesPlain = testBothReadParquetPaths $ \readParquet ->
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "allTypesPlain"
             allTypes
-            (unsafePerformIO (readParquet "./tests/data/alltypes_plain.parquet"))
+            (readParquet "./tests/data/alltypes_plain.parquet")
         )
 
 allTypesTinyPagesDimensions :: Test
 allTypesTinyPagesDimensions =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "allTypesTinyPages last few"
             (7300, 13)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/alltypes_tiny_pages.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/alltypes_tiny_pages.parquet"))
         )
 
 allTypesTinyPagesLastFew :: Test
 allTypesTinyPagesLastFew = testBothReadParquetPaths $ \readParquet ->
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "allTypesTinyPages dimensions"
             tinyPagesLast10
-            ( unsafePerformIO
-                -- Excluding doubles because they are weird to compare.
-                ( fmap
-                    (D.takeLast 10 . D.exclude ["double_col"])
-                    (readParquet "./tests/data/alltypes_tiny_pages.parquet")
-                )
+            -- Excluding doubles because they are weird to compare.
+            ( fmap
+                (D.takeLast 10 . D.exclude ["double_col"])
+                (readParquet "./tests/data/alltypes_tiny_pages.parquet")
             )
         )
 
 allTypesPlainSnappy :: Test
 allTypesPlainSnappy = testBothReadParquetPaths $ \readParquet ->
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "allTypesPlainSnappy"
             (D.filterBy (`elem` [6, 7]) (F.int32 "id") allTypes)
-            (unsafePerformIO (readParquet "./tests/data/alltypes_plain.snappy.parquet"))
+            (readParquet "./tests/data/alltypes_plain.snappy.parquet")
         )
 
 allTypesDictionary :: Test
 allTypesDictionary = testBothReadParquetPaths $ \readParquet ->
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "allTypesPlainSnappy"
             (D.filterBy (`elem` [0, 1]) (F.int32 "id") allTypes)
-            (unsafePerformIO (readParquet "./tests/data/alltypes_dictionary.parquet"))
+            (readParquet "./tests/data/alltypes_dictionary.parquet")
         )
 
 selectedColumnsWithOpts :: Test
 selectedColumnsWithOpts =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "selectedColumnsWithOpts"
             (D.select ["id", "bool_col"] allTypes)
-            ( unsafePerformIO
-                ( D.readParquetWithOpts
-                    (D.defaultParquetReadOptions{D.selectedColumns = Just ["id", "bool_col"]})
-                    "./tests/data/alltypes_plain.parquet"
-                )
+            ( D.readParquetWithOpts
+                (D.defaultParquetReadOptions{D.selectedColumns = Just ["id", "bool_col"]})
+                "./tests/data/alltypes_plain.parquet"
             )
         )
 
 rowRangeWithOpts :: Test
 rowRangeWithOpts =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "rowRangeWithOpts"
             (3, 11)
-            ( unsafePerformIO
-                ( D.dimensions
-                    <$> D.readParquetWithOpts
-                        (D.defaultParquetReadOptions{D.rowRange = Just (2, 5)})
-                        "./tests/data/alltypes_plain.parquet"
-                )
+            ( D.dimensions
+                <$> D.readParquetWithOpts
+                    (D.defaultParquetReadOptions{D.rowRange = Just (2, 5)})
+                    "./tests/data/alltypes_plain.parquet"
             )
         )
 
 predicateWithOpts :: Test
 predicateWithOpts =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "predicateWithOpts"
             (D.fromColumns ["id" =: [6 :: Int32, 7]])
-            ( unsafePerformIO
-                ( D.readParquetWithOpts
-                    ( D.defaultParquetReadOptions
-                        { D.selectedColumns = Just ["id"]
-                        , D.predicate =
-                            Just
-                                ( F.geq
-                                    (F.int32 "id")
-                                    (F.lit (6 :: Int32))
-                                )
-                        }
-                    )
-                    "./tests/data/alltypes_plain.parquet"
+            ( D.readParquetWithOpts
+                ( D.defaultParquetReadOptions
+                    { D.selectedColumns = Just ["id"]
+                    , D.predicate =
+                        Just
+                            ( F.geq
+                                (F.int32 "id")
+                                (F.lit (6 :: Int32))
+                            )
+                    }
                 )
+                "./tests/data/alltypes_plain.parquet"
             )
         )
 
 predicateUsesNonSelectedColumnWithOpts :: Test
 predicateUsesNonSelectedColumnWithOpts =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "predicateUsesNonSelectedColumnWithOpts"
             (D.fromColumns ["bool_col" =: [True, False]])
-            ( unsafePerformIO
-                ( D.readParquetWithOpts
-                    ( D.defaultParquetReadOptions
-                        { D.selectedColumns = Just ["bool_col"]
-                        , D.predicate =
-                            Just
-                                ( F.geq
-                                    (F.int32 "id")
-                                    (F.lit (6 :: Int32))
-                                )
-                        }
-                    )
-                    "./tests/data/alltypes_plain.parquet"
+            ( D.readParquetWithOpts
+                ( D.defaultParquetReadOptions
+                    { D.selectedColumns = Just ["bool_col"]
+                    , D.predicate =
+                        Just
+                            ( F.geq
+                                (F.int32 "id")
+                                (F.lit (6 :: Int32))
+                            )
+                    }
                 )
+                "./tests/data/alltypes_plain.parquet"
             )
         )
 
@@ -243,24 +233,22 @@ safeColumnsWithSelectedColumns =
 predicateWithOptsAcrossFiles :: Test
 predicateWithOptsAcrossFiles =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "predicateWithOptsAcrossFiles"
             (4, 1)
-            ( unsafePerformIO
-                ( D.dimensions
-                    <$> D.readParquetFilesWithOpts
-                        ( D.defaultParquetReadOptions
-                            { D.selectedColumns = Just ["id"]
-                            , D.predicate =
-                                Just
-                                    ( F.geq
-                                        (F.int32 "id")
-                                        (F.lit (6 :: Int32))
-                                    )
-                            }
-                        )
-                        "./tests/data/alltypes_plain*.parquet"
-                )
+            ( D.dimensions
+                <$> D.readParquetFilesWithOpts
+                    ( D.defaultParquetReadOptions
+                        { D.selectedColumns = Just ["id"]
+                        , D.predicate =
+                            Just
+                                ( F.geq
+                                    (F.int32 "id")
+                                    (F.lit (6 :: Int32))
+                                )
+                        }
+                    )
+                    "./tests/data/alltypes_plain*.parquet"
             )
         )
 
@@ -279,19 +267,19 @@ missingSelectedColumnWithOpts =
 transactionsTest :: Test
 transactionsTest = testBothReadParquetPaths $ \readParquet ->
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "transactions"
             transactions
-            (unsafePerformIO (readParquet "./tests/data/transactions.parquet"))
+            (readParquet "./tests/data/transactions.parquet")
         )
 
 mtCars :: Test
 mtCars =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "mt_cars"
             mtCarsDataset
-            (unsafePerformIO (D.readParquet "./tests/data/mtcars.parquet"))
+            (D.readParquet "./tests/data/mtcars.parquet")
         )
 
 littleEndianWord64KnownPattern :: Test
@@ -357,14 +345,12 @@ littleEndianWord32RoundTrip =
 allTypesTinyPagesPlain :: Test
 allTypesTinyPagesPlain =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "alltypes_tiny_pages_plain dimensions"
             (7300, 13)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/alltypes_tiny_pages_plain.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/alltypes_tiny_pages_plain.parquet")
             )
         )
 
@@ -418,14 +404,12 @@ lz4RawCompressedLarger =
 concatenatedGzipMembers :: Test
 concatenatedGzipMembers =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "concatenatedGzipMembers"
             (513, 1)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/concatenated_gzip_members.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/concatenated_gzip_members.parquet")
             )
         )
 
@@ -533,70 +517,60 @@ datapageV2EmptyDatapage =
 pageV2EmptyCompressed :: Test
 pageV2EmptyCompressed =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "pageV2EmptyCompressed"
             (10, 1)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/page_v2_empty_compressed.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/page_v2_empty_compressed.parquet")
             )
         )
 
 datapageV1UncompressedChecksum :: Test
 datapageV1UncompressedChecksum =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "datapageV1UncompressedChecksum"
             (5120, 2)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/datapage_v1-uncompressed-checksum.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/datapage_v1-uncompressed-checksum.parquet")
             )
         )
 
 datapageV1SnappyChecksum :: Test
 datapageV1SnappyChecksum =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "datapageV1SnappyChecksum"
             (5120, 2)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/datapage_v1-snappy-compressed-checksum.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/datapage_v1-snappy-compressed-checksum.parquet")
             )
         )
 
 plainDictUncompressedChecksum :: Test
 plainDictUncompressedChecksum =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "plainDictUncompressedChecksum"
             (1000, 2)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/plain-dict-uncompressed-checksum.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/plain-dict-uncompressed-checksum.parquet")
             )
         )
 
 rleDictSnappyChecksum :: Test
 rleDictSnappyChecksum =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "rleDictSnappyChecksum"
             (1000, 2)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/rle-dict-snappy-checksum.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/rle-dict-snappy-checksum.parquet")
             )
         )
 
@@ -604,192 +578,162 @@ rleDictSnappyChecksum =
 datapageV1CorruptChecksum :: Test
 datapageV1CorruptChecksum =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "datapageV1CorruptChecksum"
             (5120, 2)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/datapage_v1-corrupt-checksum.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/datapage_v1-corrupt-checksum.parquet")
             )
         )
 
 rleDictUncompressedCorruptChecksum :: Test
 rleDictUncompressedCorruptChecksum =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "rleDictUncompressedCorruptChecksum"
             (1000, 2)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/rle-dict-uncompressed-corrupt-checksum.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/rle-dict-uncompressed-corrupt-checksum.parquet")
             )
         )
 
 nullsSnappy :: Test
 nullsSnappy =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "nullsSnappy"
             (8, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/nulls.snappy.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/nulls.snappy.parquet"))
         )
 
 int32WithNullPages :: Test
 int32WithNullPages =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "int32WithNullPages"
             (1000, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/int32_with_null_pages.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/int32_with_null_pages.parquet"))
         )
 
 nullableImpala :: Test
 nullableImpala =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "nullableImpala"
             (7, 13)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/nullable.impala.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/nullable.impala.parquet"))
         )
 
 nonnullableImpala :: Test
 nonnullableImpala =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "nonnullableImpala"
             (1, 13)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/nonnullable.impala.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/nonnullable.impala.parquet"))
         )
 
 singleNan :: Test
 singleNan =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "singleNan"
             (1, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/single_nan.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/single_nan.parquet"))
         )
 
 nanInStats :: Test
 nanInStats =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "nanInStats"
             (2, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/nan_in_stats.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/nan_in_stats.parquet"))
         )
 
 int32Decimal :: Test
 int32Decimal =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "int32Decimal"
             (24, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/int32_decimal.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/int32_decimal.parquet"))
         )
 
 int64Decimal :: Test
 int64Decimal =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "int64Decimal"
             (24, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/int64_decimal.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/int64_decimal.parquet"))
         )
 
 nullableIntDecimal :: Test
 nullableIntDecimal = testBothReadParquetPaths $ \readParquet ->
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "nullableIntDecimal"
             ( D.fromColumns
                 [ "int32_dec" =: [Just (1 :: Double), Nothing, Just 2.5, Just 0.75]
                 , "int64_dec" =: [Nothing, Just (1234.5 :: Double), Nothing, Just (-5)]
                 ]
             )
-            (unsafePerformIO (readParquet "./tests/data/nullable_int_decimal.parquet"))
+            (readParquet "./tests/data/nullable_int_decimal.parquet")
         )
 
 byteArrayDecimal :: Test
 byteArrayDecimal =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "byteArrayDecimal"
             (24, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/byte_array_decimal.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/byte_array_decimal.parquet"))
         )
 
 -- TODO: Once DECIMAL is decoded for FIXED_LEN_BYTE_ARRAY, assert values.
 fixedLengthDecimal :: Test
 fixedLengthDecimal =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "fixedLengthDecimal"
             (24, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/fixed_length_decimal.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/fixed_length_decimal.parquet"))
         )
 
 -- TODO: Add a value-level assertion once DECIMAL decoding is implemented.
 fixedLengthDecimalLegacy :: Test
 fixedLengthDecimalLegacy =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "fixedLengthDecimalLegacy"
             (24, 1)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/fixed_length_decimal_legacy.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/fixed_length_decimal_legacy.parquet")
             )
         )
 
 binaryFile :: Test
 binaryFile =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "binaryFile"
             (12, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/binary.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/binary.parquet"))
         )
 
 binaryTruncatedMinMax :: Test
 binaryTruncatedMinMax =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "binaryTruncatedMinMax"
             (12, 6)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/binary_truncated_min_max.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/binary_truncated_min_max.parquet")
             )
         )
 
@@ -797,65 +741,55 @@ binaryTruncatedMinMax =
 fixedLengthByteArray :: Test
 fixedLengthByteArray =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "fixedLengthByteArray"
             (1000, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/fixed_length_byte_array.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/fixed_length_byte_array.parquet"))
         )
 
 int96FromSpark :: Test
 int96FromSpark =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "int96FromSpark"
             (6, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/int96_from_spark.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/int96_from_spark.parquet"))
         )
 
 -- Unknown page header fields are ignored; this file has 0 data rows.
 columnChunkKeyValueMetadata :: Test
 columnChunkKeyValueMetadata =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "columnChunkKeyValueMetadata"
             (0, 2)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/column_chunk_key_value_metadata.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/column_chunk_key_value_metadata.parquet")
             )
         )
 
 dataIndexBloomEncodingStats :: Test
 dataIndexBloomEncodingStats =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "dataIndexBloomEncodingStats"
             (14, 1)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/data_index_bloom_encoding_stats.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/data_index_bloom_encoding_stats.parquet")
             )
         )
 
 dataIndexBloomEncodingWithLength :: Test
 dataIndexBloomEncodingWithLength =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "dataIndexBloomEncodingWithLength"
             (14, 1)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/data_index_bloom_encoding_with_length.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/data_index_bloom_encoding_with_length.parquet")
             )
         )
 
@@ -863,24 +797,20 @@ dataIndexBloomEncodingWithLength =
 sortColumns :: Test
 sortColumns =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "sortColumns"
             (6, 2)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/sort_columns.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/sort_columns.parquet"))
         )
 
 -- The parser uses Int32 page counts and reads all 40,000 rows.
 overflowI16PageCnt :: Test
 overflowI16PageCnt =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "overflowI16PageCnt"
             (40000, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/overflow_i16_page_cnt.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/overflow_i16_page_cnt.parquet"))
         )
 
 -- TODO: Once BYTE_STREAM_SPLIT is implemented, assert actual dimensions.
@@ -907,14 +837,12 @@ byteStreamSplitExtendedGzip =
 float16NonzerosAndNans :: Test
 float16NonzerosAndNans =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "float16NonzerosAndNans"
             (8, 1)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/float16_nonzeros_and_nans.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/float16_nonzeros_and_nans.parquet")
             )
         )
 
@@ -922,124 +850,102 @@ float16NonzerosAndNans =
 float16ZerosAndNans :: Test
 float16ZerosAndNans =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "float16ZerosAndNans"
             (3, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/float16_zeros_and_nans.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/float16_zeros_and_nans.parquet"))
         )
 
 nestedListsSnappy :: Test
 nestedListsSnappy =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "nestedListsSnappy"
             (3, 2)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/nested_lists.snappy.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/nested_lists.snappy.parquet"))
         )
 
 nestedMapsSnappy :: Test
 nestedMapsSnappy =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "nestedMapsSnappy"
             (6, 5)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/nested_maps.snappy.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/nested_maps.snappy.parquet"))
         )
 
 nestedStructsRust :: Test
 nestedStructsRust =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "nestedStructsRust"
             (1, 216)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/nested_structs.rust.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/nested_structs.rust.parquet"))
         )
 
 listColumns :: Test
 listColumns =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "listColumns"
             (3, 2)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/list_columns.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/list_columns.parquet"))
         )
 
 oldListStructure :: Test
 oldListStructure =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "oldListStructure"
             (1, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/old_list_structure.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/old_list_structure.parquet"))
         )
 
 nullList :: Test
 nullList =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "nullList"
             (1, 1)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/null_list.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/null_list.parquet"))
         )
 
 mapNoValue :: Test
 mapNoValue =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "mapNoValue"
             (3, 4)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/map_no_value.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/map_no_value.parquet"))
         )
 
 incorrectMapSchema :: Test
 incorrectMapSchema =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "incorrectMapSchema"
             (1, 2)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/incorrect_map_schema.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/incorrect_map_schema.parquet"))
         )
 
 repeatedNoAnnotation :: Test
 repeatedNoAnnotation =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "repeatedNoAnnotation"
             (6, 3)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/repeated_no_annotation.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/repeated_no_annotation.parquet"))
         )
 
 repeatedPrimitiveNoList :: Test
 repeatedPrimitiveNoList =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "repeatedPrimitiveNoList"
             (4, 4)
-            ( unsafePerformIO
-                ( fmap
-                    D.dimensions
-                    (D.readParquet "./tests/data/repeated_primitive_no_list.parquet")
-                )
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/repeated_primitive_no_list.parquet")
             )
         )
 
@@ -1057,12 +963,10 @@ unknownLogicalType =
 nationDictMalformed :: Test
 nationDictMalformed =
     TestCase
-        ( assertEqual
+        ( assertEqualIO
             "nationDictMalformed"
             (25, 4)
-            ( unsafePerformIO
-                (fmap D.dimensions (D.readParquet "./tests/data/nation.dict-malformed.parquet"))
-            )
+            (fmap D.dimensions (D.readParquet "./tests/data/nation.dict-malformed.parquet"))
         )
 
 shardedNullableSchema :: Test
@@ -1129,7 +1033,7 @@ singleShardNoNulls =
 timestampNanos :: Test
 timestampNanos = testBothReadParquetPaths $ \readParquet ->
     TestCase $
-        assertEqual
+        assertEqualIO
             "TIMESTAMP(NANOS) decodes to correct UTCTime"
             ( D.fromColumns
                 [ "ts"
@@ -1139,7 +1043,7 @@ timestampNanos = testBothReadParquetPaths $ \readParquet ->
                        ]
                 ]
             )
-            (unsafePerformIO (readParquet "./tests/data/timestamp_nanos.parquet"))
+            (readParquet "./tests/data/timestamp_nanos.parquet")
 
 tests :: [Test]
 tests =

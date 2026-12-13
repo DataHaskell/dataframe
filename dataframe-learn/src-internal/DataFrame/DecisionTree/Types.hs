@@ -19,7 +19,6 @@ module DataFrame.DecisionTree.Types (
     withOrdFrom,
     CarePoint (..),
     Direction (..),
-    ttrace,
 ) where
 
 import DataFrame.Internal.Column (Columnable)
@@ -32,9 +31,6 @@ import Data.Proxy (Proxy (..))
 import qualified Data.Text as T
 import Data.Type.Equality (testEquality, (:~:) (..))
 import Data.Word (Word16, Word32, Word64, Word8)
-import qualified Debug.Trace as Trace
-import System.Environment (lookupEnv)
-import System.IO.Unsafe (unsafePerformIO)
 import Type.Reflection (SomeTypeRep (..), typeRep)
 
 -- | A fitted tree: a leaf value, or a boolean test with True routing left.
@@ -168,13 +164,3 @@ withOrdFrom (ColumnOrdering m) k = case M.lookup (SomeTypeRep (typeRep @a)) m of
         Just Refl -> Just k
         Nothing -> Nothing
     Nothing -> Nothing
-
-{-# NOINLINE taoTraceEnabled #-}
-taoTraceEnabled :: Bool
-taoTraceEnabled = unsafePerformIO (fmap (== Just "1") (lookupEnv "TAO_TRACE"))
-
--- | Emit a trace line when @TAO_TRACE=1@; a no-op otherwise.
-ttrace :: String -> a -> a
-ttrace msg x
-    | taoTraceEnabled = Trace.trace ("[TAO] " ++ msg) x
-    | otherwise = x

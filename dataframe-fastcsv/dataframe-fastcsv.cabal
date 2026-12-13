@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-fastcsv
-version:            1.4.1.5
+version:            1.4.1.6
 synopsis: SIMD-accelerated CSV reader for the dataframe library.
 
 description: A fast, SIMD-accelerated CSV/TSV reader using memory-mapped I/O
@@ -45,7 +45,8 @@ library
     import: warnings
     default-extensions: Strict
     exposed-modules: DataFrame.IO.CSV.Fast
-    other-modules:   DataFrame.IO.CSV.Fast.Columns
+    other-modules:   DataFrame.IO.CSV.Fast.Async
+                     DataFrame.IO.CSV.Fast.Columns
                      DataFrame.IO.CSV.Fast.Core
                      DataFrame.IO.CSV.Fast.Index
                      DataFrame.IO.CSV.Fast.IndexPar
@@ -54,6 +55,7 @@ library
                      DataFrame.IO.CSV.Fast.Slice
                      DataFrame.IO.CSV.Fast.TextMerge
     build-depends:    base >= 4 && < 5,
+                      async >= 2.2 && < 3,
                       bytestring >= 0.11 && < 0.14,
                       containers >= 0.6.7 && < 0.10,
                       dataframe-core >= 2.8 && < 2.9,

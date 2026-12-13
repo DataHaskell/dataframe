@@ -163,7 +163,7 @@ executable examples
                    DataFrame.Internal.Column.Merge,
                    DataFrame.Internal.Column.Operations,
                    DataFrame.Internal.Column.Properties,
-                   DataFrame.Internal.Control.Concurrent,
+                   DataFrame.Internal.Control.Parallel,
                    DataFrame.Internal.Data.HashTable,
                    DataFrame.Internal.Data.PackedText,
                    DataFrame.Internal.Data.PackedText.Utf8,

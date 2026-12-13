@@ -13,6 +13,7 @@ import Control.Monad (void)
 import Control.Monad.ST (stToIO)
 
 import Data.Int (Int32)
+import DataFrame.IO.CSV.Fast.Async (pooledSequence)
 import DataFrame.Internal.Column (Column (..))
 import DataFrame.Internal.Column.Bitmap (Validity (Validity))
 import DataFrame.Internal.Column.Merge (
@@ -21,7 +22,6 @@ import DataFrame.Internal.Column.Merge (
     mergeTextChunks,
     tcRows,
  )
-import DataFrame.Internal.Control.Concurrent (pooledRun)
 import DataFrame.Internal.Data.PackedText (
     mkPackedContiguous,
     mkPackedContiguous32,
@@ -38,7 +38,7 @@ mergeTextChunksPar width cs = do
     marr <- stToIO (A.new (max 1 totalBytes))
     -- Byte copy + offset rebase, parallel over chunks (disjoint ranges).
     let splice writeOff =
-            void . pooledRun width $
+            void . pooledSequence width $
                 [ do
                     stToIO (A.copyI (tcUsed c) marr bOff (tcBytes c) 0)
                     let co = tcOffsets c

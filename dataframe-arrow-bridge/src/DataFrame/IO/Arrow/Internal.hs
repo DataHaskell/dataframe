@@ -1,4 +1,3 @@
-{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
@@ -84,12 +83,10 @@ import Control.Exception (
 import Control.Monad (unless, when)
 import Data.IORef (
     IORef,
-    atomicModifyIORef',
     modifyIORef',
     newIORef,
     readIORef,
  )
-import qualified Data.IntSet as IS
 import qualified Data.Text as T
 import Foreign (
     FunPtr,
@@ -111,8 +108,7 @@ import Foreign (
     ptrToIntPtr,
  )
 import Foreign.C.String (CString, newCString)
-import Foreign.C.Types (CInt (..))
-import System.IO.Unsafe (unsafePerformIO)
+import Foreign.C.Types (CInt (..), CSize (..))
 
 -- | Phantom tag for @struct ArrowSchema@ in the Arrow C Data Interface.
 data ArrowSchema
@@ -314,53 +310,53 @@ releaseStreamIfLive p =
 
 -- * Tracked Native Resource Ledger
 
--- | Global ledger of live C heap blocks and StablePtrs owned by Arrow exports.
-nativeLedger :: IORef (IS.IntSet, IS.IntSet)
-nativeLedger = unsafePerformIO (newIORef (IS.empty, IS.empty))
-{-# NOINLINE nativeLedger #-}
+foreign import ccall unsafe "df_arrow_register_ptr"
+    c_arrow_register_ptr :: CSize -> IO ()
 
-ptrKey :: Ptr a -> Int
+foreign import ccall unsafe "df_arrow_unregister_ptr"
+    c_arrow_unregister_ptr :: CSize -> IO CInt
+
+foreign import ccall unsafe "df_arrow_register_stable"
+    c_arrow_register_stable :: CSize -> IO ()
+
+foreign import ccall unsafe "df_arrow_unregister_stable"
+    c_arrow_unregister_stable :: CSize -> IO CInt
+
+foreign import ccall unsafe "df_arrow_live_ptrs"
+    c_arrow_live_ptrs :: IO CSize
+
+foreign import ccall unsafe "df_arrow_live_stables"
+    c_arrow_live_stables :: IO CSize
+
+ptrKey :: Ptr a -> CSize
 ptrKey p = fromIntegral (ptrToIntPtr p)
 
 -- | Return @(liveMallocBlocks, liveStablePtrs)@ currently unfreed.
 liveArrowAllocations :: IO (Int, Int)
 liveArrowAllocations = do
-    (ptrs, sps) <- readIORef nativeLedger
-    pure (IS.size ptrs, IS.size sps)
+    ptrs <- c_arrow_live_ptrs
+    sps <- c_arrow_live_stables
+    pure (fromIntegral ptrs, fromIntegral sps)
 
 registerPtr :: Ptr a -> IO ()
-registerPtr p =
-    let !k = ptrKey p
-     in atomicModifyIORef' nativeLedger $ \(!ptrs, !sps) ->
-            ((IS.insert k ptrs, sps), ())
+registerPtr p = c_arrow_register_ptr (ptrKey p)
 
 unregisterPtr :: Ptr a -> IO ()
 unregisterPtr p = do
-    let !k = ptrKey p
-    ok <- atomicModifyIORef' nativeLedger $ \(!ptrs, !sps) ->
-        if IS.member k ptrs
-            then ((IS.delete k ptrs, sps), True)
-            else ((ptrs, sps), False)
-    unless ok $
+    ok <- c_arrow_unregister_ptr (ptrKey p)
+    unless (ok /= 0) $
         throwIO
             ( ErrorCall
                 "DataFrame.IO.Arrow: double-free or untracked C pointer free"
             )
 
 registerStable :: StablePtr a -> IO ()
-registerStable sp =
-    let !k = ptrKey (castStablePtrToPtr sp)
-     in atomicModifyIORef' nativeLedger $ \(!ptrs, !sps) ->
-            ((ptrs, IS.insert k sps), ())
+registerStable sp = c_arrow_register_stable (ptrKey (castStablePtrToPtr sp))
 
 unregisterStable :: StablePtr a -> IO ()
 unregisterStable sp = do
-    let !k = ptrKey (castStablePtrToPtr sp)
-    ok <- atomicModifyIORef' nativeLedger $ \(!ptrs, !sps) ->
-        if IS.member k sps
-            then ((ptrs, IS.delete k sps), True)
-            else ((ptrs, sps), False)
-    unless ok $
+    ok <- c_arrow_unregister_stable (ptrKey (castStablePtrToPtr sp))
+    unless (ok /= 0) $
         throwIO
             ( ErrorCall
                 "DataFrame.IO.Arrow: double-free or untracked StablePtr free"

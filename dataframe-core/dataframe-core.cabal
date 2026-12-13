@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-core
-version:            2.8.2.1
+version:            2.8.2.2
 synopsis:           Core data structures for the dataframe library.
 description:
     Minimal interchange-format types for the @dataframe@ ecosystem:
@@ -46,8 +46,8 @@ library
                         DataFrame.Display.Format
                         DataFrame.Display.Terminal.Colours
                         DataFrame.Display.Terminal.PrettyPrint
-                        -- Concurrency
-                        DataFrame.Internal.Control.Concurrent
+                        -- Parallelism
+                        DataFrame.Internal.Control.Parallel
                         -- Aggregation kernels and planning.
                         DataFrame.Internal.Aggregation.Kernel.Dense
                         DataFrame.Internal.Aggregation.Kernel.Distinct

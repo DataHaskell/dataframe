@@ -67,6 +67,7 @@ module DataFrame.IO.Parquet (
 ) where
 
 import Control.Concurrent (getNumCapabilities)
+import Control.Concurrent.Async (replicateConcurrently_)
 import Control.Exception (throw)
 import Control.Monad
 import Control.Monad.IO.Class (MonadIO (..))
@@ -167,12 +168,11 @@ import DataFrame.IO.Utils.RandomAccess (
 import DataFrame.Internal.Column (Column, Columnable)
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Column.Builder (
-    concatColumnsIO,
+    concatColumns,
     freezeTextChunk,
     mergeTextChunks,
     newTextBuilder,
  )
-import DataFrame.Internal.Control.Concurrent (forkJoin_)
 import DataFrame.Internal.DataFrame (DataFrame (..))
 import DataFrame.Internal.Expression (
     BinOpId (..),
@@ -351,7 +351,7 @@ decodeRowGroupsParallel caps opts0 path metadata = do
                                 MVector.write results (c * nRg + r) col
                         loop
              in loop
-    forkJoin_ (replicate (max 1 (min caps nTasks)) worker)
+    replicateConcurrently_ (max 1 (min caps nTasks)) worker
     cols <- forM [0 .. nCols - 1] $ \c -> case sinks Vector.! c of
         SinkInt out _ -> DI.UnboxedColumn Nothing <$> VU.unsafeFreeze out
         SinkInt32 out -> DI.UnboxedColumn Nothing <$> VU.unsafeFreeze out
@@ -359,8 +359,8 @@ decodeRowGroupsParallel caps opts0 path metadata = do
         SinkFloat out -> DI.UnboxedColumn Nothing <$> VU.unsafeFreeze out
         SinkDouble out -> DI.UnboxedColumn Nothing <$> VU.unsafeFreeze out
         SinkRows ->
-            concatColumnsIO
-                =<< forM [0 .. nRg - 1] (\r -> MVector.read results (c * nRg + r))
+            concatColumns
+                <$> forM [0 .. nRg - 1] (\r -> MVector.read results (c * nRg + r))
     pure (assembleDataFrame opts totalRows metadata plan cols)
 
 -- | Where a column's decoded values go.

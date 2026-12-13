@@ -680,7 +680,7 @@ concatContracts =
                 (dfInt <> dfOther)
                 (concatBatches [dfInt, dfOther])
     , leakFreeTest
-        "concatBatches and concatBatchesIO merge >200k rows in parallel across seams"
+        "concatBatches merges >200k rows in parallel across seams"
         $ do
             -- Arrange
             let mkChunk start len =
@@ -704,21 +704,19 @@ concatContracts =
                 total = sum sizes
                 chunks = zipWith mkChunk starts sizes
             -- Act
-            let mergedPure = concatBatches chunks
-            mergedIO <- concatBatchesIO chunks
+            let merged = concatBatches chunks
             -- Assert
-            assertEqual "pure matches IO" mergedIO mergedPure
-            assertEqual "dimensions" (total, 3) (DFI.dataframeDimensions mergedIO)
-            assertEqual "head" (mkChunk 0 25) (sliceRows 0 25 mergedIO)
+            assertEqual "dimensions" (total, 3) (DFI.dataframeDimensions merged)
+            assertEqual "head" (mkChunk 0 25) (sliceRows 0 25 merged)
             assertEqual
                 "tail"
                 (mkChunk (total - 25) 25)
-                (sliceRows (total - 25) 25 mergedIO)
+                (sliceRows (total - 25) 25 merged)
             forM_ (drop 1 starts) $ \seam ->
                 assertEqual
                     ("seam " ++ show seam)
                     (mkChunk (seam - 10) 20)
-                    (sliceRows (seam - 10) 20 mergedIO)
+                    (sliceRows (seam - 10) 20 merged)
     ]
   where
     sliceRows off len df =

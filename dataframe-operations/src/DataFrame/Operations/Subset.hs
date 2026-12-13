@@ -85,9 +85,10 @@ import DataFrame.Internal.Column (
     Column (..),
     Columnable,
     TypedColumn (TColumn),
-    atIndicesStable,
     columnToTextVec,
     findIndices,
+    findIndicesVec,
+    gatherColumnsPar,
     hasMissing,
     maskIndices,
     materializeMerged,
@@ -246,13 +247,13 @@ filterBy condition expr df =
         c' = snd $ dataframeDimensions df
      in
         df
-            { columns = V.map (atIndicesStable indexes) (columns df)
+            { columns = gatherColumnsPar indexes (columns df)
             , dataframeDimensions = (VU.length indexes, c')
             }
 
 filterByVector ::
     forall a b v.
-    (VG.Vector v b, VG.Vector v Int, Columnable a, Columnable b) =>
+    (VG.Vector v b, Columnable a, Columnable b) =>
     T.Text -> v b -> (a -> Bool) -> DataFrame -> DataFrame
 filterByVector filterColumnName column condition df = case testEquality (typeRep @a) (typeRep @b) of
     Nothing ->
@@ -267,11 +268,11 @@ filterByVector filterColumnName column condition df = case testEquality (typeRep
                 )
     Just Refl ->
         let
-            ixs = VG.convert (VG.findIndices condition column)
+            ixs = findIndicesVec Nothing condition column
          in
             df
-                { columns = V.map (atIndicesStable ixs) (columns df)
-                , dataframeDimensions = (VG.length ixs, snd (dataframeDimensions df))
+                { columns = gatherColumnsPar ixs (columns df)
+                , dataframeDimensions = (VU.length ixs, snd (dataframeDimensions df))
                 }
 
 -- | O(k) Filter the dataframe with a boolean expression.
@@ -290,7 +291,7 @@ filter expr df =
         c' = snd $ dataframeDimensions df
      in
         df
-            { columns = V.map (atIndicesStable indexes) (columns df)
+            { columns = gatherColumnsPar indexes (columns df)
             , dataframeDimensions = (VU.length indexes, c')
             }
 
@@ -408,7 +409,7 @@ selectBy xs df = select finalSelection df
 selectRows :: [Int] -> DataFrame -> DataFrame
 selectRows ixs df =
     df
-        { columns = V.map (atIndicesStable ixs') (columns df)
+        { columns = gatherColumnsPar ixs' (columns df)
         , dataframeDimensions = (VU.length ixs', snd (dataframeDimensions df))
         }
   where
@@ -488,7 +489,7 @@ groupByIndices col' =
 rowsAtIndices :: VU.Vector Int -> DataFrame -> DataFrame
 rowsAtIndices ixs df =
     df
-        { columns = V.map (atIndicesStable ixs) (columns df)
+        { columns = gatherColumnsPar ixs (columns df)
         , dataframeDimensions = (VU.length ixs, snd (dataframeDimensions df))
         }
 

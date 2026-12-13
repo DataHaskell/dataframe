@@ -55,7 +55,12 @@ import DataFrame.Internal.Expression.Operators.Nullable (
     NullLift2Result,
  )
 import DataFrame.Internal.Expression.Reflect (Dict (..), ordDict)
-import DataFrame.Internal.Regex (regexMatch, regexMatchAll, regexMatchSpans)
+import DataFrame.Internal.Regex (
+    regexMatch,
+    regexMatchAll,
+    regexMatchSpans,
+    regexValid,
+ )
 import Type.Reflection (typeRep)
 import Prelude hiding (maximum, minimum)
 import Prelude as P
@@ -553,7 +558,7 @@ isNotNull = isJust
 {-# INLINEABLE isNotNull #-}
 
 fromJust :: (Columnable a) => Expr (Maybe a) -> Expr a
-fromJust = liftBuiltin UFromJust Maybe.fromJust Nothing
+fromJust = Unary (MkPartialUnaryOp Maybe.fromJust id (Builtin UFromJust) Nothing)
 {-# SPECIALIZE fromJust :: Expr (Maybe Double) -> Expr Double #-}
 {-# SPECIALIZE fromJust :: Expr (Maybe Int) -> Expr Int #-}
 {-# INLINEABLE fromJust #-}
@@ -641,17 +646,23 @@ splitOn delim = liftBuiltin (USplitOn delim) (T.splitOn delim) Nothing
 
 match :: T.Text -> Expr T.Text -> Expr (Maybe T.Text)
 match regex =
-    liftBuiltin
-        (UMatch regex)
-        (regexMatch regex)
-        Nothing
+    Unary
+        ( MkPartialUnaryOp
+            (regexMatch regex)
+            (if regexValid regex then Just . regexMatch regex else const Nothing)
+            (Builtin (UMatch regex))
+            Nothing
+        )
 
 matchAll :: T.Text -> Expr T.Text -> Expr [T.Text]
 matchAll regex =
-    liftBuiltin
-        (UMatchAll regex)
-        (regexMatchAll regex)
-        Nothing
+    Unary
+        ( MkPartialUnaryOp
+            (regexMatchAll regex)
+            (if regexValid regex then Just . regexMatchAll regex else const Nothing)
+            (Builtin (UMatchAll regex))
+            Nothing
+        )
 
 parseDate ::
     (ParseTime t, Columnable t) => T.Text -> Expr T.Text -> Expr (Maybe t)
@@ -714,7 +725,13 @@ substring start end = App (App (App (Prim (Builtin PSubstring) cut) start) end)
 -- | Position just before or after a regex match; text length if none.
 positionOf :: Occurrence -> T.Text -> MatchBoundary -> Expr T.Text -> Expr Int
 positionOf occ regex boundary =
-    liftBuiltin (UPositionOf occ regex boundary) position Nothing
+    Unary
+        ( MkPartialUnaryOp
+            position
+            (if regexValid regex then Just . position else const Nothing)
+            (Builtin (UPositionOf occ regex boundary))
+            Nothing
+        )
   where
     spansOf = regexMatchSpans regex
     position :: T.Text -> Int
@@ -975,10 +992,13 @@ formatNumberVal desc0 x0
 -- | Parse a date or time string into 'UTCTime' across common formats.
 parseDateTime :: Expr T.Text -> Expr UTCTime
 parseDateTime =
-    liftBuiltin
-        UParseDateTime
-        (Maybe.fromMaybe (error "parseDateTime: unparseable") . parseDateTimeText)
-        Nothing
+    Unary
+        ( MkPartialUnaryOp
+            (Maybe.fromMaybe (error "parseDateTime: unparseable") . parseDateTimeText)
+            parseDateTimeText
+            (Builtin UParseDateTime)
+            Nothing
+        )
 
 parseDateTimeText :: T.Text -> Maybe UTCTime
 parseDateTimeText raw =

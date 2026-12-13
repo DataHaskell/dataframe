@@ -16,13 +16,13 @@ import qualified Data.List as L
 import Debug.Trace (traceMarkerIO)
 import System.Mem (performMajorGC)
 
+import DataFrame.IO.CSV.Fast.Async (pooledSequence)
 import DataFrame.IO.CSV.Fast.Columns
 import DataFrame.IO.CSV.Fast.Passes (NullSpec, PassCol (..))
 import DataFrame.IO.CSV.Fast.TextMerge (mergeTextChunksPar)
 import DataFrame.Internal.Column (Column, forceColumn)
 import DataFrame.Internal.Column.Builder (concatColumns)
 import DataFrame.Internal.Column.Encode (dictCompactColumn)
-import DataFrame.Internal.Control.Concurrent (pooledRun)
 import DataFrame.Operations.Typing (SafeReadMode)
 
 -- | Below this input size the fan-out overhead outweighs the parallelism.
@@ -67,7 +67,8 @@ buildAllColumns nChunks env wanted
         let fields = map snd wanted
             ranges = chunkRanges chunks (ceNumRow env)
         traceMarkerIO "fastcsv:fanout"
-        perChunk <- pooledRun width [runChunk env (zip fields plans) r | r <- ranges]
+        perChunk <-
+            pooledSequence width [runChunk env (zip fields plans) r | r <- ranges]
         traceMarkerIO "fastcsv:join-done"
         let byCol = L.transpose perChunk
         mapM_ (mapM_ (\cc -> cc `seq` pure ())) byCol
@@ -78,7 +79,7 @@ buildAllColumns nChunks env wanted
             mapM
                 (\(wp, cps) -> evaluate (mergeTask width env ranges wp cps))
                 (zip (zip wanted plans) byCol)
-        merged <- pooledRun width tasks
+        merged <- pooledSequence width tasks
         traceMarkerIO "fastcsv:merge-done"
         pure merged
   where

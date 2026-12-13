@@ -33,7 +33,9 @@ import Control.Monad.ST (runST)
 import Data.Bits (
     complement,
     countLeadingZeros,
+    finiteBitSize,
     testBit,
+    unsafeShiftL,
     unsafeShiftR,
     xor,
     (.&.),
@@ -48,10 +50,19 @@ import DataFrame.Errors (DataFrameException (..), TypeErrorContext (..))
 import DataFrame.Internal.Column (
     Column (..),
     Columnable,
-    atIndicesStable,
     bitmapHasNulls,
+    gatherColumnsPar,
     sliceColumn,
     toVector,
+ )
+import DataFrame.Internal.Control.Parallel (
+    chunksFor,
+    concatUnboxed,
+    parChunksWith,
+    parIndicesWith,
+    parThreshold,
+    rwhnfUnit,
+    shouldParallelize,
  )
 import DataFrame.Internal.Data.PackedText (
     packedLength,
@@ -64,6 +75,10 @@ import DataFrame.Internal.DataFrame (
     unsafeGetColumn,
  )
 import DataFrame.Internal.Expression (Expr (Col), getColumns)
+import DataFrame.Internal.Grouping.Direct (
+    rangeOf,
+    visFromGroupAt,
+ )
 import DataFrame.Operations.Core (dimensions)
 import DataFrame.Operations.Transformations (derive)
 import GHC.Float (castDoubleToWord64)
@@ -144,7 +159,7 @@ sortBy sortOrds df
                 [ord] | Just ixs <- radixSortIndices ord df' -> ixs
                 _ -> sortIndices compositeCompare nRows
          in
-            df{columns = V.map (atIndicesStable indexes) (columns df)}
+            df{columns = gatherColumnsPar indexes (columns df)}
   where
     referenced = L.nub (concatMap sortOrderColumns sortOrds)
     missing = referenced L.\\ columnNames df
@@ -174,7 +189,7 @@ topBy offset count sortOrds df
             window = VU.slice offset' (k - offset') (sortIndicesOf cmp leading)
          in
             df
-                { columns = V.map (atIndicesStable window) (columns df)
+                { columns = gatherColumnsPar window (columns df)
                 , dataframeDimensions = (VU.length window, snd (dataframeDimensions df))
                 }
   where
@@ -288,9 +303,328 @@ radixSortIndices ord df = case ord of
             case testEquality (typeRep @b) (typeRep @Double) of
                 Just Refl | VU.any isNaN v -> Nothing
                 _ -> Just ()
-            let flipIf k = if desc then complement k else k
-            Just (radixByKey (VU.map (flipIf . key) v))
+            let !n = VU.length v
+                flipIf k = if desc then complement k else k
+            if n <= 1
+                then Just (VU.enumFromN 0 n)
+                else case tryCountingSortInt desc n v of
+                    Just ixs -> Just ixs
+                    Nothing
+                        | shouldParallelize parThreshold n ->
+                            Just (parRadixByKey n (flipIf . key . VU.unsafeIndex v))
+                        | otherwise ->
+                            Just (radixByKey (VU.map (flipIf . key) v))
         _ -> Nothing
+
+-- | Maximum Int domain span (@16M@) for the 2-pass L1 counting-radix sort.
+countingSortMaxSpan :: Int
+countingSortMaxSpan = 16777216
+
+-- | Parallel stable counting sort for bounded-domain 'Int' columns.
+tryCountingSortInt ::
+    forall b. (Typeable b) => Bool -> Int -> VU.Vector b -> Maybe (VU.Vector Int)
+tryCountingSortInt desc n v
+    | Just Refl <- testEquality (typeRep @b) (typeRep @Int)
+    , shouldParallelize parThreshold n
+    , finiteBitSize (0 :: Int) == 64
+    , n <= 0x7FFFFFFF =
+        let (!mn, !mx) = rangeOf v
+         in if mx == mn
+                then Just (VU.enumFromN 0 n)
+                else
+                    if mx > mn
+                        && (fromIntegral mx - fromIntegral mn :: Word64)
+                            < fromIntegral countingSortMaxSpan
+                        then
+                            let !card = mx - mn + 1
+                                codeAt =
+                                    if desc
+                                        then \i -> mx - VU.unsafeIndex v i
+                                        else \i -> VU.unsafeIndex v i - mn
+                             in Just $
+                                    if card <= 1024
+                                        then countingSortByCode n card codeAt
+                                        else twoPassCountingSortInt desc n card mn mx v
+                        else Nothing
+    | otherwise = Nothing
+
+-- | Per-chunk packed @(code << 32) | row@ entries partitioned by high bits.
+data PackedBucket = PackedBucket
+    { pbOffs :: !(VU.Vector Int)
+    , pbPacked :: !(VU.Vector Int)
+    }
+
+-- | Unboxed 2-pass L1 counting sort over packed @(code << 32) | row@ words.
+twoPassCountingSortInt ::
+    Bool -> Int -> Int -> Int -> Int -> VU.Vector Int -> VU.Vector Int
+twoPassCountingSortInt desc n card !mn !mx v =
+    let !cBits = if card <= 1 then 0 else 64 - countLeadingZeros (card - 1)
+        !shift = max 8 (cBits - 10)
+        !nBuckets = ((card - 1) `unsafeShiftR` shift) + 1
+        !bSpan = 1 `unsafeShiftL` shift
+        chunks =
+            parChunksWith
+                rwhnfUnit
+                (chunksFor parThreshold n)
+                (packCountingChunk desc mn mx shift nBuckets v)
+     in concatUnboxed $
+            parIndicesWith
+                rwhnfUnit
+                nBuckets
+                (sortCountingBucket shift bSpan card chunks)
+
+packCountingChunk ::
+    Bool -> Int -> Int -> Int -> Int -> VU.Vector Int -> Int -> Int -> PackedBucket
+packCountingChunk desc !mn !mx !shift !nBuckets v !lo !hi = runST $ do
+    hist <- VUM.replicate nBuckets (0 :: Int)
+    let codeOf !i =
+            let !x = VU.unsafeIndex v i
+             in if desc then mx - x else x - mn
+        count !i
+            | i >= hi = pure ()
+            | otherwise = do
+                VUM.unsafeModify hist (+ 1) (codeOf i `unsafeShiftR` shift)
+                count (i + 1)
+    count lo
+    bOffs <- VUM.unsafeNew (nBuckets + 1)
+    let prefix !b !acc
+            | b >= nBuckets = VUM.unsafeWrite bOffs nBuckets acc
+            | otherwise = do
+                VUM.unsafeWrite bOffs b acc
+                c <- VUM.unsafeRead hist b
+                VUM.unsafeWrite hist b acc
+                prefix (b + 1) (acc + c)
+    prefix 0 0
+    packed <- VUM.unsafeNew (hi - lo)
+    let scatter !i
+            | i >= hi = pure ()
+            | otherwise = do
+                let !c = codeOf i
+                    !b = c `unsafeShiftR` shift
+                pos <- VUM.unsafeRead hist b
+                VUM.unsafeWrite hist b (pos + 1)
+                VUM.unsafeWrite packed pos ((c `unsafeShiftL` 32) .|. i)
+                scatter (i + 1)
+    scatter lo
+    PackedBucket <$> VU.unsafeFreeze bOffs <*> VU.unsafeFreeze packed
+
+sortCountingBucket ::
+    Int -> Int -> Int -> [PackedBucket] -> Int -> VU.Vector Int
+sortCountingBucket !shift !bSpan !card chunks !b =
+    let !base = b `unsafeShiftL` shift
+        !range = min bSpan (card - base)
+        !total =
+            L.foldl'
+                ( \acc pb ->
+                    acc + VU.unsafeIndex (pbOffs pb) (b + 1) - VU.unsafeIndex (pbOffs pb) b
+                )
+                0
+                chunks
+     in if total <= 0
+            then VU.empty
+            else
+                if range <= 1
+                    then copySingletonBucket total b chunks
+                    else countingSortBucket total base range b chunks
+
+copySingletonBucket :: Int -> Int -> [PackedBucket] -> VU.Vector Int
+copySingletonBucket !total !b chunks = VU.create $ do
+    out <- VUM.unsafeNew total
+    let copyOne !_ [] = pure ()
+        copyOne !d (PackedBucket bo pk : rest) = do
+            let !s = VU.unsafeIndex bo b
+                !e = VU.unsafeIndex bo (b + 1)
+                go !p !k
+                    | p >= e = pure k
+                    | otherwise = do
+                        VUM.unsafeWrite out k (VU.unsafeIndex pk p .&. 0xFFFFFFFF)
+                        go (p + 1) (k + 1)
+            go s d >>= (`copyOne` rest)
+    copyOne 0 chunks
+    pure out
+
+countingSortBucket ::
+    Int -> Int -> Int -> Int -> [PackedBucket] -> VU.Vector Int
+countingSortBucket !total !base !range !b chunks = VU.create $ do
+    hist <- VUM.replicate range (0 :: Int)
+    forM_ chunks $ \(PackedBucket bo pk) -> do
+        let !s = VU.unsafeIndex bo b
+            !e = VU.unsafeIndex bo (b + 1)
+            cnt !p
+                | p >= e = pure ()
+                | otherwise = do
+                    let !j = (VU.unsafeIndex pk p `unsafeShiftR` 32) - base
+                    VUM.unsafeModify hist (+ 1) j
+                    cnt (p + 1)
+        cnt s
+    let prefix !j !acc
+            | j >= range = pure ()
+            | otherwise = do
+                c <- VUM.unsafeRead hist j
+                VUM.unsafeWrite hist j acc
+                prefix (j + 1) (acc + c)
+    prefix 0 0
+    out <- VUM.unsafeNew total
+    forM_ chunks $ \(PackedBucket bo pk) -> do
+        let !s = VU.unsafeIndex bo b
+            !e = VU.unsafeIndex bo (b + 1)
+            place !p
+                | p >= e = pure ()
+                | otherwise = do
+                    let !w = VU.unsafeIndex pk p
+                        !j = (w `unsafeShiftR` 32) - base
+                    pos <- VUM.unsafeRead hist j
+                    VUM.unsafeWrite hist j (pos + 1)
+                    VUM.unsafeWrite out pos (w .&. 0xFFFFFFFF)
+                    place (p + 1)
+        place s
+    pure out
+
+countingSortByCode :: Int -> Int -> (Int -> Int) -> VU.Vector Int
+countingSortByCode n card codeAt =
+    let hists =
+            parChunksWith rwhnfUnit (chunksFor parThreshold n) $ \ !lo !hi ->
+                VU.create $ do
+                    acc <- VUM.replicate card (0 :: Int)
+                    let go !i
+                            | i >= hi = pure ()
+                            | otherwise = do
+                                VUM.unsafeModify acc (+ 1) (codeAt i)
+                                go (i + 1)
+                    go lo
+                    pure acc
+        counts =
+            concatUnboxed $
+                parChunksWith rwhnfUnit (chunksFor 4096 card) $ \ !clo !chi ->
+                    VU.create $ do
+                        out <- VUM.unsafeNew (chi - clo)
+                        let sumC !c
+                                | c >= chi = pure ()
+                                | otherwise = do
+                                    let addH !acc [] = acc
+                                        addH !acc (h : hs) =
+                                            addH (acc + VU.unsafeIndex h c) hs
+                                    VUM.unsafeWrite out (c - clo) (addH 0 hists)
+                                    sumC (c + 1)
+                        sumC clo
+                        pure out
+        !offs = VU.create $ do
+            offsM <- VUM.unsafeNew (card + 1)
+            let scan !c !acc
+                    | c >= card = VUM.unsafeWrite offsM card acc
+                    | otherwise = do
+                        VUM.unsafeWrite offsM c acc
+                        scan (c + 1) (acc + VU.unsafeIndex counts c)
+            scan 0 0
+            pure offsM
+     in visFromGroupAt n card offs codeAt
+
+data MSBChunk
+    = MSBChunk !(VU.Vector Int) !(VU.Vector Word64) !(VU.Vector Int)
+
+-- | Parallel stable MSB-bucketed radix sort skipping constant top bytes.
+parRadixByKey :: Int -> (Int -> Word64) -> VU.Vector Int
+parRadixByKey n keyAt
+    | passes <= 0 = VU.enumFromN 0 n
+    | passes == 1 = countingSortByCode n 256 (\i -> fromIntegral (keyAt i .&. 255))
+    | otherwise =
+        let !topShift = 8 * (passes - 1)
+            !remPasses = passes - 1
+            chunks =
+                parChunksWith rwhnfUnit rowSlices $ \ !lo !hi ->
+                    runST $ do
+                        let !len = hi - lo
+                        hist <- VUM.replicate 256 (0 :: Int)
+                        let count !i
+                                | i >= hi = pure ()
+                                | otherwise = do
+                                    let !b = fromIntegral ((keyAt i `unsafeShiftR` topShift) .&. 255)
+                                    VUM.unsafeModify hist (+ 1) b
+                                    count (i + 1)
+                        count lo
+                        bOffs <- VUM.unsafeNew 257
+                        let prefix !b !acc
+                                | b >= 256 = VUM.unsafeWrite bOffs 256 acc
+                                | otherwise = do
+                                    VUM.unsafeWrite bOffs b acc
+                                    c <- VUM.unsafeRead hist b
+                                    VUM.unsafeWrite hist b acc
+                                    prefix (b + 1) (acc + c)
+                        prefix 0 0
+                        ksM <- VUM.unsafeNew len
+                        rsM <- VUM.unsafeNew len
+                        let scatter !i
+                                | i >= hi = pure ()
+                                | otherwise = do
+                                    let !k = keyAt i
+                                        !b = fromIntegral ((k `unsafeShiftR` topShift) .&. 255)
+                                    pos <- VUM.unsafeRead hist b
+                                    VUM.unsafeWrite hist b (pos + 1)
+                                    VUM.unsafeWrite ksM pos k
+                                    VUM.unsafeWrite rsM pos i
+                                    scatter (i + 1)
+                        scatter lo
+                        MSBChunk
+                            <$> VU.unsafeFreeze bOffs
+                            <*> VU.unsafeFreeze ksM
+                            <*> VU.unsafeFreeze rsM
+         in concatUnboxed $
+                parIndicesWith rwhnfUnit 256 $ \b ->
+                    sortMSBBucket remPasses chunks b
+  where
+    rowSlices = chunksFor parThreshold n
+    !k0 = keyAt 0
+    partVary =
+        parChunksWith rwhnfUnit rowSlices $ \ !lo !hi ->
+            let go !i !acc
+                    | i >= hi = acc
+                    | otherwise = go (i + 1) (acc .|. (keyAt i `xor` k0))
+             in go lo 0
+    !varying = L.foldl' (.|.) 0 partVary
+    !passes = (64 - countLeadingZeros varying + 7) `quot` 8
+
+sortMSBBucket :: Int -> [MSBChunk] -> Int -> VU.Vector Int
+sortMSBBucket remPasses chunks !b
+    | total <= 0 = VU.empty
+    | otherwise = VU.create $ do
+        pairs <- VUM.unsafeNew total
+        let copyChunks !dst [] = pure ()
+            copyChunks !dst (MSBChunk bOffs ks rs : rest) = do
+                let !s = VU.unsafeIndex bOffs b
+                    !e = VU.unsafeIndex bOffs (b + 1)
+                    fill !p !d
+                        | p >= e = pure d
+                        | otherwise = do
+                            VUM.unsafeWrite
+                                pairs
+                                d
+                                (VU.unsafeIndex ks p, VU.unsafeIndex rs p)
+                            fill (p + 1) (d + 1)
+                dst' <- fill s dst
+                copyChunks dst' rest
+        copyChunks 0 chunks
+        when (total > 1) $
+            VA.radixSortBy
+                remPasses
+                256
+                (\p (k, _) -> fromIntegral ((k `unsafeShiftR` (8 * p)) .&. 255))
+                pairs
+        out <- VUM.unsafeNew total
+        let extract !j
+                | j >= total = pure ()
+                | otherwise = do
+                    (_, r) <- VUM.unsafeRead pairs j
+                    VUM.unsafeWrite out j r
+                    extract (j + 1)
+        extract 0
+        pure out
+  where
+    !total =
+        L.foldl'
+            ( \acc (MSBChunk bOffs _ _) -> acc + VU.unsafeIndex bOffs (b + 1) - VU.unsafeIndex bOffs b
+            )
+            0
+            chunks
 
 -- | An unsigned key whose order matches the type's 'compare' order.
 orderKey :: forall b. (Typeable b) => Maybe (b -> Word64)
@@ -346,7 +680,7 @@ shuffle pureGen df =
     let
         indexes = shuffledIndices pureGen (fst (dimensions df))
      in
-        df{columns = V.map (atIndicesStable indexes) (columns df)}
+        df{columns = gatherColumnsPar indexes (columns df)}
 
 shuffledIndices :: (HasCallStack, RandomGen g) => g -> Int -> VU.Vector Int
 shuffledIndices pureGen k

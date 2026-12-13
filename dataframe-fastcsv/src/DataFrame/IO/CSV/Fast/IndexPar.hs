@@ -20,8 +20,8 @@ import Foreign.Marshal.Array (advancePtr)
 import Foreign.Storable (peek)
 
 import Control.Concurrent (getNumCapabilities)
+import DataFrame.IO.CSV.Fast.Async (pooledSequence)
 import DataFrame.IO.CSV.Fast.Index (byteStringView, lf, quote, scalarScan)
-import DataFrame.Internal.Control.Concurrent (pooledRun)
 
 foreign import capi "process_csv.h count_delimiters_chunk"
     count_delimiters_chunk ::
@@ -77,7 +77,7 @@ scanParallel nWorkers separator contentLen file filePtr = do
         cBool b = if b then 1 else 0 :: CInt
     -- Quote parity at each range start (prefix-xor of quote counts).
     quoteCounts <-
-        pooledRun
+        pooledSequence
             width
             [ pure $! BS.count quote (BS.take len (BS.drop off contentBS))
             | (off, len) <- ranges
@@ -86,7 +86,7 @@ scanParallel nWorkers separator contentLen file filePtr = do
         starts = zip ranges parities
     -- Pass 1 (parallel): exact per-range delimiter / row-end counts.
     counts <-
-        pooledRun
+        pooledSequence
             width
             [ alloca $ \nlPtr -> do
                 d <-
@@ -112,7 +112,7 @@ scanParallel nWorkers separator contentLen file filePtr = do
     VSM.unsafeWith delimsMV $ \dPtr ->
         VSM.unsafeWith rowEndsMV $ \rePtr -> do
             _ <-
-                pooledRun
+                pooledSequence
                     width
                     [ alloca $ \rcPtr ->
                         emit_delimiter_indices_chunk

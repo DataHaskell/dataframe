@@ -28,14 +28,6 @@ module DataFrame.Synthesis.Engine.Types (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (
-    SomeAsyncException (..),
-    SomeException,
-    catch,
-    evaluate,
-    fromException,
-    throwIO,
- )
 import Data.Bits (Bits (..), xor)
 import Data.Int (Int16, Int32, Int64, Int8)
 import qualified Data.IntSet as IS
@@ -46,7 +38,6 @@ import Data.Type.Equality (testEquality, (:~:) (Refl))
 import qualified Data.Vector as V
 import Data.Word (Word16, Word32, Word64, Word8)
 import GHC.Float (castDoubleToWord64, castFloatToWord32)
-import System.IO.Unsafe (unsafePerformIO)
 import Type.Reflection (Typeable, typeRep)
 
 import DataFrame.Internal.Column (
@@ -66,7 +57,7 @@ import DataFrame.Internal.Expression (
     primName,
     unOpName,
  )
-import DataFrame.Internal.Interpreter (interpret)
+import DataFrame.Internal.Interpreter (interpretSafe)
 import DataFrame.Operations.Subset (selectRows)
 import DataFrame.Synthesis.Internal.Spec (LossObjective (..))
 
@@ -226,7 +217,7 @@ costOfExpr (WeightedCost ws) root = go root
 -- | Evaluate a candidate expression over a DataFrame into a boxed Vector.
 evalVectorOn ::
     forall a. (Columnable a) => DataFrame -> Expr a -> Maybe (V.Vector a)
-evalVectorOn df expr = case interpret @a df expr of
+evalVectorOn df expr = case interpretSafe @a df expr of
     Right (TColumn col) -> either (const Nothing) Just (toVector @a @V.Vector col)
     Left _ -> Nothing
 
@@ -245,20 +236,14 @@ evalKept ::
     forall a.
     (Columnable a) =>
     DataFrame -> Expr a -> Maybe (Column, V.Vector a, Word64)
-evalKept df expr = unsafePerformIO (run `catch` recover)
-  where
-    -- Hashing forces every element, so a partial candidate fails here.
-    run = evaluate $ case interpret @a df expr of
+evalKept df expr = case interpretSafe @a df expr of
+    Left _ -> Nothing
+    Right (TColumn col) -> case toVector @a @V.Vector col of
         Left _ -> Nothing
-        Right (TColumn col) -> case toVector @a @V.Vector col of
-            Left _ -> Nothing
-            Right vec ->
-                let !h = fnvHashVector vec
-                 in if validValues vec then Just (col, vec, h) else Nothing
-    recover :: SomeException -> IO (Maybe (Column, V.Vector a, Word64))
-    recover e = case fromException e of
-        Just (SomeAsyncException _) -> throwIO e
-        Nothing -> pure Nothing
+        Right vec ->
+            let !h = fnvHashVector vec
+             in if validValues vec then Just (col, vec, h) else Nothing
+  where
     validValues :: V.Vector a -> Bool
     validValues v
         | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =

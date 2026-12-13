@@ -5,7 +5,9 @@
 module Operations.ParallelGroupBy where
 
 import qualified Data.ByteString as BS
+import qualified Data.List as L
 import qualified Data.Map.Strict as M
+import Data.Ord (Down (..))
 import qualified Data.Text as T
 import qualified Data.Text.Array as A
 import qualified Data.Text.Encoding as TE
@@ -228,6 +230,115 @@ skewedTextParity filtered = TestCase $ do
         "skewed packed text: par == seq"
         (sameGrouping (groupByPar ["k"] df) (groupBySeq ["k"] df))
 
+-- | Frame exercising 'topK' and 'bottomK' with NaNs, ties, and small groups.
+topKFrame :: Int -> DD.DataFrame
+topKFrame n =
+    D.fromColumns
+        [ mkInt "gk" [gk i | i <- [0 .. n - 1]]
+        , mkDouble "vd" [vd i | i <- [0 .. n - 1]]
+        , mkInt "vi" [vi i | i <- [0 .. n - 1]]
+        ]
+  where
+    gk i
+        | i == 0 = 0
+        | i <= 2 = 1
+        | otherwise = 2 + (i `mod` 29)
+    vd i
+        | i == 1 || i == 2 = 0 / 0
+        | i >= 3 && i `mod` 11 == 0 = 0 / 0
+        | otherwise = fromIntegral ((i * 17) `mod` 23 - 11) * 0.5
+    vi i = (i * 19) `mod` 29 - 14
+
+type TopKRow =
+    ([Double], [Double], [Double], [Double], [Int], [Int], [Int], [Int])
+
+-- | Verify 'topK' and 'bottomK' across direct, seq, par, and a List oracle.
+topKParityAndOracle :: Int -> Test
+topKParityAndOracle n = TestCase $ do
+    let df = topKFrame n
+        vd = F.double "vd"
+        vi = F.int "vi"
+        aggs =
+            [ "td2" F..= F.topK 2 vd
+            , "bd2" F..= F.bottomK 2 vd
+            , "td5" F..= F.topK 5 vd
+            , "bd5" F..= F.bottomK 5 vd
+            , "ti2" F..= F.topK 2 vi
+            , "bi2" F..= F.bottomK 2 vi
+            , "ti5" F..= F.topK 5 vi
+            , "bi5" F..= F.bottomK 5 vi
+            ]
+        directRes = D.aggregate aggs (D.groupBy ["gk"] df)
+        seqRes = D.aggregate aggs (groupBySeq ["gk"] df)
+        parRes = D.aggregate aggs (groupByPar ["gk"] df)
+        oracle = topKOracle n
+    assertEqual ("topK seq==par n=" ++ show n) seqRes parRes
+    assertEqual ("topK direct==oracle n=" ++ show n) oracle (keyedTopK directRes)
+    assertEqual ("topK par==oracle n=" ++ show n) oracle (keyedTopK parRes)
+
+topKOracle :: Int -> M.Map Int TopKRow
+topKOracle n =
+    M.map finalize $
+        L.foldl'
+            (\m (k, d, j) -> M.insertWith (++) k [(d, j)] m)
+            M.empty
+            [(gk i, vd i, vi i) | i <- [0 .. n - 1]]
+  where
+    gk i
+        | i == 0 = 0
+        | i <= 2 = 1
+        | otherwise = 2 + (i `mod` 29)
+    vd i
+        | i == 1 || i == 2 = 0 / 0
+        | i >= 3 && i `mod` 11 == 0 = 0 / 0
+        | otherwise = fromIntegral ((i * 17) `mod` 23 - 11) * 0.5
+    vi i = (i * 19) `mod` 29 - 14
+    finalize pairs =
+        let ds = [d | (d, _) <- pairs, not (isNaN d)]
+            is = [j | (_, j) <- pairs]
+            topD k = take k (L.sortOn Down ds)
+            botD k = take k (L.sort ds)
+            topI k = take k (L.sortOn Down is)
+            botI k = take k (L.sort is)
+         in (topD 2, botD 2, topD 5, botD 5, topI 2, botI 2, topI 5, botI 5)
+
+keyedTopK :: DD.DataFrame -> M.Map Int TopKRow
+keyedTopK res =
+    M.fromList
+        [ ( k
+          ,
+              ( td2 !! i
+              , bd2 !! i
+              , td5 !! i
+              , bd5 !! i
+              , ti2 !! i
+              , bi2 !! i
+              , ti5 !! i
+              , bi5 !! i
+              )
+          )
+        | (i, k) <- zip [0 ..] gk
+        ]
+  where
+    colInt name = case DD.getColumn name res of
+        Just c -> DI.toList @Int c
+        Nothing -> error ("missing column " ++ T.unpack name)
+    colDblL name = case DD.getColumn name res of
+        Just c -> DI.toList @[Double] c
+        Nothing -> error ("missing column " ++ T.unpack name)
+    colIntL name = case DD.getColumn name res of
+        Just c -> DI.toList @[Int] c
+        Nothing -> error ("missing column " ++ T.unpack name)
+    gk = colInt "gk"
+    td2 = colDblL "td2"
+    bd2 = colDblL "bd2"
+    td5 = colDblL "td5"
+    bd5 = colDblL "bd5"
+    ti2 = colIntL "ti2"
+    bi2 = colIntL "bi2"
+    ti5 = colIntL "ti5"
+    bi5 = colIntL "bi5"
+
 tests :: [Test]
 tests =
     [ TestLabel ("skewedTextParity " ++ show f) (skewedTextParity f)
@@ -244,3 +355,6 @@ tests =
            | n <- [1, 50, 4999, 200001]
            ]
         ++ [TestLabel ("momentOracle " ++ show n) (momentOracle n) | n <- [50, 200001]]
+        ++ [ TestLabel ("topKParityAndOracle " ++ show n) (topKParityAndOracle n)
+           | n <- [60, 250, 200001]
+           ]

@@ -35,7 +35,7 @@ import qualified Data.Vector.Unboxed.Mutable as VUM
 import Type.Reflection (Typeable, typeRep)
 
 import DataFrame.Internal.Column.Operations (parGenerateUnboxedInline)
-import DataFrame.Internal.Control.Concurrent (parThreshold, parallelChunks)
+import DataFrame.Internal.Control.Parallel (parChunks, parThreshold)
 import DataFrame.Internal.Data.PackedText (
     PackedOffsets (..),
     PackedTextData (..),
@@ -44,7 +44,6 @@ import DataFrame.Internal.Data.PackedText (
     sliceEqBytes,
  )
 import DataFrame.Internal.Expression.OpId (BinOpId (..))
-import System.IO.Unsafe (unsafePerformIO)
 
 -- | One side of an operation: the same value in every row, or one per row.
 data Operand a = Literal !a | Column !(VU.Vector a)
@@ -259,11 +258,11 @@ packedCharCount p@(PackedTextData arr offs sel _) = case (sel, offs) of
 
 -- | @sum (map f v)@ as one parallel loop with no intermediate column.
 parSumBy :: (VU.Unbox a, Num b) => (a -> b) -> VU.Vector a -> b
-parSumBy f v = unsafePerformIO $ do
-    parts <-
-        parallelChunks parThreshold (VU.length v) (\lo hi -> pure $! go lo hi 0)
-    pure $! sum parts
+parSumBy f v =
+    sumStrict 0 (parChunks parThreshold (VU.length v) (\lo hi -> go lo hi 0))
   where
+    sumStrict !acc [] = acc
+    sumStrict !acc (x : xs) = sumStrict (acc + x) xs
     go !i !hi !acc
         | i >= hi = acc
         | otherwise = go (i + 1) hi (acc + f (VU.unsafeIndex v i))

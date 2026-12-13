@@ -921,6 +921,77 @@ maybeStatsReportMissingColumn =
     threw :: Either SomeException (Maybe Double) -> Bool
     threw = either (const True) (const False)
 
+type AllMaybeSchema =
+    '[ '("i", Maybe Int)
+     , '("d", Maybe Double)
+     , '("s", Maybe T.Text)
+     ]
+
+-- | Non-null columns freeze into 'Maybe' schemas with all-valid bitmaps.
+freezeNonNullIntoMaybe :: Test
+freezeNonNullIntoMaybe = TestCase $ do
+    let df =
+            D.fromColumns
+                [ "i" =: ([1, 2, 3] :: [Int])
+                , "d" =: ([1.5, 2.5, 3.5] :: [Double])
+                , "s" =: (["a", "b", "c"] :: [T.Text])
+                ]
+    tdf <- case DT.freezeWithError @AllMaybeSchema df of
+        Left err -> assertFailure ("expected freeze to succeed: " ++ T.unpack err)
+        Right ok -> pure ok
+    assertEqual
+        "Maybe Int values"
+        [Just 1, Just 2, Just 3]
+        (DT.columnAsList @"i" tdf)
+    assertEqual
+        "Maybe Double values"
+        [Just 1.5, Just 2.5, Just 3.5]
+        (DT.columnAsList @"d" tdf)
+    assertEqual
+        "Maybe Text values"
+        [Just "a", Just "b", Just "c"]
+        (DT.columnAsList @"s" tdf)
+    assertEqual
+        "derive over promoted Maybe Int"
+        [Just (2 :: Int), Just 3, Just 4]
+        (DT.columnAsList @"r" (DT.derive @"r" (TE.col @"i" TE..+ TE.lit (1 :: Int)) tdf))
+    assertEqual
+        "impute over promoted Maybe Int"
+        [1, 2, 3 :: Int]
+        (DT.columnAsList @"i" (DT.impute @"i" (0 :: Int) tdf))
+
+-- | Empty non-null columns freeze into 'Maybe' schemas without error.
+freezeEmptyIntoMaybe :: Test
+freezeEmptyIntoMaybe = TestCase $ do
+    let df =
+            D.fromColumns
+                [ "i" =: ([] :: [Int])
+                , "d" =: ([] :: [Double])
+                , "s" =: ([] :: [T.Text])
+                ]
+    case DT.freezeWithError @AllMaybeSchema df of
+        Left err -> assertFailure ("expected empty freeze to succeed: " ++ T.unpack err)
+        Right tdf ->
+            assertEqual "empty Maybe Int" ([] :: [Maybe Int]) (DT.columnAsList @"i" tdf)
+
+-- | Nullable columns must still fail to freeze into non-null schemas.
+freezeNullableRejectsNonNull :: Test
+freezeNullableRejectsNonNull = TestCase $ do
+    let df = D.fromColumns ["i" =: ([Just 1, Nothing] :: [Maybe Int])]
+    assertBool
+        "nullable -> non-null must fail"
+        ( case DT.freezeWithError @'[ '("i", Int)] df of
+            Left _ -> True
+            Right _ -> False
+        )
+    assertBool
+        "Int -> Maybe Double must fail"
+        ( case DT.freezeWithError @'[ '("i", Maybe Double)]
+            (D.fromColumns ["i" =: ([1, 2] :: [Int])]) of
+            Left _ -> True
+            Right _ -> False
+        )
+
 tests :: [Test]
 tests =
     [ TestLabel "sumMaybeOverInterleavedGroups" sumMaybeOverInterleavedGroups
@@ -979,4 +1050,7 @@ tests =
     , TestLabel "typedAddMaybeIntMaybeDouble" typedAddMaybeIntMaybeDouble
     , TestLabel "typedSubIntDouble" typedSubIntDouble
     , TestLabel "typedMulIntDouble" typedMulIntDouble
+    , TestLabel "freezeNonNullIntoMaybe" freezeNonNullIntoMaybe
+    , TestLabel "freezeEmptyIntoMaybe" freezeEmptyIntoMaybe
+    , TestLabel "freezeNullableRejectsNonNull" freezeNullableRejectsNonNull
     ]

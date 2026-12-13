@@ -11,13 +11,14 @@ module DataFrame.Internal.Aggregation.Kernel.Moments (
     momentScatter,
     momentScatterPar,
     momentStreamPar,
+    momentStreamParWith,
+    momentStreamParLookup,
 ) where
 
 import Control.Monad.ST (runST)
 import Data.Type.Equality (TestEquality (..), type (:~:) (Refl))
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
-import System.IO.Unsafe (unsafePerformIO)
 import Type.Reflection (typeRep)
 
 import DataFrame.Internal.Aggregation.Kernel.Scatter (
@@ -28,13 +29,17 @@ import DataFrame.Internal.Aggregation.Kernel.Scatter (
  )
 import DataFrame.Internal.Aggregation.Reduction (cleanDoubleVector)
 import DataFrame.Internal.Column (Column (..), fromUnboxedVector)
-import DataFrame.Internal.Control.Concurrent (
+import DataFrame.Internal.Control.Parallel (
     capabilities,
-    forkJoin,
+    chunksFor,
+    concatUnboxed,
+    parBoundsWith,
+    parChunksWith,
     parThreshold,
-    parallelBounds_,
+    rwhnfUnit,
     shouldParallelize,
  )
+import DataFrame.Internal.DataFrame (GroupLookup (..), fillGroupBlock)
 
 -- | Whether to fan out at this row count.
 shouldPar :: Int -> Bool
@@ -50,34 +55,52 @@ data Moments = Moments
     , mSxy :: Column
     }
 
+-- | Strict six-vector slice so WHNF forces every vector inside a spark.
+data MomentVecs = MomentVecs
+    { mvCnt :: !(VU.Vector Int)
+    , mvSx :: !(VU.Vector Double)
+    , mvSy :: !(VU.Vector Double)
+    , mvSxx :: !(VU.Vector Double)
+    , mvSyy :: !(VU.Vector Double)
+    , mvSxy :: !(VU.Vector Double)
+    }
+
+toMoments :: MomentVecs -> Moments
+toMoments (MomentVecs cnt sx sy sxx syy sxy) =
+    Moments
+        { mN = fromUnboxedVector cnt
+        , mSx = fromUnboxedVector sx
+        , mSy = fromUnboxedVector sy
+        , mSxx = fromUnboxedVector sxx
+        , mSyy = fromUnboxedVector syy
+        , mSxy = fromUnboxedVector sxy
+        }
+
+concatMomentSlices :: [MomentVecs] -> Moments
+concatMomentSlices [single] = toMoments single
+concatMomentSlices slices =
+    Moments
+        { mN = fromUnboxedVector (concatUnboxed (map mvCnt slices))
+        , mSx = fromUnboxedVector (concatUnboxed (map mvSx slices))
+        , mSy = fromUnboxedVector (concatUnboxed (map mvSy slices))
+        , mSxx = fromUnboxedVector (concatUnboxed (map mvSxx slices))
+        , mSyy = fromUnboxedVector (concatUnboxed (map mvSyy slices))
+        , mSxy = fromUnboxedVector (concatUnboxed (map mvSxy slices))
+        }
+
 -- | One pass over two Double-coercible columns filling the count and sums.
 momentScatter :: VU.Vector Int -> Int -> Column -> Column -> Maybe Moments
 momentScatter g nGroups colX colY = do
     xs <- cleanDoubleVector colX
     ys <- cleanDoubleVector colY
-    let (cnt, sx, sy, sxx, syy, sxy) = momentPass g nGroups xs ys
-    pure
-        Moments
-            { mN = fromUnboxedVector cnt
-            , mSx = fromUnboxedVector sx
-            , mSy = fromUnboxedVector sy
-            , mSxx = fromUnboxedVector sxx
-            , mSyy = fromUnboxedVector syy
-            , mSxy = fromUnboxedVector sxy
-            }
+    pure (toMoments (momentPass g nGroups xs ys))
 
 momentPass ::
     VU.Vector Int ->
     Int ->
     VU.Vector Double ->
     VU.Vector Double ->
-    ( VU.Vector Int
-    , VU.Vector Double
-    , VU.Vector Double
-    , VU.Vector Double
-    , VU.Vector Double
-    , VU.Vector Double
-    )
+    MomentVecs
 momentPass g nGroups xs ys = runST $ do
     cnt <- VUM.replicate nGroups (0 :: Int)
     sx <- VUM.replicate nGroups (0 :: Double)
@@ -86,7 +109,8 @@ momentPass g nGroups xs ys = runST $ do
     syy <- VUM.replicate nGroups (0 :: Double)
     sxy <- VUM.replicate nGroups (0 :: Double)
     let n = VU.length xs
-        bump arr k d = VUM.unsafeRead arr k >>= \c -> VUM.unsafeWrite arr k (c + d)
+        bump arr k d =
+            VUM.unsafeRead arr k >>= \c -> VUM.unsafeWrite arr k (c + d)
         go !i
             | i >= n = pure ()
             | otherwise = do
@@ -101,7 +125,7 @@ momentPass g nGroups xs ys = runST $ do
                 bump sxy k (x * y)
                 go (i + 1)
     go 0
-    (,,,,,)
+    MomentVecs
         <$> VU.unsafeFreeze cnt
         <*> VU.unsafeFreeze sx
         <*> VU.unsafeFreeze sy
@@ -120,65 +144,79 @@ momentScatterPar vis offs nGroups colX colY
         ys <- cleanDoubleVector colY
         let !caps = capabilities
             !bounds = groupRangeBounds offs nGroups caps
-        pure (unsafePerformIO (momentPar vis offs nGroups xs ys caps bounds))
+        pure (momentPar vis offs xs ys caps bounds)
 {-# NOINLINE momentScatterPar #-}
 
 momentPar ::
     VU.Vector Int ->
     VU.Vector Int ->
-    Int ->
     VU.Vector Double ->
     VU.Vector Double ->
     Int ->
     VU.Vector Int ->
-    IO Moments
-momentPar vis offs nGroups xs ys caps bounds = do
-    cnt <- VUM.replicate nGroups (0 :: Int)
-    sx <- VUM.replicate nGroups (0 :: Double)
-    sy <- VUM.replicate nGroups (0 :: Double)
-    sxx <- VUM.replicate nGroups (0 :: Double)
-    syy <- VUM.replicate nGroups (0 :: Double)
-    sxy <- VUM.replicate nGroups (0 :: Double)
-    parallelBounds_ caps bounds $ \gs ge ->
-        -- The six running sums carried in registers per group, written once.
-        let grp !g
-                | g >= ge = pure ()
-                | otherwise = do
-                    let !e = VU.unsafeIndex offs (g + 1)
-                        inner !pos !ax !ay !axx !ayy !axy
-                            | pos >= e = do
-                                VUM.unsafeWrite sx g ax
-                                VUM.unsafeWrite sy g ay
-                                VUM.unsafeWrite sxx g axx
-                                VUM.unsafeWrite syy g ayy
-                                VUM.unsafeWrite sxy g axy
-                            | otherwise =
-                                let !row = VU.unsafeIndex vis pos
-                                    !x = VU.unsafeIndex xs row
-                                    !y = VU.unsafeIndex ys row
-                                 in inner
-                                        (pos + 1)
-                                        (ax + x)
-                                        (ay + y)
-                                        (axx + x * x)
-                                        (ayy + y * y)
-                                        (axy + x * y)
-                        !s0 = VU.unsafeIndex offs g
-                    VUM.unsafeWrite cnt g (e - s0)
-                    inner s0 0 0 0 0 0
-                    grp (g + 1)
-         in grp gs
-    Moments . fromUnboxedVector
-        <$> VU.unsafeFreeze cnt
-        <*> (fromUnboxedVector <$> VU.unsafeFreeze sx)
-        <*> (fromUnboxedVector <$> VU.unsafeFreeze sy)
-        <*> (fromUnboxedVector <$> VU.unsafeFreeze sxx)
-        <*> (fromUnboxedVector <$> VU.unsafeFreeze syy)
-        <*> (fromUnboxedVector <$> VU.unsafeFreeze sxy)
+    Moments
+momentPar vis offs xs ys caps bounds =
+    concatMomentSlices $
+        parBoundsWith rwhnfUnit caps bounds $ \ !gs !ge ->
+            runST $ do
+                let !len = ge - gs
+                cnt <- VUM.unsafeNew len
+                sx <- VUM.unsafeNew len
+                sy <- VUM.unsafeNew len
+                sxx <- VUM.unsafeNew len
+                syy <- VUM.unsafeNew len
+                sxy <- VUM.unsafeNew len
+                let grp !g
+                        | g >= ge = pure ()
+                        | otherwise = do
+                            let !j = g - gs
+                                !e = VU.unsafeIndex offs (g + 1)
+                                inner !pos !ax !ay !axx !ayy !axy
+                                    | pos >= e = do
+                                        VUM.unsafeWrite sx j ax
+                                        VUM.unsafeWrite sy j ay
+                                        VUM.unsafeWrite sxx j axx
+                                        VUM.unsafeWrite syy j ayy
+                                        VUM.unsafeWrite sxy j axy
+                                    | otherwise =
+                                        let !row = VU.unsafeIndex vis pos
+                                            !x = VU.unsafeIndex xs row
+                                            !y = VU.unsafeIndex ys row
+                                         in inner
+                                                (pos + 1)
+                                                (ax + x)
+                                                (ay + y)
+                                                (axx + x * x)
+                                                (ayy + y * y)
+                                                (axy + x * y)
+                                !s0 = VU.unsafeIndex offs g
+                            VUM.unsafeWrite cnt j (e - s0)
+                            inner s0 0 0 0 0 0
+                            grp (g + 1)
+                grp gs
+                MomentVecs
+                    <$> VU.unsafeFreeze cnt
+                    <*> VU.unsafeFreeze sx
+                    <*> VU.unsafeFreeze sy
+                    <*> VU.unsafeFreeze sxx
+                    <*> VU.unsafeFreeze syy
+                    <*> VU.unsafeFreeze sxy
 
 -- | Streaming counterpart of 'momentScatterPar' over typed value columns.
 momentStreamPar :: VU.Vector Int -> Int -> Column -> Column -> Maybe Moments
-momentStreamPar rtg nGroups colX colY
+momentStreamPar rtg = momentStreamParLookup (VU.length rtg) (DirectGroupIds rtg)
+{-# NOINLINE momentStreamPar #-}
+
+-- | Like 'momentStreamPar' over a direct per-row group-index lookup function.
+momentStreamParWith ::
+    Int -> (Int -> Int) -> Int -> Column -> Column -> Maybe Moments
+momentStreamParWith nRows gidAt = momentStreamParLookup nRows (ComputedGroupId gidAt)
+{-# NOINLINE momentStreamParWith #-}
+
+-- | Like 'momentStreamPar' over an unboxed 'GroupLookup' descriptor.
+momentStreamParLookup ::
+    Int -> GroupLookup -> Int -> Column -> Column -> Maybe Moments
+momentStreamParLookup nRows gl nGroups colX colY
     | nGroups <= 0 || nGroups > streamGroupCap = Nothing
     | otherwise = case (colX, colY) of
         ( UnboxedColumn Nothing (vx :: VU.Vector x)
@@ -186,165 +224,169 @@ momentStreamPar rtg nGroups colX colY
             )
                 | Just Refl <- testEquality (typeRep @x) (typeRep @Int)
                 , Just Refl <- testEquality (typeRep @y) (typeRep @Int) ->
-                    Just (momentStreamII rtg nGroups vx vy)
+                    Just (momentStreamII nRows gl nGroups vx vy)
                 | Just Refl <- testEquality (typeRep @x) (typeRep @Int)
                 , Just Refl <- testEquality (typeRep @y) (typeRep @Double) ->
-                    Just (momentStreamID rtg nGroups vx vy)
+                    Just (momentStreamID nRows gl nGroups vx vy)
                 | Just Refl <- testEquality (typeRep @x) (typeRep @Double)
                 , Just Refl <- testEquality (typeRep @y) (typeRep @Int) ->
-                    Just (momentStreamDI rtg nGroups vx vy)
+                    Just (momentStreamDI nRows gl nGroups vx vy)
                 | Just Refl <- testEquality (typeRep @x) (typeRep @Double)
                 , Just Refl <- testEquality (typeRep @y) (typeRep @Double) ->
-                    Just (momentStreamDD rtg nGroups vx vy)
+                    Just (momentStreamDD nRows gl nGroups vx vy)
         _ -> Nothing
-{-# NOINLINE momentStreamPar #-}
+{-# NOINLINE momentStreamParLookup #-}
 
 -- | Monomorphic entry points for the 'testEquality' dispatch.
 momentStreamII ::
-    VU.Vector Int -> Int -> VU.Vector Int -> VU.Vector Int -> Moments
+    Int -> GroupLookup -> Int -> VU.Vector Int -> VU.Vector Int -> Moments
 momentStreamII = momentStreamTyped
 {-# NOINLINE momentStreamII #-}
 
 momentStreamID ::
-    VU.Vector Int -> Int -> VU.Vector Int -> VU.Vector Double -> Moments
+    Int -> GroupLookup -> Int -> VU.Vector Int -> VU.Vector Double -> Moments
 momentStreamID = momentStreamTyped
 {-# NOINLINE momentStreamID #-}
 
 momentStreamDI ::
-    VU.Vector Int -> Int -> VU.Vector Double -> VU.Vector Int -> Moments
+    Int -> GroupLookup -> Int -> VU.Vector Double -> VU.Vector Int -> Moments
 momentStreamDI = momentStreamTyped
 {-# NOINLINE momentStreamDI #-}
 
 momentStreamDD ::
-    VU.Vector Int -> Int -> VU.Vector Double -> VU.Vector Double -> Moments
+    Int -> GroupLookup -> Int -> VU.Vector Double -> VU.Vector Double -> Moments
 momentStreamDD = momentStreamTyped
 {-# NOINLINE momentStreamDD #-}
-
--- | The six per-group running sums of one worker chunk.
-data MomentAcc = MomentAcc
-    { maCnt :: !(VUM.IOVector Int)
-    , maSx :: !(VUM.IOVector Double)
-    , maSy :: !(VUM.IOVector Double)
-    , maSxx :: !(VUM.IOVector Double)
-    , maSyy :: !(VUM.IOVector Double)
-    , maSxy :: !(VUM.IOVector Double)
-    }
-
-newMomentAcc :: Int -> IO MomentAcc
-newMomentAcc nGroups =
-    MomentAcc
-        <$> VUM.replicate nGroups 0
-        <*> VUM.replicate nGroups 0
-        <*> VUM.replicate nGroups 0
-        <*> VUM.replicate nGroups 0
-        <*> VUM.replicate nGroups 0
-        <*> VUM.replicate nGroups 0
 
 momentStreamTyped ::
     forall a b.
     (VU.Unbox a, VU.Unbox b, Real a, Real b) =>
-    VU.Vector Int ->
+    Int ->
+    GroupLookup ->
     Int ->
     VU.Vector a ->
     VU.Vector b ->
     Moments
--- SPECIALIZE keeps per-element @realToFrac@ from going through 'Rational'.
 {-# SPECIALIZE momentStreamTyped ::
-    VU.Vector Int -> Int -> VU.Vector Int -> VU.Vector Int -> Moments
+    Int -> GroupLookup -> Int -> VU.Vector Int -> VU.Vector Int -> Moments
     #-}
 {-# SPECIALIZE momentStreamTyped ::
-    VU.Vector Int -> Int -> VU.Vector Int -> VU.Vector Double -> Moments
+    Int -> GroupLookup -> Int -> VU.Vector Int -> VU.Vector Double -> Moments
     #-}
 {-# SPECIALIZE momentStreamTyped ::
-    VU.Vector Int -> Int -> VU.Vector Double -> VU.Vector Int -> Moments
+    Int -> GroupLookup -> Int -> VU.Vector Double -> VU.Vector Int -> Moments
     #-}
 {-# SPECIALIZE momentStreamTyped ::
-    VU.Vector Int -> Int -> VU.Vector Double -> VU.Vector Double -> Moments
+    Int -> GroupLookup -> Int -> VU.Vector Double -> VU.Vector Double -> Moments
     #-}
-momentStreamTyped rtg nGroups vx vy = unsafePerformIO $ do
-    let !n = VU.length rtg
-        !caps' = if shouldPar n then capabilities else 1
-        !per = (max 1 n + caps' - 1) `div` caps'
-    parts <-
-        forkJoin
-            [ momentStreamChunk rtg nGroups vx vy lo hi
-            | w <- [0 .. caps' - 1]
-            , let lo = min n (w * per)
-            , let hi = min n (lo + per)
-            ]
-    case parts of
-        [] -> error "momentStreamTyped: no partials"
-        (p0 : rest) -> do
-            _ <-
-                forkJoin
-                    [ mapM_ (\p -> mergeMomentRange p0 p lo hi) rest
-                    | (lo, hi) <- groupSlices nGroups
-                    ]
-            freezeMoments p0
+momentStreamTyped n gl nGroups vx vy =
+    let rowSlices
+            | n <= 0 = [(0, 0)]
+            | otherwise = chunksFor parThreshold n
+        parts =
+            parChunksWith rwhnfUnit rowSlices (momentStreamChunk gl nGroups vx vy)
+     in case parts of
+            [] -> toMoments (momentStreamChunk gl nGroups vx vy 0 0)
+            [p0] -> toMoments p0
+            _ ->
+                concatMomentSlices $
+                    parChunksWith rwhnfUnit (groupSlices nGroups) $ \ !glo !ghi ->
+                        mergeMomentSlice parts glo ghi
 {-# INLINEABLE momentStreamTyped #-}
 
 momentStreamChunk ::
     (VU.Unbox a, VU.Unbox b, Real a, Real b) =>
-    VU.Vector Int ->
+    GroupLookup ->
     Int ->
     VU.Vector a ->
     VU.Vector b ->
     Int ->
     Int ->
-    IO MomentAcc
-momentStreamChunk rtg nGroups vx vy lo hi = do
-    acc@(MomentAcc cnt sx sy sxx syy sxy) <- newMomentAcc nGroups
-    let go !i
-            | i >= hi = pure ()
+    MomentVecs
+momentStreamChunk gl nGroups vx vy lo hi = runST $ do
+    let !blk = 4096
+    gBuf <- VUM.unsafeNew blk
+    cnt <- VUM.replicate nGroups (0 :: Int)
+    sx <- VUM.replicate nGroups (0 :: Double)
+    sy <- VUM.replicate nGroups (0 :: Double)
+    sxx <- VUM.replicate nGroups (0 :: Double)
+    syy <- VUM.replicate nGroups (0 :: Double)
+    sxy <- VUM.replicate nGroups (0 :: Double)
+    let runBlocks !bLo
+            | bLo >= hi = pure ()
             | otherwise = do
-                let !k = VU.unsafeIndex rtg i
-                    !x = realToFrac (VU.unsafeIndex vx i) :: Double
-                    !y = realToFrac (VU.unsafeIndex vy i) :: Double
-                c <- VUM.unsafeRead cnt k
-                VUM.unsafeWrite cnt k (c + 1)
-                ax <- VUM.unsafeRead sx k
-                VUM.unsafeWrite sx k (ax + x)
-                ay <- VUM.unsafeRead sy k
-                VUM.unsafeWrite sy k (ay + y)
-                axx <- VUM.unsafeRead sxx k
-                VUM.unsafeWrite sxx k (axx + x * x)
-                ayy <- VUM.unsafeRead syy k
-                VUM.unsafeWrite syy k (ayy + y * y)
-                axy <- VUM.unsafeRead sxy k
-                VUM.unsafeWrite sxy k (axy + x * y)
-                go (i + 1)
-    go lo
-    pure acc
+                let !bHi = min hi (bLo + blk)
+                    !len = bHi - bLo
+                fillGroupBlock gl gBuf bLo bHi
+                let go !j
+                        | j >= len = pure ()
+                        | otherwise = do
+                            let !i = bLo + j
+                                !x = realToFrac (VU.unsafeIndex vx i) :: Double
+                                !y = realToFrac (VU.unsafeIndex vy i) :: Double
+                            k <- VUM.unsafeRead gBuf j
+                            c <- VUM.unsafeRead cnt k
+                            VUM.unsafeWrite cnt k (c + 1)
+                            ax <- VUM.unsafeRead sx k
+                            VUM.unsafeWrite sx k (ax + x)
+                            ay <- VUM.unsafeRead sy k
+                            VUM.unsafeWrite sy k (ay + y)
+                            axx <- VUM.unsafeRead sxx k
+                            VUM.unsafeWrite sxx k (axx + x * x)
+                            ayy <- VUM.unsafeRead syy k
+                            VUM.unsafeWrite syy k (ayy + y * y)
+                            axy <- VUM.unsafeRead sxy k
+                            VUM.unsafeWrite sxy k (axy + x * y)
+                            go (j + 1)
+                go 0
+                runBlocks bHi
+    runBlocks lo
+    MomentVecs
+        <$> VU.unsafeFreeze cnt
+        <*> VU.unsafeFreeze sx
+        <*> VU.unsafeFreeze sy
+        <*> VU.unsafeFreeze sxx
+        <*> VU.unsafeFreeze syy
+        <*> VU.unsafeFreeze sxy
 {-# INLINE momentStreamChunk #-}
 
-mergeMomentRange :: MomentAcc -> MomentAcc -> Int -> Int -> IO ()
-mergeMomentRange a b lo hi = go lo
-  where
-    go !g
-        | g >= hi = pure ()
-        | otherwise = do
-            addI (maCnt a) (maCnt b) g
-            addD (maSx a) (maSx b) g
-            addD (maSy a) (maSy b) g
-            addD (maSxx a) (maSxx b) g
-            addD (maSyy a) (maSyy b) g
-            addD (maSxy a) (maSxy b) g
-            go (g + 1)
-    addI p q g = do
-        x <- VUM.unsafeRead p g
-        y <- VUM.unsafeRead q g
-        VUM.unsafeWrite p g (x + y)
-    addD p q g = do
-        x <- VUM.unsafeRead p g
-        y <- VUM.unsafeRead q g
-        VUM.unsafeWrite p g (x + y)
-
-freezeMoments :: MomentAcc -> IO Moments
-freezeMoments (MomentAcc cnt sx sy sxx syy sxy) =
-    Moments . fromUnboxedVector
+mergeMomentSlice :: [MomentVecs] -> Int -> Int -> MomentVecs
+mergeMomentSlice parts glo ghi = runST $ do
+    let !len = ghi - glo
+    cnt <- VUM.unsafeNew len
+    sx <- VUM.unsafeNew len
+    sy <- VUM.unsafeNew len
+    sxx <- VUM.unsafeNew len
+    syy <- VUM.unsafeNew len
+    sxy <- VUM.unsafeNew len
+    let go !g
+            | g >= ghi = pure ()
+            | otherwise = do
+                let !j = g - glo
+                    sumAt !ac !ax !ay !axx !ayy !axy [] =
+                        (ac, ax, ay, axx, ayy, axy)
+                    sumAt !ac !ax !ay !axx !ayy !axy (p : ps) =
+                        sumAt
+                            (ac + VU.unsafeIndex (mvCnt p) g)
+                            (ax + VU.unsafeIndex (mvSx p) g)
+                            (ay + VU.unsafeIndex (mvSy p) g)
+                            (axx + VU.unsafeIndex (mvSxx p) g)
+                            (ayy + VU.unsafeIndex (mvSyy p) g)
+                            (axy + VU.unsafeIndex (mvSxy p) g)
+                            ps
+                    (!ac, !ax, !ay, !axx, !ayy, !axy) = sumAt 0 0 0 0 0 0 parts
+                VUM.unsafeWrite cnt j ac
+                VUM.unsafeWrite sx j ax
+                VUM.unsafeWrite sy j ay
+                VUM.unsafeWrite sxx j axx
+                VUM.unsafeWrite syy j ayy
+                VUM.unsafeWrite sxy j axy
+                go (g + 1)
+    go glo
+    MomentVecs
         <$> VU.unsafeFreeze cnt
-        <*> (fromUnboxedVector <$> VU.unsafeFreeze sx)
-        <*> (fromUnboxedVector <$> VU.unsafeFreeze sy)
-        <*> (fromUnboxedVector <$> VU.unsafeFreeze sxx)
-        <*> (fromUnboxedVector <$> VU.unsafeFreeze syy)
-        <*> (fromUnboxedVector <$> VU.unsafeFreeze sxy)
+        <*> VU.unsafeFreeze sx
+        <*> VU.unsafeFreeze sy
+        <*> VU.unsafeFreeze sxx
+        <*> VU.unsafeFreeze syy
+        <*> VU.unsafeFreeze sxy

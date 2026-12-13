@@ -23,13 +23,16 @@ module DataFrame.Internal.Interpreter (
 
     -- * Backward-compatible API
     interpret,
+    interpretSafe,
     interpretAggregation,
     AggregationResult (..),
 ) where
 
+import Control.Monad.ST (runST)
 import Data.Bifunctor (first)
 import Data.Dynamic (Dynamic, toDyn)
 import qualified Data.Map as M
+import Data.Maybe (fromMaybe, isNothing)
 import qualified Data.Set as S
 import qualified Data.Text as T
 import Data.Type.Equality (TestEquality (testEquality), type (:~:) (Refl))
@@ -43,7 +46,7 @@ import DataFrame.Internal.Aggregation.Kernel.Distinct (
     countDistinctGroups,
  )
 import DataFrame.Internal.Column
-import DataFrame.Internal.Data.PackedText (packedIndexText)
+import DataFrame.Internal.Data.PackedText (packedIndexText, packedLength)
 import DataFrame.Internal.DataFrame
 import DataFrame.Internal.Expression
 import qualified DataFrame.Internal.Grouping as G
@@ -278,9 +281,11 @@ builtinBinary name = do
             BDiv -> Just div
             BMod -> Just mod
             _ -> Nothing
-        -- Only non-zero literal divisors: lazy evaluation might skip a zero.
+        -- Non-zero, non-(-1) literals only: avoids zero and minBound/-1.
         Just $ \l r -> case r of
-            Scalar k | k /= 0 -> fromOperand <$> (K.zipOperands op <$> operand l <*> operand r)
+            Scalar k
+                | k /= 0 && k /= (-1) ->
+                    fromOperand <$> (K.zipOperands op <$> operand l <*> operand r)
             _ -> Nothing
     textContains :: (c ~ b) => Maybe (Value c -> Value c -> Maybe (Value a))
     textContains = do
@@ -365,10 +370,194 @@ applyBinary op l r = case builtinOf (binaryId op) >>= builtinBinary @c @b @a >>=
     Just out -> Right out
     Nothing -> liftValue2 (binaryFn op) l r
 
+emptyColumnOf :: forall a. (Columnable a) => Column
+emptyColumnOf = case sUnbox @a of
+    STrue -> fromUnboxedVector (VU.empty :: VU.Vector a)
+    SFalse -> fromVector (V.empty :: V.Vector a)
+
+partialFailure :: DataFrameException
+partialFailure = InternalException "partial operator failed"
+
+generateCleanSafe ::
+    forall a.
+    (Columnable a) =>
+    Int -> (Int -> Maybe a) -> Either DataFrameException Column
+generateCleanSafe n g = case sUnbox @a of
+    STrue -> runST $ do
+        mv <- VUM.new n
+        let go !i
+                | i >= n = Right . UnboxedColumn Nothing <$> VU.unsafeFreeze mv
+                | otherwise = case g i of
+                    Nothing -> pure (Left partialFailure)
+                    Just !y -> VUM.unsafeWrite mv i y >> go (i + 1)
+        go 0
+    SFalse ->
+        maybe (Left partialFailure) (Right . fromVector @a) (V.generateM n g)
+
+mapColumnSafe ::
+    forall b a.
+    (Columnable b, Columnable a) =>
+    (b -> Maybe a) -> Column -> Either DataFrameException Column
+mapColumnSafe sf col = case col of
+    UnboxedColumn Nothing (v :: VU.Vector x)
+        | Just Refl <- testEquality (typeRep @x) (typeRep @b) ->
+            generateCleanSafe @a (VU.length v) (sf . VU.unsafeIndex v)
+    _ -> case toVector @b @V.Vector col of
+        Right vec -> generateCleanSafe @a (V.length vec) (sf . V.unsafeIndex vec)
+        Left _ -> mapNullableSafe sf col
+
+mapNullableSafe ::
+    forall b a.
+    (Columnable b, Columnable a) =>
+    (b -> Maybe a) -> Column -> Either DataFrameException Column
+mapNullableSafe sf (UnboxedColumn (Just bm) (v :: VU.Vector x))
+    | Just Refl <- testEquality (typeRep @x) (typeRep @b) =
+        let !n = VU.length v
+            check !i
+                | i >= n = True
+                | bitmapTestBit bm i = case sf (VU.unsafeIndex v i) of
+                    Nothing -> False
+                    Just !_ -> check (i + 1)
+                | otherwise = check (i + 1)
+         in if check 0
+                then
+                    mapColumn
+                        (fromMaybe (error "validated") . sf)
+                        (UnboxedColumn (Just bm) v)
+                else Left partialFailure
+mapNullableSafe sf (BoxedColumn (Just bm) (v :: V.Vector x))
+    | Just Refl <- testEquality (typeRep @x) (typeRep @b) =
+        let !n = V.length v
+            check !i
+                | i >= n = True
+                | bitmapTestBit bm i = case sf (V.unsafeIndex v i) of
+                    Nothing -> False
+                    Just !_ -> check (i + 1)
+                | otherwise = check (i + 1)
+         in if check 0
+                then
+                    mapColumn (fromMaybe (error "validated") . sf) (BoxedColumn (Just bm) v)
+                else Left partialFailure
+mapNullableSafe sf c@(PackedText _ _) = mapNullableSafe sf (materializePacked c)
+mapNullableSafe sf c@(MergedColumn _ _) = mapNullableSafe sf (materializeMerged c)
+mapNullableSafe _ c =
+    mapColumn @b @a (\_ -> error "type mismatch") (sliceColumn 0 0 c)
+
+zipWithColumnsSafe ::
+    forall c b a.
+    (Columnable c, Columnable b, Columnable a) =>
+    (c -> b -> Maybe a) -> Column -> Column -> Either DataFrameException Column
+zipWithColumnsSafe sf left right = case (left, right) of
+    ( UnboxedColumn Nothing (l :: VU.Vector x)
+        , UnboxedColumn Nothing (r :: VU.Vector y)
+        )
+            | Just Refl <- testEquality (typeRep @x) (typeRep @c)
+            , Just Refl <- testEquality (typeRep @y) (typeRep @b) ->
+                let !n = min (VU.length l) (VU.length r)
+                 in generateCleanSafe @a n (\i -> sf (VU.unsafeIndex l i) (VU.unsafeIndex r i))
+    _ -> case (toVector @c @V.Vector left, toVector @b @V.Vector right) of
+        (Right vl, Right vr) ->
+            let !n = min (V.length vl) (V.length vr)
+             in generateCleanSafe @a n (\i -> sf (V.unsafeIndex vl i) (V.unsafeIndex vr i))
+        _ -> zipNullableSafe sf left right
+
+zipNullableSafe ::
+    forall c b a.
+    (Columnable c, Columnable b, Columnable a) =>
+    (c -> b -> Maybe a) -> Column -> Column -> Either DataFrameException Column
+zipNullableSafe sf l@(PackedText _ _) r = zipNullableSafe sf (materializePacked l) r
+zipNullableSafe sf l r@(PackedText _ _) = zipNullableSafe sf l (materializePacked r)
+zipNullableSafe sf l@(MergedColumn _ _) r = zipNullableSafe sf (materializeMerged l) r
+zipNullableSafe sf l r@(MergedColumn _ _) = zipNullableSafe sf l (materializeMerged r)
+zipNullableSafe sf left right =
+    let !n = min (columnLength left) (columnLength right)
+        validAt i = isValidAt left i && isValidAt right i
+     in case (extractRaw @c left, extractRaw @b right) of
+            (Just rdL, Just rdR) ->
+                let check !i
+                        | i >= n = True
+                        | validAt i = case sf (rdL i) (rdR i) of
+                            Nothing -> False
+                            Just !_ -> check (i + 1)
+                        | otherwise = check (i + 1)
+                 in if check 0
+                        then zipWithColumns (\u w -> fromMaybe (error "validated") (sf u w)) left right
+                        else Left partialFailure
+            _ ->
+                zipWithColumns @c @b @a
+                    (\_ _ -> error "type mismatch")
+                    (sliceColumn 0 0 left)
+                    (sliceColumn 0 0 right)
+  where
+    isValidAt (UnboxedColumn (Just bm) _) i = bitmapTestBit bm i
+    isValidAt (BoxedColumn (Just bm) _) i = bitmapTestBit bm i
+    isValidAt _ _ = True
+    extractRaw :: forall t. (Columnable t) => Column -> Maybe (Int -> t)
+    extractRaw (UnboxedColumn _ (v :: VU.Vector x))
+        | Just Refl <- testEquality (typeRep @x) (typeRep @t) = Just (VU.unsafeIndex v)
+    extractRaw (BoxedColumn _ (v :: V.Vector x))
+        | Just Refl <- testEquality (typeRep @x) (typeRep @t) = Just (V.unsafeIndex v)
+    extractRaw _ = Nothing
+
+liftValueSafe ::
+    forall b a.
+    (Columnable b, Columnable a) =>
+    Int -> (b -> Maybe a) -> Value b -> Either DataFrameException (Value a)
+liftValueSafe activeRows sf (Scalar v)
+    | activeRows <= 0 = Right (Flat (emptyColumnOf @a))
+    | otherwise = maybe (Left partialFailure) (Right . Scalar) (sf v)
+liftValueSafe _ sf (Flat col) = Flat <$> mapColumnSafe sf col
+liftValueSafe _ sf (Group gs) = Group <$> V.mapM (mapColumnSafe sf) gs
+
+liftValue2Safe ::
+    forall c b a.
+    (Columnable c, Columnable b, Columnable a) =>
+    Int ->
+    (c -> b -> Maybe a) ->
+    Value c ->
+    Value b ->
+    Either DataFrameException (Value a)
+liftValue2Safe activeRows sf (Scalar l) (Scalar r)
+    | activeRows <= 0 = Right (Flat (emptyColumnOf @a))
+    | otherwise = maybe (Left partialFailure) (Right . Scalar) (sf l r)
+liftValue2Safe activeRows sf (Scalar l) v = liftValueSafe activeRows (sf l) v
+liftValue2Safe activeRows sf v (Scalar r) = liftValueSafe activeRows (`sf` r) v
+liftValue2Safe _ sf (Flat l) (Flat r) = Flat <$> zipWithColumnsSafe sf l r
+liftValue2Safe _ sf (Group ls) (Group rs)
+    | V.length ls == V.length rs =
+        Group <$> V.zipWithM (zipWithColumnsSafe sf) ls rs
+liftValue2Safe _ _ (Flat _) (Group _) =
+    Left $ AggregatedAndNonAggregatedException "aggregated" "non-aggregated"
+liftValue2Safe _ _ (Group _) (Flat _) =
+    Left $ AggregatedAndNonAggregatedException "non-aggregated" "aggregated"
+liftValue2Safe _ _ (Group _) (Group _) =
+    Left $ InternalException "Group count mismatch in binary operation"
+
+applyUnaryWith ::
+    forall op b a.
+    (UnaryOp op, Columnable b, Columnable a) =>
+    Bool -> Int -> op b a -> Value b -> Either DataFrameException (Value a)
+applyUnaryWith True activeRows op v
+    | Just sf <- safeUnaryOf op = liftValueSafe activeRows sf v
+applyUnaryWith _ _ op v = applyUnary op v
+
+applyBinaryWith ::
+    forall op c b a.
+    (BinaryOp op, Columnable c, Columnable b, Columnable a) =>
+    Bool ->
+    Int ->
+    op c b a ->
+    Value c ->
+    Value b ->
+    Either DataFrameException (Value a)
+applyBinaryWith True activeRows op l r
+    | Just sf <- safeBinaryOf op = liftValue2Safe activeRows sf l r
+applyBinaryWith _ _ op l r = applyBinary op l r
+
 -- | The rows of the frame an evaluation covers.
 data Rows = AllRows | Rows !(VU.Vector Int)
 
-data Env = Env {envFrame :: DataFrame, envRows :: Rows}
+data Env = Env {envFrame :: DataFrame, envRows :: Rows, envSafe :: !Bool}
 
 frameRows :: Env -> Int
 frameRows env = fst (dataframeDimensions (envFrame env))
@@ -427,12 +616,13 @@ keyOf expr = fst <$> go maxKeyNodes expr
         Binary op (l :: Expr c) (r :: Expr b) -> do
             tag <- builtinOf (binaryId op)
             _ <- builtinBinary @c @b @x tag
-            -- A division is shareable only with a non-zero literal divisor.
+            -- A division is shareable only with a safe literal divisor.
             if tag `elem` [BDiv, BMod]
                 then case r of
                     Lit (k :: b)
                         | Just Refl <- testEquality (typeRep @b) (typeRep @Int)
-                        , k /= 0 ->
+                        , k /= 0
+                        , k /= (-1) ->
                             Just ()
                     _ -> Nothing
                 else Just ()
@@ -503,11 +693,12 @@ inContext :: (Show e) => Expr e -> Eval a -> Eval a
 inContext expr (Eval m) = Eval (addContext expr . m)
 
 evalFlat ::
-    (Columnable a) => DataFrame -> Expr a -> Either DataFrameException (Value a)
-evalFlat df expr =
+    (Columnable a) =>
+    Bool -> DataFrame -> Expr a -> Either DataFrameException (Value a)
+evalFlat isSafe df expr =
     fst
         <$> runEval
-            (evalRows (Env df AllRows) expr)
+            (evalRows (Env df AllRows isSafe) expr)
             (Sharing (repeatedKeys expr) M.empty M.empty 0)
 
 evalRows :: forall a. (Columnable a) => Env -> Expr a -> Eval (Value a)
@@ -515,6 +706,27 @@ evalRows env expr = case expr of
     Lit v -> pure (Scalar v)
     Unary{} -> evalShared env expr
     Binary{} -> evalShared env expr
+    CastWith name tag onResult
+        | envSafe env -> inContext expr $ failing $ do
+            let df = envFrame env
+            case getColumn name df of
+                Nothing ->
+                    Left $ ColumnsNotFoundException [name] "" (M.keys $ columnIndices df)
+                Just c ->
+                    let sub = case envRows env of
+                            AllRows -> c
+                            Rows sel -> atIndicesStable sel c
+                     in Flat <$> promoteWithMode True tag onResult sub
+    CastExprWith tag onResult (inner :: Expr src)
+        | envSafe env -> inContext expr $ do
+            v <- evalRows @src env inner
+            failing $ case v of
+                Scalar s
+                    | rowCount env <= 0 -> Right (Flat (emptyColumnOf @a))
+                    | otherwise ->
+                        Flat <$> promoteWithMode True tag onResult (fromList @src [s])
+                Flat col -> Flat <$> promoteWithMode True tag onResult col
+                Group gs -> Group <$> V.mapM (promoteWithMode True tag onResult) gs
     If cond l r -> inContext expr $ do
         c <- evalRows env cond
         case c of
@@ -530,9 +742,16 @@ evalRows env expr = case expr of
                 rv <- evalArm env no r
                 failing (mergeArms cs yes no lv rv)
             Group _ -> failing (Left (InternalException "grouped condition in a flat frame"))
-    App{} -> inContext expr (evalApplied failing (evalRows env) expr)
+    App{} ->
+        inContext
+            expr
+            (evalAppliedWith (envSafe env) (rowCount env) failing (evalRows env) expr)
     -- Aggregations and windows need every row; then keep the covered ones.
-    _ -> failing (restrict (envRows env) <$> eval (FlatCtx (envFrame env)) expr)
+    _ ->
+        failing
+            ( restrict (envRows env)
+                <$> evalWith (envSafe env) (FlatCtx (envFrame env)) expr
+            )
 
 -- | Evaluate an operator node, reusing a result kept for the whole frame.
 evalShared :: forall a. (Columnable a) => Env -> Expr a -> Eval (Value a)
@@ -561,11 +780,13 @@ evalShared env expr = Eval $ \s -> case keyOf expr of
 
 evalNode :: forall a. (Columnable a) => Env -> Expr a -> Eval (Value a)
 evalNode env expr = inContext expr $ case expr of
-    Unary op inner -> evalRows env inner >>= failing . applyUnary op
+    Unary op inner ->
+        evalRows env inner
+            >>= failing . applyUnaryWith (envSafe env) (rowCount env) op
     Binary op l r -> do
         lv <- evalRows env l
         rv <- evalRows env r
-        failing (applyBinary op lv rv)
+        failing (applyBinaryWith (envSafe env) (rowCount env) op lv rv)
     _ -> evalRows env expr
 
 columnBytes :: Column -> Int
@@ -838,6 +1059,78 @@ parseWith f s = case reads s of
         [(x, "")] -> f (Right x)
         _ -> f (Left s)
 
+canParseAs :: forall a. (Read a) => Proxy a -> String -> Bool
+canParseAs _ s = case (reads s :: [(a, String)]) of
+    [(_, "")] -> True
+    _ -> case (reads (show s) :: [(a, String)]) of
+        [(_, "")] -> True
+        _ -> False
+  where
+    _ = ()
+
+data Proxy x = Proxy
+
+promoteWithMode ::
+    forall a b.
+    (Columnable a, Columnable b, Read a) =>
+    Bool ->
+    OpRef CastId ->
+    (Either String a -> b) ->
+    Column ->
+    Either DataFrameException Column
+promoteWithMode True tag onResult col
+    | sameOp tag (Builtin CUnsafeCast) = do
+        validateUnsafeCast @a @b col
+        promoteColumnWith onResult col
+promoteWithMode _ _ onResult col = promoteColumnWith onResult col
+
+validateUnsafeCast ::
+    forall a b.
+    (Columnable a, Columnable b, Read a) =>
+    Column -> Either DataFrameException ()
+validateUnsafeCast col
+    | hasElemType @b col = Right ()
+    | hasElemType @a col = Right ()
+    | Just _ <- tryMaybeWrap @a @b (\_ -> error "unused") col = Right ()
+    | hasMissing col = Left (InternalException "unsafeCast: null value in column")
+    | needsTextParse @a col = validateColumnParse @a col
+    | otherwise = Right ()
+  where
+    needsTextParse :: forall t. (Typeable t) => Column -> Bool
+    needsTextParse c = case c of
+        PackedText _ _ -> True
+        MergedColumn _ _ -> True
+        BoxedColumn _ _ -> True
+        UnboxedColumn _ _ ->
+            isNothing (testEquality (typeRep @t) (typeRep @Double))
+                && isNothing (testEquality (typeRep @t) (typeRep @Float))
+                && isNothing (testEquality (typeRep @t) (typeRep @Int))
+
+validateColumnParse ::
+    forall a. (Read a) => Column -> Either DataFrameException ()
+validateColumnParse (PackedText _ p) =
+    let !n = packedLength p
+        go !i
+            | i >= n = Right ()
+            | canParseAs (Proxy @a) (T.unpack (packedIndexText p i)) = go (i + 1)
+            | otherwise = Left (InternalException "unsafeCast: unparseable value")
+     in go 0
+validateColumnParse c@(MergedColumn _ _) = validateColumnParse @a (materializeMerged c)
+validateColumnParse (BoxedColumn _ (v :: V.Vector c))
+    | Just Refl <- testEquality (typeRep @c) (typeRep @String) =
+        if V.all (canParseAs (Proxy @a)) v
+            then Right ()
+            else Left (InternalException "unsafeCast: unparseable value")
+    | Just Refl <- testEquality (typeRep @c) (typeRep @T.Text) =
+        if V.all (canParseAs (Proxy @a) . T.unpack) v
+            then Right ()
+            else Left (InternalException "unsafeCast: unparseable value")
+    | otherwise = Right ()
+validateColumnParse (UnboxedColumn _ v) =
+    if V.all (canParseAs (Proxy @a) . show) (V.convert v)
+        then Right ()
+        else Left (InternalException "unsafeCast: unparseable value")
+
 tryParseWith ::
     forall a b.
     (Columnable a, Columnable b, Read a) =>
@@ -928,8 +1221,18 @@ eval ::
     forall a.
     (Columnable a) =>
     Ctx -> Expr a -> Either DataFrameException (Value a)
-eval _ (Lit v) = Right (Scalar v)
-eval (FlatCtx df) (Col name) =
+eval = evalWith False
+
+ctxActiveRows :: Ctx -> Int
+ctxActiveRows (FlatCtx df) = fst (dataframeDimensions df)
+ctxActiveRows (GroupCtx gdf) = VU.length (valueIndices gdf)
+
+evalWith ::
+    forall a.
+    (Columnable a) =>
+    Bool -> Ctx -> Expr a -> Either DataFrameException (Value a)
+evalWith _ _ (Lit v) = Right (Scalar v)
+evalWith _ (FlatCtx df) (Col name) =
     case getColumn name df of
         Nothing ->
             Left $ ColumnsNotFoundException [name] "" (M.keys $ columnIndices df)
@@ -946,7 +1249,7 @@ eval (FlatCtx df) (Col name) =
                             } ::
                             TypeErrorContext a ()
                         )
-eval (GroupCtx gdf) (Col name) =
+evalWith _ (GroupCtx gdf) (Col name) =
     case getColumn name (fullDataframe gdf) of
         Nothing ->
             Left $
@@ -968,13 +1271,13 @@ eval (GroupCtx gdf) (Col name) =
                             } ::
                             TypeErrorContext a ()
                         )
-eval (FlatCtx df) (CastWith name _tag onResult) =
+evalWith isSafe (FlatCtx df) (CastWith name tag onResult) =
     case getColumn name df of
         Nothing ->
             Left $
                 ColumnsNotFoundException [name] "" (M.keys $ columnIndices df)
-        Just c -> Flat <$> promoteColumnWith onResult c
-eval (GroupCtx gdf) (CastWith name _tag onResult) =
+        Just c -> Flat <$> promoteWithMode isSafe tag onResult c
+evalWith isSafe (GroupCtx gdf) (CastWith name tag onResult) =
     case getColumn name (fullDataframe gdf) of
         Nothing ->
             Left $
@@ -983,38 +1286,44 @@ eval (GroupCtx gdf) (CastWith name _tag onResult) =
                     ""
                     (M.keys $ columnIndices $ fullDataframe gdf)
         Just c -> do
-            promoted <- promoteColumnWith onResult c
+            promoted <- promoteWithMode isSafe tag onResult c
             Right $ Group (sliceGroups promoted (offsets gdf) (valueIndices gdf))
-eval ctx (CastExprWith _tag onResult (inner :: Expr src)) = do
-    v <- eval @src ctx inner
+evalWith isSafe ctx (CastExprWith tag onResult (inner :: Expr src)) = do
+    v <- evalWith @src isSafe ctx inner
     case v of
-        Scalar s ->
-            Flat <$> promoteColumnWith onResult (fromList @src [s])
+        Scalar s
+            | isSafe && ctxActiveRows ctx <= 0 ->
+                Right (Flat (emptyColumnOf @a))
+            | otherwise ->
+                Flat <$> promoteWithMode isSafe tag onResult (fromList @src [s])
         Flat col ->
-            Flat <$> promoteColumnWith onResult col
+            Flat <$> promoteWithMode isSafe tag onResult col
         Group gs ->
-            Group <$> V.mapM (promoteColumnWith onResult) gs
-eval (FlatCtx df) expr@(Unary{}) = evalFlat df expr
-eval (FlatCtx df) expr@(Binary{}) = evalFlat df expr
-eval (FlatCtx df) expr@(If{}) = evalFlat df expr
-eval (FlatCtx df) expr@(App{}) = evalFlat df expr
-eval ctx expr@(App{}) = addContext expr (evalApplied id (eval ctx) expr)
-eval ctx expr@(Unary op (inner :: Expr b)) = addContext expr $ do
-    v <- eval @b ctx inner
-    applyUnary op v
-eval ctx expr@(Binary op (left :: Expr c) (right :: Expr b)) =
+            Group <$> V.mapM (promoteWithMode isSafe tag onResult) gs
+evalWith isSafe (FlatCtx df) expr@(Unary{}) = evalFlat isSafe df expr
+evalWith isSafe (FlatCtx df) expr@(Binary{}) = evalFlat isSafe df expr
+evalWith isSafe (FlatCtx df) expr@(If{}) = evalFlat isSafe df expr
+evalWith isSafe (FlatCtx df) expr@(App{}) = evalFlat isSafe df expr
+evalWith isSafe ctx expr@(App{}) =
+    addContext
+        expr
+        (evalAppliedWith isSafe (ctxActiveRows ctx) id (evalWith isSafe ctx) expr)
+evalWith isSafe ctx expr@(Unary op (inner :: Expr b)) = addContext expr $ do
+    v <- evalWith @b isSafe ctx inner
+    applyUnaryWith isSafe (ctxActiveRows ctx) op v
+evalWith isSafe ctx expr@(Binary op (left :: Expr c) (right :: Expr b)) =
     addContext expr $ do
-        l <- eval @c ctx left
-        r <- eval @b ctx right
-        applyBinary op l r
-eval ctx expr@(If cond l r) = addContext expr $ do
-    c <- eval @Bool ctx cond
-    lv <- eval @a ctx l
-    rv <- eval @a ctx r
+        l <- evalWith @c isSafe ctx left
+        r <- evalWith @b isSafe ctx right
+        applyBinaryWith isSafe (ctxActiveRows ctx) op l r
+evalWith isSafe ctx expr@(If cond l r) = addContext expr $ do
+    c <- evalWith @Bool isSafe ctx cond
+    lv <- evalWith @a isSafe ctx l
+    rv <- evalWith @a isSafe ctx r
     branchValue c lv rv
-eval (FlatCtx df) expr@(Over keys inner) = addContext expr $ do
+evalWith isSafe (FlatCtx df) expr@(Over keys inner) = addContext expr $ do
     let gdf = G.groupBy keys df
-    v <- eval (GroupCtx gdf) inner
+    v <- evalWith isSafe (GroupCtx gdf) inner
     case v of
         Scalar s ->
             Right (Scalar s)
@@ -1024,7 +1333,7 @@ eval (FlatCtx df) expr@(Over keys inner) = addContext expr $ do
             sorted <- V.fold1M' mappendColumns groupCols
             let inv = invertPermutation (valueIndices gdf)
             Right (Flat (atIndicesStable inv sorted))
-eval (GroupCtx _) expr@(Over _ _) =
+evalWith _ (GroupCtx _) expr@(Over _ _) =
     addContext expr $
         Left
             ( InternalException
@@ -1032,7 +1341,7 @@ eval (GroupCtx _) expr@(Over _ _) =
             )
 -- Fast path: seeded FoldAgg on a bare Col folds over permuted indices.
 
-eval (GroupCtx gdf) expr@(Agg (FoldAgg _ (Just seed) (f :: a -> b -> a)) (Col name :: Expr b)) =
+evalWith _ (GroupCtx gdf) expr@(Agg (FoldAgg _ (Just seed) (f :: a -> b -> a)) (Col name :: Expr b)) =
     addContext expr $
         case getColumn name (fullDataframe gdf) of
             Nothing ->
@@ -1045,7 +1354,7 @@ eval (GroupCtx gdf) expr@(Agg (FoldAgg _ (Just seed) (f :: a -> b -> a)) (Col na
                 Flat <$> foldLinearGroups @b @a f seed col (rowToGroup gdf) (numGroups gdf)
 -- Fast path: FoldAgg (seedless) on a bare Col in GroupCtx.
 
-eval (GroupCtx gdf) expr@(Agg (FoldAgg _ Nothing (f :: a -> b -> a)) (Col name :: Expr b)) =
+evalWith _ (GroupCtx gdf) expr@(Agg (FoldAgg _ Nothing (f :: a -> b -> a)) (Col name :: Expr b)) =
     addContext expr $
         case testEquality (typeRep @a) (typeRep @b) of
             Nothing ->
@@ -1064,7 +1373,7 @@ eval (GroupCtx gdf) expr@(Agg (FoldAgg _ Nothing (f :: a -> b -> a)) (Col name :
                     Just col ->
                         Flat <$> foldl1DirectGroups @b f col (valueIndices gdf) (offsets gdf)
 -- Fast path: countDistinct on a bare Col goes to the partitioned hash kernel.
-eval ctx (Agg (MergeAgg (Builtin ACountDistinct) _ _ _ _) (Col name))
+evalWith _ ctx (Agg (MergeAgg (Builtin ACountDistinct) _ _ _ _) (Col name))
     | Just Refl <- testEquality (typeRep @a) (typeRep @Int)
     , Just col <- getColumn name (ctxFrame ctx)
     , Just v <- distinctValue col =
@@ -1079,7 +1388,8 @@ eval ctx (Agg (MergeAgg (Builtin ACountDistinct) _ _ _ _) (Col name))
                 <$> countDistinctGroups (rowToGroup gdf) (numGroups gdf) col
 -- Fast path: MergeAgg on a bare Col in GroupCtx.
 
-eval
+evalWith
+    _
     (GroupCtx gdf)
     expr@( Agg
                 (MergeAgg _ seed (step :: acc -> b -> acc) _ (finalize :: acc -> a))
@@ -1098,9 +1408,9 @@ eval
                         <$> ( foldLinearGroups @b step seed col (rowToGroup gdf) (numGroups gdf)
                                 >>= mapColumn finalize
                             )
-eval ctx expr@(Agg (CollectAgg _ (f :: v b -> a)) inner) =
+evalWith isSafe ctx expr@(Agg (CollectAgg _ (f :: v b -> a)) inner) =
     addContext expr $ do
-        v <- eval @b ctx inner
+        v <- evalWith @b isSafe ctx inner
         case v of
             Scalar _ ->
                 Left $
@@ -1111,9 +1421,9 @@ eval ctx expr@(Agg (CollectAgg _ (f :: v b -> a)) inner) =
             Group gs ->
                 Flat . fromVector
                     <$> V.mapM (applyCollect @v @b @a f) gs
-eval ctx expr@(Agg (FoldAgg _ (Just seed) (f :: a -> b -> a)) inner) =
+evalWith isSafe ctx expr@(Agg (FoldAgg _ (Just seed) (f :: a -> b -> a)) inner) =
     addContext expr $ do
-        v <- eval @b ctx inner
+        v <- evalWith @b isSafe ctx inner
         case v of
             Scalar x -> Right (broadcastFold ctx seed f x)
             Flat col ->
@@ -1121,18 +1431,19 @@ eval ctx expr@(Agg (FoldAgg _ (Just seed) (f :: a -> b -> a)) inner) =
             Group gs ->
                 Flat . fromVector
                     <$> V.mapM (foldlColumn @b @a f seed) gs
-eval (FlatCtx df) (Agg (MergeAgg (Builtin AMean) _ _ _ (_ :: acc -> a)) (Col name))
+evalWith _ (FlatCtx df) (Agg (MergeAgg (Builtin AMean) _ _ _ (_ :: acc -> a)) (Col name))
     | Just Refl <- testEquality (typeRep @a) (typeRep @Double)
     , Just v <- fusedMean df name =
         Right (Scalar v)
-eval
+evalWith
+    isSafe
     ctx
     expr@( Agg
                 (MergeAgg _ seed (step :: acc -> b -> acc) _ (finalize :: acc -> a))
                 (inner :: Expr b)
             ) =
         addContext expr $ do
-            v <- eval @b ctx inner
+            v <- evalWith @b isSafe ctx inner
             case v of
                 Scalar x -> case broadcastFold ctx seed step x of
                     Scalar acc -> Right (Scalar (finalize acc))
@@ -1148,11 +1459,11 @@ eval
                     Flat . fromVector
                         <$> V.mapM (fmap finalize . foldlColumn @b step seed) gs
 -- Fast path: whole-frame sum of a clean Int/Double column, one parallel loop.
-eval (FlatCtx df) (Agg (FoldAgg (Builtin ASum) Nothing (_ :: a -> b -> a)) inner)
+evalWith _ (FlatCtx df) (Agg (FoldAgg (Builtin ASum) Nothing (_ :: a -> b -> a)) inner)
     | Just Refl <- testEquality (typeRep @a) (typeRep @b)
     , Just v <- fusedSum df inner =
         Right (Scalar v)
-eval ctx expr@(Agg (FoldAgg _ Nothing (f :: a -> b -> a)) inner) =
+evalWith isSafe ctx expr@(Agg (FoldAgg _ Nothing (f :: a -> b -> a)) inner) =
     addContext expr $
         case testEquality (typeRep @a) (typeRep @b) of
             Nothing ->
@@ -1161,7 +1472,7 @@ eval ctx expr@(Agg (FoldAgg _ Nothing (f :: a -> b -> a)) inner) =
                         "Type mismatch in seedless fold: \
                         \accumulator and element types must match"
             Just Refl -> do
-                v <- eval @b ctx inner
+                v <- evalWith @b isSafe ctx inner
                 case v of
                     Scalar _ ->
                         Left $
@@ -1172,10 +1483,10 @@ eval ctx expr@(Agg (FoldAgg _ Nothing (f :: a -> b -> a)) inner) =
                     Group gs ->
                         Flat . fromVector
                             <$> V.mapM (foldl1Column @a f) gs
-eval _ (Var k) =
+evalWith _ _ (Var k) =
     Left (InternalException ("unbound variable " <> T.pack (show k)))
-eval _ expr@Lam{} = Left (notAColumn expr)
-eval _ expr@Prim{} = Left (notAColumn expr)
+evalWith _ _ expr@Lam{} = Left (notAColumn expr)
+evalWith _ _ expr@Prim{} = Left (notAColumn expr)
 
 -- | A function has no column form until it is applied.
 notAColumn :: Expr a -> DataFrameException
@@ -1188,22 +1499,78 @@ data SomeValue where
     SomeValue :: (Columnable x) => Value x -> SomeValue
 
 -- | Evaluate an application: reduce it away, or run it row by row.
-evalApplied ::
+evalAppliedWith ::
     forall m a.
     (Monad m, Columnable a) =>
+    Bool ->
+    Int ->
     (forall r. Either DataFrameException r -> m r) ->
     (forall x. (Columnable x) => Expr x -> m (Value x)) ->
     Expr a ->
     m (Value a)
-evalApplied failWith evalLeaf expr = case typecheck [] expr of
+evalAppliedWith isSafe activeRows failWith evalLeaf expr = case typecheck [] expr of
     Left err -> failWith (Left (InternalException (T.pack err)))
     Right () -> case normalize expr of
-        reduced@App{} -> do
-            Compiled leaves run <- failWith (compileClosure reduced)
-            values <- mapM (\(SomeExpr e) -> SomeValue <$> evalLeaf e) leaves
-            failWith (runCompiled values run)
+        reduced@App{}
+            | isSafe -> do
+                CompiledSafe leaves runSafe <- failWith (compileClosureSafe reduced)
+                values <- mapM (\(SomeExpr e) -> SomeValue <$> evalLeaf e) leaves
+                failWith (runCompiledSafe activeRows values runSafe)
+            | otherwise -> do
+                Compiled leaves run <- failWith (compileClosure reduced)
+                values <- mapM (\(SomeExpr e) -> SomeValue <$> evalLeaf e) leaves
+                failWith (runCompiled values run)
         -- Beta reduction left a first-order term: the usual path takes it.
         reduced -> evalLeaf reduced
+
+runCompiledSafe ::
+    forall a.
+    (Columnable a) =>
+    Int ->
+    [SomeValue] ->
+    (Slots -> Int -> Maybe a) ->
+    Either DataFrameException (Value a)
+runCompiledSafe activeRows values runSafe
+    | (_ : _) <- groupCounts
+    , (_ : _) <- flatLengths =
+        Left $ AggregatedAndNonAggregatedException "aggregated" "non-aggregated"
+    | (groups : _) <- groupCounts = do
+        if all (== groups) groupCounts
+            then Right ()
+            else Left (InternalException "Group count mismatch in an application")
+        Group <$> V.generateM groups perGroup
+    | (n : _) <- flatLengths = do
+        slots <- mapM (slotOfSafe Nothing) values
+        Flat <$> generateCleanSafe @a n (runSafe (V.fromList slots))
+    | activeRows <= 0 = Right (Flat (emptyColumnOf @a))
+    | otherwise = do
+        slots <- mapM (slotOfSafe Nothing) values
+        maybe (Left partialFailure) (Right . Scalar) (runSafe (V.fromList slots) 0)
+  where
+    flatLengths = [columnLength c | SomeValue (Flat c) <- values]
+    groupCounts = [V.length gs | SomeValue (Group gs) <- values]
+    perGroup :: Int -> Either DataFrameException Column
+    perGroup g = do
+        slots <- mapM (slotOfSafe (Just g)) values
+        let sizes = [columnLength (gs V.! g) | SomeValue (Group gs) <- values]
+        generateCleanSafe @a (minimum sizes) (runSafe (V.fromList slots))
+    slotOfSafe :: Maybe Int -> SomeValue -> Either DataFrameException Dynamic
+    slotOfSafe group (SomeValue (v :: Value x)) = case (v, group) of
+        (Scalar s, _) -> Right (toDyn (const s :: Int -> x))
+        (Flat c, _) -> rowReaderSafe @x c
+        (Group gs, Just g) -> rowReaderSafe @x (gs V.! g)
+        (Group _, Nothing) ->
+            Left (InternalException "grouped leaf outside a grouped application")
+    rowReaderSafe ::
+        forall x. (Columnable x) => Column -> Either DataFrameException Dynamic
+    rowReaderSafe (UnboxedColumn Nothing (v :: VU.Vector y))
+        | Just Refl <- testEquality (typeRep @y) (typeRep @x) =
+            Right (toDyn (VU.unsafeIndex v :: Int -> x))
+    rowReaderSafe (PackedText Nothing p)
+        | Just Refl <- testEquality (typeRep @T.Text) (typeRep @x) =
+            Right (toDyn (packedIndexText p :: Int -> x))
+    rowReaderSafe c =
+        (\vec -> toDyn (V.unsafeIndex vec :: Int -> x)) <$> toVector @x @V.Vector c
 
 -- | Run a row function over its leaves, in the shape the leaves have.
 runCompiled ::
@@ -1319,7 +1686,16 @@ interpret ::
     (Columnable a) =>
     DataFrame -> Expr a -> Either DataFrameException (TypedColumn a)
 interpret df expr = do
-    v <- eval (FlatCtx df) expr
+    v <- evalWith False (FlatCtx df) expr
+    pure $ TColumn $ materialize @a (fst (dataframeDimensions df)) v
+
+-- | Total interpretation returning 'Left' instead of throwing on partial ops.
+interpretSafe ::
+    forall a.
+    (Columnable a) =>
+    DataFrame -> Expr a -> Either DataFrameException (TypedColumn a)
+interpretSafe df expr = do
+    v <- evalWith True (FlatCtx df) expr
     pure $ TColumn $ materialize @a (fst (dataframeDimensions df)) v
 
 -- | Interpret an expression against a 'GroupedDataFrame'.

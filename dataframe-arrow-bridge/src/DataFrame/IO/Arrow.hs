@@ -23,7 +23,6 @@ module DataFrame.IO.Arrow (
 
     -- * Batch concatenation
     concatBatches,
-    concatBatchesIO,
 
     -- * Exporting: Bracketed (leak-safe)
     withArrowBatch,
@@ -41,10 +40,11 @@ module DataFrame.IO.Arrow (
     releaseStreamImpl,
 ) where
 
+import Control.Exception (evaluate)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Foreign (Ptr)
 
-import DataFrame.IO.Arrow.Concat (concatBatches, concatBatchesIO)
+import DataFrame.IO.Arrow.Concat (concatBatches)
 import DataFrame.IO.Arrow.Export (
     columnToArrow,
     dataframeToArrow,
@@ -102,7 +102,7 @@ fromArrowFold runFold = do
         !df <- fromArrowBatch schemaPtr arrayPtr
         modifyIORef' batchesRef (df :)
     batches <- reverse <$> readIORef batchesRef
-    concatBatchesIO batches
+    evaluate (concatBatches batches)
 
 -- | Stream 'DataFrame' batches in bounded memory from an @ArrowArrayStream@.
 forArrowStream :: Ptr stream -> (DataFrame -> IO ()) -> IO ()

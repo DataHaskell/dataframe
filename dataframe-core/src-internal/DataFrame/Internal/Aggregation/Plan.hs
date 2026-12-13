@@ -49,6 +49,8 @@ data AggPlan
       PlanMedian T.Text
     | -- | Exact distinct count over one named column.
       PlanCountDistinct T.Text
+    | -- | Largest (True) or smallest (False) k values over a numeric column.
+      PlanTopK !Bool !Int !T.Text
 
 -- | Plan a named output expression, or 'Nothing' if the shape is unsupported.
 planAgg :: GroupedDataFrame -> SomeExpr -> Maybe AggPlan
@@ -75,7 +77,20 @@ planAgg gdf (SomeExpr (expr :: Expr a)) = case expr of
             outputType @Int
             c <- getColumn name (fullDataframe gdf)
             if distinctSupported c then Just (PlanCountDistinct name) else Nothing
+        ATopK k
+            | k >= 1 && k <= 64 -> topKPlan True k name
+        ABottomK k
+            | k >= 1 && k <= 64 -> topKPlan False k name
         _ -> Nothing
+    topKPlan largest k name = do
+        c <- getColumn name (fullDataframe gdf)
+        case c of
+            UnboxedColumn Nothing (_ :: VU.Vector e)
+                | Just Refl <- testEquality (typeRep @e) (typeRep @Double) ->
+                    outputType @[Double] >> Just (PlanTopK largest k name)
+                | Just Refl <- testEquality (typeRep @e) (typeRep @Int) ->
+                    outputType @[Int] >> Just (PlanTopK largest k name)
+            _ -> Nothing
     outputType :: forall t. (Typeable t) => Maybe ()
     outputType = case testEquality (typeRep @a) (typeRep @t) of
         Just Refl -> Just ()

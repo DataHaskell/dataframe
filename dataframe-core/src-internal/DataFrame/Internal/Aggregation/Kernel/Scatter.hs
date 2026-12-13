@@ -24,7 +24,6 @@ import Control.Monad.ST (ST, runST)
 import Data.Type.Equality (TestEquality (..), type (:~:) (Refl))
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
-import System.IO.Unsafe (unsafePerformIO)
 import Type.Reflection (typeRep)
 
 import DataFrame.Internal.Aggregation.Reduction (Reduction (..))
@@ -34,11 +33,14 @@ import DataFrame.Internal.Column (
     fromUnboxedVector,
     materializePacked,
  )
-import DataFrame.Internal.Control.Concurrent (
+import DataFrame.Internal.Control.Parallel (
     capabilities,
     chunksFor,
+    concatUnboxed,
+    parBoundsWith,
+    parGenerateUnboxedST,
     parThreshold,
-    parallelBounds_,
+    rwhnfUnit,
     shouldParallelize,
  )
 
@@ -246,18 +248,21 @@ scatterReducePar red vis offs nGroups col
                 Nothing -> case testEquality (typeRep @a) (typeRep @Double) of
                     Just Refl -> Just (reduceParDouble red vis offs nGroups v)
                     Nothing -> Nothing
-        p@(PackedText _ _) -> scatterReducePar red vis offs nGroups (materializePacked p)
+        p@(PackedText _ _) ->
+            scatterReducePar red vis offs nGroups (materializePacked p)
         _ -> Nothing
 {-# NOINLINE scatterReducePar #-}
 
 -- | Monomorphic entry points for the 'testEquality' dispatch above.
 reduceParInt ::
     Reduction -> VU.Vector Int -> VU.Vector Int -> Int -> VU.Vector Int -> Column
-reduceParInt red vis offs nGroups v = reduceParTyped red vis offs nGroups v intIdent
+reduceParInt red vis offs nGroups v =
+    reduceParTyped red vis offs nGroups v intIdent
 
 reduceParDouble ::
     Reduction -> VU.Vector Int -> VU.Vector Int -> Int -> VU.Vector Double -> Column
-reduceParDouble red vis offs nGroups v = reduceParTyped red vis offs nGroups v dblIdent
+reduceParDouble red vis offs nGroups v =
+    reduceParTyped red vis offs nGroups v dblIdent
 
 rtgFromVis :: VU.Vector Int -> VU.Vector Int -> Int -> VU.Vector Int
 rtgFromVis vis offs nGroups = VU.create $ do
@@ -287,7 +292,6 @@ reduceParTyped ::
     VU.Vector a ->
     Idents a ->
     Column
--- SPECIALIZE lets @realToFrac@ resolve at a concrete type (~4x faster).
 {-# SPECIALIZE reduceParTyped ::
     Reduction ->
     VU.Vector Int ->
@@ -310,32 +314,30 @@ reduceParTyped red vis offs nGroups v idents =
     let !caps = capabilities
         !bounds = groupRangeBounds offs nGroups caps
      in case red of
-            RCount -> fromUnboxedVector (unsafePerformIO (countPar vis offs nGroups caps bounds))
-            RSum -> fromUnboxedVector (unsafePerformIO (sumPar vis offs nGroups v caps bounds))
+            RCount -> fromUnboxedVector (countPar offs nGroups)
+            RSum -> fromUnboxedVector (sumPar vis offs v caps bounds)
             RMin ->
                 fromUnboxedVector
-                    (unsafePerformIO (extremaPar min (minSeed idents) vis offs nGroups v caps bounds))
+                    (extremaPar min (minSeed idents) vis offs v caps bounds)
             RMax ->
                 fromUnboxedVector
-                    (unsafePerformIO (extremaPar max (maxSeed idents) vis offs nGroups v caps bounds))
-            RMean -> fromUnboxedVector (unsafePerformIO (meanPar vis offs nGroups v caps bounds))
-            RVar ->
-                fromUnboxedVector
-                    (unsafePerformIO (varPar False vis offs nGroups v caps bounds))
-            RStd ->
-                fromUnboxedVector (unsafePerformIO (varPar True vis offs nGroups v caps bounds))
+                    (extremaPar max (maxSeed idents) vis offs v caps bounds)
+            RMean -> fromUnboxedVector (meanPar vis offs v caps bounds)
+            RVar -> fromUnboxedVector (varPar False vis offs v caps bounds)
+            RStd -> fromUnboxedVector (varPar True vis offs v caps bounds)
 {-# INLINEABLE reduceParTyped #-}
 
 -- | Fold each group's rows into a register accumulator, then hand it on.
 overGroupsAcc ::
+    (Monad m) =>
     VU.Vector Int ->
     VU.Vector Int ->
     Int ->
     Int ->
     acc ->
     (acc -> Int -> acc) ->
-    (Int -> acc -> IO ()) ->
-    IO ()
+    (Int -> acc -> m ()) ->
+    m ()
 overGroupsAcc vis offs gs ge seed step done = grp gs
   where
     grp !g
@@ -344,46 +346,42 @@ overGroupsAcc vis offs gs ge seed step done = grp gs
             let !e = VU.unsafeIndex offs (g + 1)
                 inner !pos !acc
                     | pos >= e = pure acc
-                    | otherwise = inner (pos + 1) (step acc (VU.unsafeIndex vis pos))
+                    | otherwise =
+                        inner (pos + 1) (step acc (VU.unsafeIndex vis pos))
             acc <- inner (VU.unsafeIndex offs g) seed
             done g acc
             grp (g + 1)
 {-# INLINE overGroupsAcc #-}
 
-countPar ::
-    VU.Vector Int ->
-    VU.Vector Int ->
-    Int ->
-    Int ->
-    VU.Vector Int ->
-    IO (VU.Vector Int)
-countPar _vis offs nGroups caps bounds = do
-    out <- VUM.replicate nGroups (0 :: Int)
-    parallelBounds_ caps bounds $ \gs ge ->
-        let grp !g
-                | g >= ge = pure ()
+countPar :: VU.Vector Int -> Int -> VU.Vector Int
+countPar offs nGroups =
+    parGenerateUnboxedST parThreshold nGroups $ \mv !lo !hi ->
+        let !len = hi - lo
+            go !j
+                | j >= len = pure ()
                 | otherwise = do
-                    let !c = VU.unsafeIndex offs (g + 1) - VU.unsafeIndex offs g
-                    VUM.unsafeWrite out g c
-                    grp (g + 1)
-         in grp gs
-    VU.unsafeFreeze out
+                    let !g = lo + j
+                        !c = VU.unsafeIndex offs (g + 1) - VU.unsafeIndex offs g
+                    VUM.unsafeWrite mv j c
+                    go (j + 1)
+         in go 0
 
 sumPar ::
     (VU.Unbox a, Num a) =>
     VU.Vector Int ->
     VU.Vector Int ->
-    Int ->
     VU.Vector a ->
     Int ->
     VU.Vector Int ->
-    IO (VU.Vector a)
-sumPar vis offs nGroups v caps bounds = do
-    out <- VUM.replicate nGroups 0
-    parallelBounds_ caps bounds $ \gs ge ->
-        overGroupsAcc vis offs gs ge 0 (\acc row -> acc + VU.unsafeIndex v row) $
-            VUM.unsafeWrite out
-    VU.unsafeFreeze out
+    VU.Vector a
+sumPar vis offs v caps bounds =
+    concatUnboxed $
+        parBoundsWith rwhnfUnit caps bounds $ \ !gs !ge ->
+            VU.create $ do
+                out <- VUM.unsafeNew (ge - gs)
+                overGroupsAcc vis offs gs ge 0 (\acc row -> acc + VU.unsafeIndex v row) $
+                    \g acc -> VUM.unsafeWrite out (g - gs) acc
+                pure out
 {-# INLINE sumPar #-}
 
 extremaPar ::
@@ -392,54 +390,62 @@ extremaPar ::
     a ->
     VU.Vector Int ->
     VU.Vector Int ->
-    Int ->
     VU.Vector a ->
     Int ->
     VU.Vector Int ->
-    IO (VU.Vector a)
-extremaPar combine seed vis offs nGroups v caps bounds = do
-    out <- VUM.replicate nGroups seed
-    parallelBounds_ caps bounds $ \gs ge ->
-        overGroupsAcc
-            vis
-            offs
-            gs
-            ge
-            seed
-            (\acc row -> combine acc (VU.unsafeIndex v row))
-            $ VUM.unsafeWrite out
-    VU.unsafeFreeze out
+    VU.Vector a
+extremaPar combine seed vis offs v caps bounds =
+    concatUnboxed $
+        parBoundsWith rwhnfUnit caps bounds $ \ !gs !ge ->
+            VU.create $ do
+                out <- VUM.unsafeNew (ge - gs)
+                overGroupsAcc
+                    vis
+                    offs
+                    gs
+                    ge
+                    seed
+                    (\acc row -> combine acc (VU.unsafeIndex v row))
+                    (\g acc -> VUM.unsafeWrite out (g - gs) acc)
+                pure out
 {-# INLINE extremaPar #-}
 
 meanPar ::
     (VU.Unbox a, Real a) =>
     VU.Vector Int ->
     VU.Vector Int ->
-    Int ->
     VU.Vector a ->
     Int ->
     VU.Vector Int ->
-    IO (VU.Vector Double)
-meanPar vis offs nGroups v caps bounds = do
-    out <- VUM.replicate nGroups (0 :: Double)
-    parallelBounds_ caps bounds $ \gs ge ->
-        let grp !g
-                | g >= ge = pure ()
-                | otherwise = do
-                    let !e = VU.unsafeIndex offs (g + 1)
-                        inner !pos !acc
-                            | pos >= e = acc
-                            | otherwise =
-                                inner
-                                    (pos + 1)
-                                    (acc + realToFrac (VU.unsafeIndex v (VU.unsafeIndex vis pos)))
-                        !s0 = VU.unsafeIndex offs g
-                        !total = inner s0 0
-                        !c = e - s0
-                    VUM.unsafeWrite out g (if c == 0 then 0 / 0 else total / fromIntegral c)
-                    grp (g + 1)
-         in grp gs
-    VU.unsafeFreeze out
+    VU.Vector Double
+meanPar vis offs v caps bounds =
+    concatUnboxed $
+        parBoundsWith rwhnfUnit caps bounds $ \ !gs !ge ->
+            VU.create $ do
+                out <- VUM.unsafeNew (ge - gs)
+                let grp !g
+                        | g >= ge = pure ()
+                        | otherwise = do
+                            let !e = VU.unsafeIndex offs (g + 1)
+                                inner !pos !acc
+                                    | pos >= e = acc
+                                    | otherwise =
+                                        inner
+                                            (pos + 1)
+                                            ( acc
+                                                + realToFrac
+                                                    (VU.unsafeIndex v (VU.unsafeIndex vis pos))
+                                            )
+                                !s0 = VU.unsafeIndex offs g
+                                !total = inner s0 0
+                                !c = e - s0
+                            VUM.unsafeWrite
+                                out
+                                (g - gs)
+                                (if c == 0 then 0 / 0 else total / fromIntegral c)
+                            grp (g + 1)
+                grp gs
+                pure out
 {-# INLINE meanPar #-}
 
 varPar ::
@@ -447,35 +453,37 @@ varPar ::
     Bool ->
     VU.Vector Int ->
     VU.Vector Int ->
-    Int ->
     VU.Vector a ->
     Int ->
     VU.Vector Int ->
-    IO (VU.Vector Double)
-varPar takeSqrt vis offs nGroups v caps bounds = do
-    out <- VUM.replicate nGroups (0 :: Double)
-    parallelBounds_ caps bounds $ \gs ge ->
-        -- Per-group Welford state (count, mean, M2) is carried in registers.
-        let grp !g
-                | g >= ge = pure ()
-                | otherwise = do
-                    let !e = VU.unsafeIndex offs (g + 1)
-                        inner !pos !c !mu !mm
-                            | pos >= e =
-                                let var = if c < 2 then 0 else mm / fromIntegral (c - 1)
-                                 in if takeSqrt then sqrt var else var
-                            | otherwise =
-                                let !x = realToFrac (VU.unsafeIndex v (VU.unsafeIndex vis pos))
-                                    !c' = c + 1
-                                    !delta = x - mu
-                                    !mu' = mu + delta / fromIntegral c'
-                                    !mm' = mm + delta * (x - mu')
-                                 in inner (pos + 1) c' mu' mm'
-                        !res = inner (VU.unsafeIndex offs g) (0 :: Int) 0 0
-                    VUM.unsafeWrite out g res
-                    grp (g + 1)
-         in grp gs
-    VU.unsafeFreeze out
+    VU.Vector Double
+varPar takeSqrt vis offs v caps bounds =
+    concatUnboxed $
+        parBoundsWith rwhnfUnit caps bounds $ \ !gs !ge ->
+            VU.create $ do
+                out <- VUM.unsafeNew (ge - gs)
+                let grp !g
+                        | g >= ge = pure ()
+                        | otherwise = do
+                            let !e = VU.unsafeIndex offs (g + 1)
+                                inner !pos !c !mu !mm
+                                    | pos >= e =
+                                        let var = if c < 2 then 0 else mm / fromIntegral (c - 1)
+                                         in if takeSqrt then sqrt var else var
+                                    | otherwise =
+                                        let !x =
+                                                realToFrac
+                                                    (VU.unsafeIndex v (VU.unsafeIndex vis pos))
+                                            !c' = c + 1
+                                            !delta = x - mu
+                                            !mu' = mu + delta / fromIntegral c'
+                                            !mm' = mm + delta * (x - mu')
+                                         in inner (pos + 1) c' mu' mm'
+                                !res = inner (VU.unsafeIndex offs g) (0 :: Int) 0 0
+                            VUM.unsafeWrite out (g - gs) res
+                            grp (g + 1)
+                grp gs
+                pure out
 {-# INLINE varPar #-}
 
 -- | Fused @max a - min b@ over the group-range layout in one traversal.
@@ -489,10 +497,10 @@ maxMinusMinScatterPar vis offs nGroups ca cb
             )
                 | Just Refl <- testEquality (typeRep @x) (typeRep @Int)
                 , Just Refl <- testEquality (typeRep @y) (typeRep @Int) ->
-                    Just (maxMinusMinParInt vis offs nGroups va vb caps bounds)
+                    Just (maxMinusMinParInt vis offs va vb caps bounds)
                 | Just Refl <- testEquality (typeRep @x) (typeRep @Double)
                 , Just Refl <- testEquality (typeRep @y) (typeRep @Double) ->
-                    Just (maxMinusMinParDbl vis offs nGroups va vb caps bounds)
+                    Just (maxMinusMinParDbl vis offs va vb caps bounds)
         _ -> Nothing
   where
     !caps = capabilities
@@ -503,33 +511,27 @@ maxMinusMinScatterPar vis offs nGroups ca cb
 maxMinusMinParInt ::
     VU.Vector Int ->
     VU.Vector Int ->
-    Int ->
     VU.Vector Int ->
     VU.Vector Int ->
     Int ->
     VU.Vector Int ->
     Column
-maxMinusMinParInt vis offs nGroups va vb caps bounds =
+maxMinusMinParInt vis offs va vb caps bounds =
     fromUnboxedVector
-        ( unsafePerformIO
-            (maxMinusMinPar minBound maxBound vis offs nGroups va vb caps bounds)
-        )
+        (maxMinusMinPar minBound maxBound vis offs va vb caps bounds)
 {-# NOINLINE maxMinusMinParInt #-}
 
 maxMinusMinParDbl ::
     VU.Vector Int ->
     VU.Vector Int ->
-    Int ->
     VU.Vector Double ->
     VU.Vector Double ->
     Int ->
     VU.Vector Int ->
     Column
-maxMinusMinParDbl vis offs nGroups va vb caps bounds =
+maxMinusMinParDbl vis offs va vb caps bounds =
     fromUnboxedVector
-        ( unsafePerformIO
-            (maxMinusMinPar (negate (1 / 0)) (1 / 0) vis offs nGroups va vb caps bounds)
-        )
+        (maxMinusMinPar (negate (1 / 0)) (1 / 0) vis offs va vb caps bounds)
 {-# NOINLINE maxMinusMinParDbl #-}
 
 maxMinusMinPar ::
@@ -538,57 +540,55 @@ maxMinusMinPar ::
     a ->
     VU.Vector Int ->
     VU.Vector Int ->
-    Int ->
     VU.Vector a ->
     VU.Vector a ->
     Int ->
     VU.Vector Int ->
-    IO (VU.Vector a)
+    VU.Vector a
 {-# SPECIALIZE maxMinusMinPar ::
     Int ->
     Int ->
     VU.Vector Int ->
     VU.Vector Int ->
-    Int ->
     VU.Vector Int ->
     VU.Vector Int ->
     Int ->
     VU.Vector Int ->
-    IO (VU.Vector Int)
+    VU.Vector Int
     #-}
 {-# SPECIALIZE maxMinusMinPar ::
     Double ->
     Double ->
     VU.Vector Int ->
     VU.Vector Int ->
-    Int ->
     VU.Vector Double ->
     VU.Vector Double ->
     Int ->
     VU.Vector Int ->
-    IO (VU.Vector Double)
+    VU.Vector Double
     #-}
-maxMinusMinPar maxSeed minSeed vis offs nGroups va vb caps bounds = do
-    out <- VUM.new nGroups
-    parallelBounds_ caps bounds $ \gs ge ->
-        -- Both extrema live in registers; one traversal reads both columns.
-        let grp !g
-                | g >= ge = pure ()
-                | otherwise = do
-                    let !e = VU.unsafeIndex offs (g + 1)
-                        inner !pos !mx !mn
-                            | pos >= e = mx - mn
-                            | otherwise =
-                                let !row = VU.unsafeIndex vis pos
-                                 in inner
-                                        (pos + 1)
-                                        (max mx (VU.unsafeIndex va row))
-                                        (min mn (VU.unsafeIndex vb row))
-                        !res = inner (VU.unsafeIndex offs g) maxSeed minSeed
-                    VUM.unsafeWrite out g res
-                    grp (g + 1)
-         in grp gs
-    VU.unsafeFreeze out
+maxMinusMinPar maxSeed minSeed vis offs va vb caps bounds =
+    concatUnboxed $
+        parBoundsWith rwhnfUnit caps bounds $ \ !gs !ge ->
+            VU.create $ do
+                out <- VUM.unsafeNew (ge - gs)
+                let grp !g
+                        | g >= ge = pure ()
+                        | otherwise = do
+                            let !e = VU.unsafeIndex offs (g + 1)
+                                inner !pos !mx !mn
+                                    | pos >= e = mx - mn
+                                    | otherwise =
+                                        let !row = VU.unsafeIndex vis pos
+                                         in inner
+                                                (pos + 1)
+                                                (max mx (VU.unsafeIndex va row))
+                                                (min mn (VU.unsafeIndex vb row))
+                                !res = inner (VU.unsafeIndex offs g) maxSeed minSeed
+                            VUM.unsafeWrite out (g - gs) res
+                            grp (g + 1)
+                grp gs
+                pure out
 
 -- | Group-count cap for the fused streaming scatter kernels.
 streamGroupCap :: Int

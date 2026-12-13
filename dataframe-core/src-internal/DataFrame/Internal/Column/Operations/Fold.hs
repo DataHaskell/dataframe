@@ -5,6 +5,7 @@
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
@@ -18,6 +19,7 @@ import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
 import Control.Monad (join, when)
+import Control.Monad.ST (ST, runST)
 import Data.Maybe (fromMaybe, isNothing)
 import Data.Type.Equality (TestEquality (..))
 import DataFrame.Errors (
@@ -35,7 +37,6 @@ import DataFrame.Internal.Column.Bitmap
 import DataFrame.Internal.Column.Conversion (fromVector)
 import DataFrame.Internal.Column.Operations.Primitives
 import DataFrame.Internal.Column.Types
-import System.IO.Unsafe (unsafePerformIO)
 import Type.Reflection (Typeable, typeRep, type (:~:) (Refl))
 
 compiledFoldl ::
@@ -259,7 +260,7 @@ foldLinearGroups f seed col rowToGroup nGroups
         Just Refl ->
             let nulls = nullsIn (VG.length vec) bm
              in Right $
-                    unsafePerformIO $
+                    runST $
                         runWith
                             ( \readAt writeAt ->
                                 VG.iforM_ vec $ \row x -> when (validAt nulls row) $ do
@@ -271,7 +272,7 @@ foldLinearGroups f seed col rowToGroup nGroups
             Just Refl ->
                 let nulls = nullsIn (VG.length vec) bm
                  in Right $
-                        unsafePerformIO $
+                        runST $
                             runWith
                                 ( \readAt writeAt ->
                                     VG.iforM_ vec $ \row x -> do
@@ -292,7 +293,10 @@ foldLinearGroups f seed col rowToGroup nGroups
                         , errorColumnName = Nothing
                         }
 
-    runWith :: ((Int -> IO acc) -> (Int -> acc -> IO ()) -> IO ()) -> IO Column
+    runWith ::
+        forall s.
+        ((Int -> ST s acc) -> (Int -> acc -> ST s ()) -> ST s ()) ->
+        ST s Column
     runWith body = case sUnbox @acc of
         STrue -> do
             accs <- VUM.replicate nGroups seed

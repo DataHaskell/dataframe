@@ -37,9 +37,9 @@ module DataFrame.Operations.Join (
 
 import Control.Applicative ((<|>))
 import Control.Exception (throw)
-import Control.Monad (when)
+import Control.Monad (forM_, when)
 import Control.Monad.ST (ST, runST)
-import Data.Bits (popCount, unsafeShiftL, unsafeShiftR, (.&.), (.|.))
+import Data.Bits (popCount, unsafeShiftL, unsafeShiftR, xor, (.&.), (.|.))
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe)
 import Data.STRef (newSTRef, readSTRef, writeSTRef)
@@ -54,30 +54,50 @@ import DataFrame.Errors (
     DataFrameException (ColumnsNotFoundException),
  )
 import qualified DataFrame.Internal.Algorithms.Sort as VA
-import DataFrame.Internal.Algorithms.Sort.Radix.Parallel (parSortByHash)
+import DataFrame.Internal.Algorithms.Sort.Radix.Parallel (
+    parSortByHash,
+    parSortThreshold,
+ )
 import DataFrame.Internal.Column as D (
     Column (BoxedColumn, UnboxedColumn),
     atIndicesStable,
     columnTypeString,
+    forceColumnSpine,
     fromUnboxedVector,
     fromVector,
     gatherWithSentinel,
     isPackedText,
     materializePacked,
     mkMergedColumns,
+    parBitmapNonNeg,
+    seqAtIndicesStable,
+    seqGatherWithSentinelWithBm,
  )
 import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
+import DataFrame.Internal.Control.Parallel (
+    capabilities,
+    chunksFor,
+    concatUnboxed,
+    parChunksWith,
+    parIndicesWith,
+    parMapWith,
+    parPair,
+    parThreshold,
+    rwhnfUnit,
+    shouldParallelize,
+ )
 import DataFrame.Internal.DataFrame as D
 import DataFrame.Operations.Aggregation as D
 import DataFrame.Operations.Core as D
 import DataFrame.Operations.Join.Parallel (
     ProbeTable (..),
     parInnerProbe,
+    parInnerProbeCols,
     parLeftProbe,
+    parLeftProbeCols,
     shouldParallelizeJoin,
     shouldParallelizeSmallBuildProbe,
  )
-import System.IO.Unsafe (unsafePerformIO)
 import Type.Reflection
 
 -- | Equivalent to SQL join types.
@@ -154,11 +174,20 @@ ciShiftFor :: Int -> Int
 ciShiftFor !mask = 64 - popCount mask
 {-# INLINE ciShiftFor #-}
 
+-- | Segment wrap mask: 64 disjoint probe segments once @cap >= 65536@.
+ciSegMaskFor :: Int -> Int
+ciSegMaskFor !mask
+    | mask >= 65_535 = mask `unsafeShiftR` 6
+    | otherwise = mask
+{-# INLINE ciSegMaskFor #-}
+
 -- | Look up a hash, returning the run's (start, len) or (-1, 0) on a miss.
 ciLookup :: CompactIndex -> Int -> (Int, Int)
 ciLookup ci !h = go (ciSlot shift h)
   where
     !mask = ciMask ci
+    !segMask = ciSegMaskFor mask
+    !baseMask = mask `xor` segMask
     !shift = ciShiftFor mask
     !keys = ciKeys ci
     !runs = ciRuns ci
@@ -169,7 +198,7 @@ ciLookup ci !h = go (ciSlot shift h)
                 else
                     if keys `VU.unsafeIndex` slot == h
                         then (ciRunStart w, ciRunLen w)
-                        else go ((slot + 1) .&. mask)
+                        else go ((slot .&. baseMask) .|. ((slot + 1) .&. segMask))
 {-# INLINE ciLookup #-}
 
 -- | Smallest power of two strictly greater than @n@, at least 2.
@@ -192,28 +221,165 @@ buildCompactIndex hashes =
         !cap = nextPow2Above (2 * n)
         !mask = cap - 1
         !shift = ciShiftFor mask
-        (keys, runs) = runST $ do
-            mKeys <- VUM.unsafeNew cap
-            mRuns <- VUM.replicate cap (-1)
-            let insert !i
-                    | i >= n = return ()
-                    | otherwise = do
-                        let !h = sortedHashes `VU.unsafeIndex` i
-                            !end = findGroupEnd sortedHashes h (i + 1) n
-                        probe h (ciSlot shift h) i (end - i)
-                        insert end
-                probe !h !slot !start !len = do
-                    w <- VUM.unsafeRead mRuns slot
-                    if w < 0
+        (keys, runs)
+            | n >= parSortThreshold && capabilities > 1 && mask >= 65_535
+            , Just kr <- parBuildCompactTable n cap mask shift sortedHashes =
+                kr
+            | otherwise = seqBuildCompactTable n cap mask shift sortedHashes
+     in CompactIndex sortedIndices keys runs mask
+
+-- | Per-chunk hash runs partitioned across the 64 compact-table segments.
+data RunBucket = RunBucket
+    { rbSegOffs :: !(VU.Vector Int)
+    , rbHashes :: !(VU.Vector Int)
+    , rbPackedRuns :: !(VU.Vector Int)
+    }
+
+-- | One open-addressing hash segment and whether all runs fit without overflow.
+data SegTable = SegTable
+    { stKeys :: !(VU.Vector Int)
+    , stRuns :: !(VU.Vector Int)
+    , stValid :: !Bool
+    }
+
+seqBuildCompactTable ::
+    Int -> Int -> Int -> Int -> VU.Vector Int -> (VU.Vector Int, VU.Vector Int)
+seqBuildCompactTable n cap mask shift sortedHashes = runST $ do
+    let !segMask = ciSegMaskFor mask
+        !baseMask = mask `xor` segMask
+    mKeys <- VUM.unsafeNew cap
+    mRuns <- VUM.replicate cap (-1)
+    let insert !i
+            | i >= n = return ()
+            | otherwise = do
+                let !h = sortedHashes `VU.unsafeIndex` i
+                    !end = findGroupEnd sortedHashes h (i + 1) n
+                probe h (ciSlot shift h) i (end - i)
+                insert end
+        probe !h !slot !start !len = do
+            w <- VUM.unsafeRead mRuns slot
+            if w < 0
+                then do
+                    VUM.unsafeWrite mKeys slot h
+                    VUM.unsafeWrite mRuns slot (ciPackRun start len)
+                else
+                    probe
+                        h
+                        ((slot .&. baseMask) .|. ((slot + 1) .&. segMask))
+                        start
+                        len
+    insert 0
+    (,) <$> VU.unsafeFreeze mKeys <*> VU.unsafeFreeze mRuns
+
+-- | Parallel 64-segment L3-resident hash table construction over sorted runs.
+parBuildCompactTable ::
+    Int ->
+    Int ->
+    Int ->
+    Int ->
+    VU.Vector Int ->
+    Maybe (VU.Vector Int, VU.Vector Int)
+parBuildCompactTable n cap mask shift sortedHashes =
+    let !nSegs = 64
+        !segCap = cap `unsafeShiftR` 6
+        !segMask = ciSegMaskFor mask
+        !localBits = popCount segMask
+        buckets =
+            parChunksWith
+                rwhnfUnit
+                (chunksFor parThreshold n)
+                (bucketRunsBySegment nSegs shift localBits n sortedHashes)
+        segs =
+            parIndicesWith
+                rwhnfUnit
+                nSegs
+                (buildSegmentTable segCap segMask shift buckets)
+     in if all stValid segs
+            then
+                Just $
+                    parPair
+                        (\() -> concatUnboxed (map stKeys segs))
+                        (\() -> concatUnboxed (map stRuns segs))
+            else Nothing
+
+bucketRunsBySegment ::
+    Int -> Int -> Int -> Int -> VU.Vector Int -> Int -> Int -> RunBucket
+bucketRunsBySegment !nSegs !shift !localBits !n sortedHashes !lo !hi = runST $ do
+    let !start0 =
+            if lo <= 0
+                then 0
+                else findGroupEnd sortedHashes (VU.unsafeIndex sortedHashes (lo - 1)) lo n
+    hist <- VUM.replicate nSegs (0 :: Int)
+    let countRuns !i !tot
+            | i >= hi = pure tot
+            | otherwise = do
+                let !h = VU.unsafeIndex sortedHashes i
+                    !end = findGroupEnd sortedHashes h (i + 1) n
+                    !seg = ciSlot shift h `unsafeShiftR` localBits
+                VUM.unsafeModify hist (+ 1) seg
+                countRuns end (tot + 1)
+    nRuns <- countRuns start0 0
+    bOffs <- VUM.unsafeNew (nSegs + 1)
+    let prefix !s !acc
+            | s >= nSegs = VUM.unsafeWrite bOffs nSegs acc
+            | otherwise = do
+                VUM.unsafeWrite bOffs s acc
+                c <- VUM.unsafeRead hist s
+                VUM.unsafeWrite hist s acc
+                prefix (s + 1) (acc + c)
+    prefix 0 0
+    hsM <- VUM.unsafeNew nRuns
+    wsM <- VUM.unsafeNew nRuns
+    let scatterRuns !i
+            | i >= hi = pure ()
+            | otherwise = do
+                let !h = VU.unsafeIndex sortedHashes i
+                    !end = findGroupEnd sortedHashes h (i + 1) n
+                    !seg = ciSlot shift h `unsafeShiftR` localBits
+                pos <- VUM.unsafeRead hist seg
+                VUM.unsafeWrite hist seg (pos + 1)
+                VUM.unsafeWrite hsM pos h
+                VUM.unsafeWrite wsM pos (ciPackRun i (end - i))
+                scatterRuns end
+    scatterRuns start0
+    RunBucket
+        <$> VU.unsafeFreeze bOffs
+        <*> VU.unsafeFreeze hsM
+        <*> VU.unsafeFreeze wsM
+
+buildSegmentTable :: Int -> Int -> Int -> [RunBucket] -> Int -> SegTable
+buildSegmentTable !segCap !segMask !shift buckets !s = runST $ do
+    let !totalSegRuns =
+            sum
+                [ VU.unsafeIndex (rbSegOffs b) (s + 1) - VU.unsafeIndex (rbSegOffs b) s
+                | b <- buckets
+                ]
+    if totalSegRuns >= segCap
+        then pure (SegTable VU.empty VU.empty False)
+        else do
+            mKeys <- VUM.unsafeNew segCap
+            mRuns <- VUM.replicate segCap (-1)
+            let probe !h !w !slot = do
+                    cur <- VUM.unsafeRead mRuns slot
+                    if cur < 0
                         then do
                             VUM.unsafeWrite mKeys slot h
-                            VUM.unsafeWrite mRuns slot (ciPackRun start len)
-                        else probe h ((slot + 1) .&. mask) start len
-            insert 0
-            (,)
+                            VUM.unsafeWrite mRuns slot w
+                        else probe h w ((slot + 1) .&. segMask)
+            forM_ buckets $ \(RunBucket bo hs ws) -> do
+                let !loB = VU.unsafeIndex bo s
+                    !hiB = VU.unsafeIndex bo (s + 1)
+                    ins !p
+                        | p >= hiB = pure ()
+                        | otherwise = do
+                            let !h = VU.unsafeIndex hs p
+                            probe h (VU.unsafeIndex ws p) (ciSlot shift h .&. segMask)
+                            ins (p + 1)
+                ins loB
+            SegTable
                 <$> VU.unsafeFreeze mKeys
                 <*> VU.unsafeFreeze mRuns
-     in CompactIndex sortedIndices keys runs mask
+                <*> pure True
 
 -- | Find the end of a contiguous run of equal values starting at @j@.
 findGroupEnd :: VU.Vector Int -> Int -> Int -> Int -> Int
@@ -292,8 +458,8 @@ innerJoinNonEmpty cs left right =
 
         leftKeyIdxs = validatedKeyColIndices "innerJoin" csSet left
         rightKeyIdxs = validatedKeyColIndices "innerJoin" csSet right
-        leftHashes = D.computeRowHashes leftKeyIdxs left
-        rightHashes = D.computeRowHashes rightKeyIdxs right
+        leftKeyCols = map (D.columns left `VB.unsafeIndex`) leftKeyIdxs
+        rightKeyCols = map (D.columns right `VB.unsafeIndex`) rightKeyIdxs
 
         buildRows = min leftRows rightRows
         probeRows = max leftRows rightRows
@@ -302,31 +468,58 @@ innerJoinNonEmpty cs left right =
                 || shouldParallelizeSmallBuildProbe probeRows
         (leftIxs, rightIxs)
             | buildRows > joinStrategyThreshold && not useParallel =
-                sortMergeInnerKernel leftHashes rightHashes
+                sortMergeInnerKernel
+                    (D.computeRowHashes leftKeyIdxs left)
+                    (D.computeRowHashes rightKeyIdxs right)
             | rightRows <= leftRows =
-                innerKernel useParallel leftHashes rightHashes
+                if useParallel
+                    then
+                        parInnerKernelCols
+                            leftRows
+                            leftKeyCols
+                            (D.computeRowHashes rightKeyIdxs right)
+                    else
+                        hashInnerKernel
+                            (D.computeRowHashes leftKeyIdxs left)
+                            (D.computeRowHashes rightKeyIdxs right)
             | otherwise =
-                let (!rIxs, !lIxs) = innerKernel useParallel rightHashes leftHashes
+                let (!rIxs, !lIxs) =
+                        if useParallel
+                            then
+                                parInnerKernelCols
+                                    rightRows
+                                    rightKeyCols
+                                    (D.computeRowHashes leftKeyIdxs left)
+                            else
+                                hashInnerKernel
+                                    (D.computeRowHashes rightKeyIdxs right)
+                                    (D.computeRowHashes leftKeyIdxs left)
                  in (lIxs, rIxs)
      in
         assembleInner csSet left right leftIxs rightIxs
 
--- | Select the inner-join kernel: parallel probe when large, else sequential.
+-- | Dispatch between parallel and sequential inner-join hash kernels.
 innerKernel ::
     Bool -> VU.Vector Int -> VU.Vector Int -> (VU.Vector Int, VU.Vector Int)
 innerKernel True = parInnerKernel
 innerKernel False = hashInnerKernel
 {-# INLINE innerKernel #-}
 
--- | Parallel inner-join kernel: build the index once, probe in parallel.
+-- | Parallel inner-join kernel over precomputed probe and build hashes.
 parInnerKernel ::
     VU.Vector Int -> VU.Vector Int -> (VU.Vector Int, VU.Vector Int)
 parInnerKernel probeHashes buildHashes =
     let !ci = buildCompactIndex buildHashes
-        (pf, bf) =
-            unsafePerformIO (parInnerProbe (ciProbeTable ci) probeHashes)
-     in (pf, bf)
+     in parInnerProbe (ciProbeTable ci) probeHashes
 {-# NOINLINE parInnerKernel #-}
+
+-- | Parallel inner-join kernel fusing probe-side hashing into probe chunks.
+parInnerKernelCols ::
+    Int -> [Column] -> VU.Vector Int -> (VU.Vector Int, VU.Vector Int)
+parInnerKernelCols probeRows probeKeyCols buildHashes =
+    let !ci = buildCompactIndex buildHashes
+     in parInnerProbeCols (ciProbeTable ci) probeRows probeKeyCols
+{-# NOINLINE parInnerKernelCols #-}
 
 -- | The raw table fields of a 'CompactIndex' for the parallel probe kernels.
 ciProbeTable :: CompactIndex -> ProbeTable
@@ -578,17 +771,39 @@ assembleInner csSet left right leftIxs rightIxs =
     let !resultLen = VU.length leftIxs
         leftColSet = S.fromList (D.columnNames left)
         rightColNames = D.columnNames right
-
-        expandedLeftCols = VB.map (D.atIndicesStable leftIxs) (D.columns left)
-        expandedRightCols = VB.map (D.atIndicesStable rightIxs) (D.columns right)
+        nonKeyRightNames = filter (\nm -> not (S.member nm csSet)) rightColNames
+        leftColsList = VB.toList (D.columns left)
+        !nLeft = length leftColsList
+        rightSpecs =
+            [ (nm, D.columns right `VB.unsafeIndex` idx)
+            | nm <- nonKeyRightNames
+            , Just idx <- [M.lookup nm (D.columnIndices right)]
+            ]
+        !nRight = length rightSpecs
+        !totalCols = nLeft + nRight
+        (expandedLeftCols, rightMap)
+            | shouldParallelize parThreshold resultLen && totalCols >= 2 =
+                let tasks =
+                        map Left leftColsList
+                            ++ map (Right . snd) rightSpecs
+                    runTask (Left c) = D.seqAtIndicesStable leftIxs c
+                    runTask (Right c) = D.seqAtIndicesStable rightIxs c
+                    gathered = parMapWith D.forceColumnSpine runTask tasks
+                    (gLeft, gRight) = splitAt nLeft gathered
+                 in ( VB.fromList gLeft
+                    , M.fromList (zip (map fst rightSpecs) gRight)
+                    )
+            | otherwise =
+                ( VB.map (D.atIndicesStable leftIxs) (D.columns left)
+                , M.fromList
+                    [(nm, D.atIndicesStable rightIxs c) | (nm, c) <- rightSpecs]
+                )
 
         getExpandedLeft name = do
             idx <- M.lookup name (D.columnIndices left)
             return (expandedLeftCols `VB.unsafeIndex` idx)
 
-        getExpandedRight name = do
-            idx <- M.lookup name (D.columnIndices right)
-            return (expandedRightCols `VB.unsafeIndex` idx)
+        getExpandedRight name = M.lookup name rightMap
 
         baseDf =
             left
@@ -636,7 +851,7 @@ leftJoinNonEmpty callPoint cs left right =
 
         leftKeyIdxs = validatedKeyColIndices callPoint csSet left
         rightKeyIdxs = validatedKeyColIndices callPoint csSet right
-        leftHashes = D.computeRowHashes leftKeyIdxs left
+        leftKeyCols = map (D.columns left `VB.unsafeIndex`) leftKeyIdxs
         rightHashes = D.computeRowHashes rightKeyIdxs right
 
         leftRows = fst (D.dimensions left)
@@ -645,21 +860,33 @@ leftJoinNonEmpty callPoint cs left right =
                 || shouldParallelizeSmallBuildProbe leftRows
         (leftIxs, rightIxs)
             | rightRows > joinStrategyThreshold && not useParallel =
-                sortMergeLeftKernel leftHashes rightHashes
+                sortMergeLeftKernel
+                    (D.computeRowHashes leftKeyIdxs left)
+                    rightHashes
             | useParallel =
-                parLeftKernel leftHashes rightHashes
+                parLeftKernelCols leftRows leftKeyCols rightHashes
             | otherwise =
-                hashLeftKernel leftHashes rightHashes
+                hashLeftKernel
+                    (D.computeRowHashes leftKeyIdxs left)
+                    rightHashes
      in
         assembleLeft csSet left right leftIxs rightIxs
 
--- | Parallel left-join kernel: build the index once, probe in parallel.
+-- | Parallel left-join kernel over precomputed probe and build hashes.
 parLeftKernel ::
     VU.Vector Int -> VU.Vector Int -> (VU.Vector Int, VU.Vector Int)
 parLeftKernel leftHashes rightHashes =
     let !ci = buildCompactIndex rightHashes
-     in unsafePerformIO (parLeftProbe (ciProbeTable ci) leftHashes)
+     in parLeftProbe (ciProbeTable ci) leftHashes
 {-# NOINLINE parLeftKernel #-}
+
+-- | Parallel left-join kernel fusing probe-side hashing into probe chunks.
+parLeftKernelCols ::
+    Int -> [Column] -> VU.Vector Int -> (VU.Vector Int, VU.Vector Int)
+parLeftKernelCols leftRows leftKeyCols rightHashes =
+    let !ci = buildCompactIndex rightHashes
+     in parLeftProbeCols (ciProbeTable ci) leftRows leftKeyCols
+{-# NOINLINE parLeftKernelCols #-}
 
 -- | Hash-based left join kernel with @-1@ marking unmatched right rows.
 hashLeftKernel ::
@@ -839,17 +1066,52 @@ assembleLeft csSet left right leftIxs rightIxs =
     let !resultLen = VU.length leftIxs
         leftColSet = S.fromList (D.columnNames left)
         rightColNames = D.columnNames right
-
-        expandedLeftCols = VB.map (D.atIndicesStable leftIxs) (D.columns left)
-        expandedRightCols = VB.map (D.gatherWithSentinel rightIxs) (D.columns right)
+        nonKeyRightNames = filter (\nm -> not (S.member nm csSet)) rightColNames
+        rightSpecs =
+            [ (nm, D.columns right `VB.unsafeIndex` idx)
+            | nm <- nonKeyRightNames
+            , Just idx <- [M.lookup nm (D.columnIndices right)]
+            ]
+        !leftRows = fst (D.dataframeDimensions left)
+        !leftIdentity = isIdentityPerm leftRows leftIxs
+        leftColsList = VB.toList (D.columns left)
+        !nRight = length rightSpecs
+        !totalCols = (if leftIdentity then 0 else length leftColsList) + nRight
+        (expandedLeftCols, rightMap)
+            | shouldParallelize parThreshold resultLen && totalCols >= 1 =
+                let !rightBm = D.parBitmapNonNeg rightIxs
+                    tasks =
+                        (if leftIdentity then [] else map Left leftColsList)
+                            ++ map (Right . snd) rightSpecs
+                    runTask (Left c) = D.seqAtIndicesStable leftIxs c
+                    runTask (Right c) =
+                        D.seqGatherWithSentinelWithBm rightBm rightIxs c
+                    gathered = parMapWith D.forceColumnSpine runTask tasks
+                    (gLeft, gRight) =
+                        if leftIdentity
+                            then ([], gathered)
+                            else splitAt (length leftColsList) gathered
+                    leftVec
+                        | leftIdentity = D.columns left
+                        | otherwise = VB.fromList gLeft
+                 in ( leftVec
+                    , M.fromList (zip (map fst rightSpecs) gRight)
+                    )
+            | otherwise =
+                ( if leftIdentity
+                    then D.columns left
+                    else VB.map (D.atIndicesStable leftIxs) (D.columns left)
+                , M.fromList
+                    [ (nm, D.gatherWithSentinel rightIxs c)
+                    | (nm, c) <- rightSpecs
+                    ]
+                )
 
         getExpandedLeft name = do
             idx <- M.lookup name (D.columnIndices left)
             return (expandedLeftCols `VB.unsafeIndex` idx)
 
-        getExpandedRight name = do
-            idx <- M.lookup name (D.columnIndices right)
-            return (expandedRightCols `VB.unsafeIndex` idx)
+        getExpandedRight name = M.lookup name rightMap
 
         baseDf =
             left
@@ -880,6 +1142,23 @@ assembleLeft csSet left right leftIxs rightIxs =
 rightJoin ::
     [T.Text] -> DataFrame -> DataFrame -> DataFrame
 rightJoin cs left right = leftJoinWithCallPoint "rightJoin" cs right left
+
+-- | O(1)-reject, parallel-verified check whether @ixs == [0 .. n - 1]@.
+isIdentityPerm :: Int -> VU.Vector Int -> Bool
+isIdentityPerm !n ixs
+    | VU.length ixs /= n = False
+    | n == 0 = True
+    | VU.unsafeIndex ixs 0 /= 0 || VU.unsafeIndex ixs (n - 1) /= n - 1 = False
+    | not (shouldParallelize parThreshold n) = checkSlice 0 n
+    | otherwise =
+        and (parChunksWith rwhnfUnit (chunksFor parThreshold n) checkSlice)
+  where
+    checkSlice !lo !hi = go lo
+      where
+        go !i
+            | i >= hi = True
+            | VU.unsafeIndex ixs i == i = go (i + 1)
+            | otherwise = False
 
 fullOuterJoin ::
     [T.Text] -> DataFrame -> DataFrame -> DataFrame

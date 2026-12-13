@@ -2,6 +2,7 @@
 
 -- | Minimal, linear-time pure-Haskell PikeVM regular expression engine.
 module DataFrame.Internal.Regex (
+    regexValid,
     regexMatch,
     regexMatchAll,
     regexMatchSpans,
@@ -487,6 +488,13 @@ findFirstGeneral prog chars startIdx = step startIdx initThreads Nothing
 -- * Public API
 
 compilePattern :: T.Text -> V.Vector Inst
+
+-- | Whether a regex pattern parses cleanly without error.
+regexValid :: T.Text -> Bool
+regexValid pat = case parseRegex (T.unpack pat) of
+    Left _ -> False
+    Right _ -> True
+
 compilePattern pat = case parseRegex (T.unpack pat) of
     Left err -> error err
     Right re -> compile re

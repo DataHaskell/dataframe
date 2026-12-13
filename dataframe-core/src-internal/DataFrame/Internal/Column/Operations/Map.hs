@@ -32,10 +32,10 @@ import DataFrame.Internal.Column.Conversion (
  )
 import DataFrame.Internal.Column.Operations.Primitives
 import DataFrame.Internal.Column.Types
-import DataFrame.Internal.Control.Concurrent (
+import DataFrame.Internal.Control.Parallel (
+    chunksFor,
+    parChunksWith,
     parThreshold,
-    parallelChunks,
-    shouldParallelize,
  )
 import DataFrame.Internal.Data.PackedText (
     PackedTextData (..),
@@ -43,7 +43,7 @@ import DataFrame.Internal.Data.PackedText (
     packedIndexText,
     packedLength,
  )
-import System.IO.Unsafe (unsafePerformIO)
+import GHC.Conc (pseq)
 import Type.Reflection (Typeable, typeRep, type (:~:) (Refl))
 
 -- | Force evaluation of all elements in a column.
@@ -275,29 +275,32 @@ imapColumn f = \case
 
 -- | A packed text column of @f i@ per row, built chunk by chunk in parallel.
 packedMapText :: Int -> (Int -> T.Text) -> Column
-packedMapText n f = unsafePerformIO $ do
-    chunks <-
-        if shouldParallelize parThreshold n
-            then parallelChunks parThreshold n (\lo hi -> pure $! packRows lo hi)
-            else pure [packRows 0 n]
-    let totalBytes = sum [VU.unsafeIndex o (VU.length o - 1) | (_, o) <- chunks]
+packedMapText n f =
+    let chunks
+            | n <= 0 = []
+            | otherwise =
+                parChunksWith
+                    (\(a, o) -> a `pseq` o `pseq` ())
+                    (chunksFor parThreshold n)
+                    packRows
+        totalBytes = sum [VU.unsafeIndex o (VU.length o - 1) | (_, o) <- chunks]
         totalRows = sum [VU.length o - 1 | (_, o) <- chunks]
-    pure $! runST $ do
-        arr <- A.new (max 1 totalBytes)
-        offs <- VUM.unsafeNew (totalRows + 1)
-        VUM.unsafeWrite offs 0 0
-        let splice !byteBase !rowBase ((a, o) : rest) = do
-                let rows = VU.length o - 1
-                    used = VU.unsafeIndex o rows
-                A.copyI used arr byteBase a 0
-                forM_ [1 .. rows] $ \i ->
-                    VUM.unsafeWrite offs (rowBase + i) (byteBase + VU.unsafeIndex o i)
-                splice (byteBase + used) (rowBase + rows) rest
-            splice _ _ [] = pure ()
-        splice 0 0 chunks
-        farr <- A.unsafeFreeze arr
-        foffs <- VU.unsafeFreeze offs
-        pure (PackedText Nothing (mkPackedContiguous farr foffs))
+     in runST $ do
+            arr <- A.new (max 1 totalBytes)
+            offs <- VUM.unsafeNew (totalRows + 1)
+            VUM.unsafeWrite offs 0 0
+            let splice !byteBase !rowBase ((a, o) : rest) = do
+                    let rows = VU.length o - 1
+                        used = VU.unsafeIndex o rows
+                    A.copyI used arr byteBase a 0
+                    forM_ [1 .. rows] $ \i ->
+                        VUM.unsafeWrite offs (rowBase + i) (byteBase + VU.unsafeIndex o i)
+                    splice (byteBase + used) (rowBase + rows) rest
+                splice _ _ [] = pure ()
+            splice 0 0 chunks
+            farr <- A.unsafeFreeze arr
+            foffs <- VU.unsafeFreeze offs
+            pure (PackedText Nothing (mkPackedContiguous farr foffs))
   where
     -- One chunk's rows as (bytes, offsets); offsets are chunk-relative.
     packRows lo hi =

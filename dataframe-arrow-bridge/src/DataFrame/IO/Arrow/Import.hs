@@ -18,7 +18,7 @@ import qualified Data.Vector.Unboxed.Base as VUB
 import qualified Data.Vector.Unboxed.Mutable as VUM
 import qualified DataFrame.Internal.Column as DI
 
-import Control.Exception (finally, mask, throwIO)
+import Control.Exception (evaluate, finally, mask, throwIO)
 import Control.Monad (forM, unless, when)
 import Control.Monad.ST (stToIO)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
@@ -41,7 +41,7 @@ import Foreign (
 import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CInt (..))
 
-import DataFrame.IO.Arrow.Concat (concatBatchesIO)
+import DataFrame.IO.Arrow.Concat (concatBatches)
 import DataFrame.IO.Arrow.Internal
 import DataFrame.Internal.Column (Column (..))
 import DataFrame.Internal.Data.PackedText (
@@ -162,7 +162,7 @@ fromArrowStream rawStream = do
                         batches <- reverse <$> readIORef batchesRef
                         case batches of
                             [] -> pure emptyDf
-                            _ -> restore (concatBatchesIO batches)
+                            _ -> restore (evaluate (concatBatches batches))
                     )
                     `finally` releaseSchemaIfLive schemaBuf
         )
@@ -341,43 +341,44 @@ readValidity !off !n !nullCnt !bitmapVoid
     | otherwise = do
         let bitmapPtr = castPtr bitmapVoid :: Ptr Word8
             !outBytes = (n + 7) `shiftR` 3
-            !tailBits = n .&. 7
-            !lastMask =
-                if tailBits == 0
-                    then 0xFF
-                    else (1 `shiftL` tailBits) - 1 :: Word8
+            !mask = validityTailMask n
         bm <-
             if off .&. 7 == 0
-                then stToIO $ do
-                    let !byteOff = off `shiftR` 3
-                    marr <- A.new outBytes
-                    A.copyFromPointer
-                        marr
-                        0
-                        (bitmapPtr `plusPtr` byteOff)
-                        outBytes
-                    when (tailBits /= 0) $ do
-                        let mv = VUB.MV_Word8 (VPM.MVector 0 outBytes marr)
-                        b <- VUM.unsafeRead mv (outBytes - 1)
-                        VUM.unsafeWrite mv (outBytes - 1) (b .&. lastMask)
-                    farr <- A.unsafeFreeze marr
-                    pure (VUB.V_Word8 (VP.Vector 0 outBytes farr))
-                else do
-                    let !byteOff = off `shiftR` 3
-                        !sh = off .&. 7
-                        !srcEnd = (off + n + 7) `shiftR` 3
-                        !srcBytes = srcEnd - byteOff
-                    VU.generateM outBytes $ \k -> do
-                        b0 <- peekElemOff bitmapPtr (byteOff + k)
-                        b1 <-
-                            if k + 1 < srcBytes
-                                then peekElemOff bitmapPtr (byteOff + k + 1)
-                                else pure 0
-                        let !w = (b0 `shiftR` sh) .|. (b1 `shiftL` (8 - sh))
-                        pure (if k == outBytes - 1 then w .&. lastMask else w)
+                then readAlignedBitmap bitmapPtr (off `shiftR` 3) outBytes mask
+                else readShiftedBitmap bitmapPtr off n outBytes mask
         if nullCnt > 0 || DI.bitmapHasNulls n bm
             then pure (Just bm)
             else pure Nothing
+
+validityTailMask :: Int -> Word8
+validityTailMask !n =
+    let !r = n .&. 7
+     in if r == 0 then 0xFF else (1 `shiftL` r) - 1
+
+readAlignedBitmap :: Ptr Word8 -> Int -> Int -> Word8 -> IO DI.Bitmap
+readAlignedBitmap bitmapPtr !byteOff !outBytes !mask = stToIO $ do
+    marr <- A.new outBytes
+    A.copyFromPointer marr 0 (bitmapPtr `plusPtr` byteOff) outBytes
+    when (mask /= 0xFF) $ do
+        let mv = VUB.MV_Word8 (VPM.MVector 0 outBytes marr)
+        b <- VUM.unsafeRead mv (outBytes - 1)
+        VUM.unsafeWrite mv (outBytes - 1) (b .&. mask)
+    farr <- A.unsafeFreeze marr
+    pure (VUB.V_Word8 (VP.Vector 0 outBytes farr))
+
+readShiftedBitmap :: Ptr Word8 -> Int -> Int -> Int -> Word8 -> IO DI.Bitmap
+readShiftedBitmap bitmapPtr !off !n !outBytes !mask =
+    let !byteOff = off `shiftR` 3
+        !sh = off .&. 7
+        !srcBytes = ((off + n + 7) `shiftR` 3) - byteOff
+     in VU.generateM outBytes $ \k -> do
+            b0 <- peekElemOff bitmapPtr (byteOff + k)
+            b1 <-
+                if k + 1 < srcBytes
+                    then peekElemOff bitmapPtr (byteOff + k + 1)
+                    else pure 0
+            let !w = (b0 `shiftR` sh) .|. (b1 `shiftL` (8 - sh))
+            pure (if k == outBytes - 1 then w .&. mask else w)
 
 copyPtrToByteArray :: Ptr a -> Int -> IO A.Array
 copyPtrToByteArray !ptr !byteLen

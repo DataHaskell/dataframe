@@ -8,9 +8,7 @@
 module DataFrame.Internal.Column.Merge (
     TextChunk (..),
     concatColumns,
-    concatColumnsIO,
     mergeTextChunks,
-    mergeTextChunksIO,
     packedFromTextChunk,
     concatValidity,
     tcRows,
@@ -21,8 +19,8 @@ import qualified Data.Vector as VB
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
-import Control.Monad (foldM_, forM_, when)
-import Control.Monad.ST (runST, stToIO)
+import Control.Monad (foldM_, forM_)
+import Control.Monad.ST (runST)
 import Data.Type.Equality (testEquality, (:~:) (Refl))
 import DataFrame.Internal.Column.Base (
     Column (..),
@@ -38,11 +36,6 @@ import DataFrame.Internal.Column.Bitmap (
 import DataFrame.Internal.Column.Properties (
     isMergedColumn,
     isPackedText,
- )
-import DataFrame.Internal.Control.Concurrent (
-    forkJoin_,
-    parThreshold,
-    shouldParallelize,
  )
 import DataFrame.Internal.Data.PackedText (
     PackedOffsets (..),
@@ -91,41 +84,6 @@ mergeTextChunks cs = runST $ do
     foffs <- VU.unsafeFreeze offs
     let !bm = concatValidity [Validity (tcBitmap c) (tcRows c) | c <- cs]
     pure (PackedText bm (mkPackedContiguous farr foffs))
-
--- | 'mergeTextChunks' with copies and offset rebases spread over workers.
-mergeTextChunksIO :: [TextChunk] -> IO Column
-mergeTextChunksIO [] = error "DataFrame.Internal.ColumnMerge.mergeTextChunksIO: empty list"
-mergeTextChunksIO [c] = pure (packedFromTextChunk c)
-mergeTextChunksIO cs
-    | not (shouldParallelize parThreshold totalRows) = pure (mergeTextChunks cs)
-    | otherwise = do
-        arr <- stToIO (A.new (max 1 totalBytes))
-        offs <- VUM.unsafeNew (totalRows + 1)
-        VUM.unsafeWrite offs 0 0
-        let byteBases = scanl (+) 0 (map tcUsed cs)
-            rowBases = scanl (+) 0 (map tcRows cs)
-            splice byteBase rowBase c = do
-                let n = tcRows c
-                    co = tcOffsets c
-                    go !i = when (i <= n) $ do
-                        VUM.unsafeWrite offs (rowBase + i) (byteBase + VU.unsafeIndex co i)
-                        go (i + 1)
-                stToIO (A.copyI (tcUsed c) arr byteBase (tcBytes c) 0)
-                go 1
-        forkJoin_ (zipWith3 splice byteBases rowBases cs)
-        farr <- stToIO (A.unsafeFreeze arr)
-        foffs <- VU.unsafeFreeze offs
-        let !bm = concatValidity [Validity (tcBitmap c) (tcRows c) | c <- cs]
-        pure (PackedText bm (mkPackedContiguous farr foffs))
-  where
-    totalBytes = sum (map tcUsed cs)
-    totalRows = sum (map tcRows cs)
-
--- | 'concatColumns', merging packed text in parallel.
-concatColumnsIO :: [Column] -> IO Column
-concatColumnsIO cols
-    | Just chunks <- mapM packedChunk cols = mergeTextChunksIO chunks
-    | otherwise = pure (concatColumns cols)
 
 -- | Merge per-chunk columns into one column.
 concatColumns :: [Column] -> Column

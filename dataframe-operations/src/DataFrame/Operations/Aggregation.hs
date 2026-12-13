@@ -21,9 +21,11 @@ import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 
 import Control.Exception (throw)
+import Data.Maybe (isNothing)
+import Data.Type.Equality (TestEquality (..), type (:~:) (Refl))
 import DataFrame.Errors
 import DataFrame.Internal.Aggregation.Kernel.Fused (
-    mkFusedAgg,
+    mkFusedAggLookup,
     mkGatherAgg,
     runFusedAggs,
     runGatherAggs,
@@ -39,35 +41,37 @@ import DataFrame.Internal.Aggregation.Reduction (Reduction (..))
 import DataFrame.Internal.Column (
     Column (..),
     TypedColumn (..),
-    atIndicesStable,
     atIndicesStableMulti,
+    fromUnboxedVector,
+    gatherColumnsPar,
  )
 import DataFrame.Internal.DataFrame (
     DataFrame (..),
     GroupedDataFrame (..),
     columnNames,
     getColumn,
+    groupLookupOf,
     insertColumn,
  )
 import DataFrame.Internal.Expression
 import DataFrame.Internal.Grouping (buildRowToGroup, changingPoints, groupBy)
 import DataFrame.Internal.Interpreter
-import DataFrame.Internal.Row.RowHash (computeRowHashesIO)
+import qualified DataFrame.Internal.Row.RowHash as RH
 import DataFrame.Operations.Aggregation.Run (
     runMedianVarFused,
     runMomentPlan,
-    runPlan,
+    runPlanLookup,
  )
 import DataFrame.Operations.Core
 import DataFrame.Operations.Subset
-import System.IO.Unsafe (unsafePerformIO)
+import Type.Reflection (typeRep)
 
 -- | Per-row key hash over the selected key columns, computed in parallel.
 computeRowHashes :: [Int] -> DataFrame -> VU.Vector Int
 computeRowHashes indices df =
     let n = fst (dimensions df)
         selectedCols = map (columns df V.!) indices
-     in unsafePerformIO (computeRowHashesIO n selectedCols)
+     in RH.computeRowHashes n selectedCols
 {-# NOINLINE computeRowHashes #-}
 
 -- | Aggregate a grouped dataframe using the expressions given.
@@ -77,21 +81,71 @@ aggregate aggs gdf =
         df = fullDataframe gdf
         offs = offsets gdf
 
-        -- Key columns: one fused parallel gather over the representative rows.
-        df' =
-            let sub = select (groupedColumns gdf) df
-             in sub
-                    { columns =
-                        V.fromList
-                            ( atIndicesStableMulti
-                                (groupRepRows gdf)
-                                (V.toList (columns sub))
-                            )
-                    , dataframeDimensions = (nGroups, snd (dataframeDimensions sub))
-                    }
-
         !nGroups = VU.length offs - 1
         !nRows' = fst (dataframeDimensions df)
+        ~gl = groupLookupOf gdf
+
+        -- Fused fast path: the Q9 regression family becomes one scatter.
+        fusedMoments = do
+            mp <- planMoments gdf aggs :: Maybe MomentPlan
+            runMomentPlan gdf nGroups mp
+
+        -- When every group is a singleton, gather agg columns with keys.
+        !allSingletons =
+            isNothing fusedMoments
+                && nGroups > streamGroupCap
+                && nGroups == nRows'
+                && VU.unsafeIndex offs nGroups == nRows'
+
+        sub = select (groupedColumns gdf) df
+        keyColsList = V.toList (columns sub)
+        !nKeyCols = length keyColsList
+        extraGatherNames
+            | not allSingletons = []
+            | otherwise =
+                L.nub
+                    [ cname
+                    | (_, ue) <- aggs
+                    , Just (PlanScatter red cname) <- [planAgg gdf ue]
+                    , red /= RCount
+                    , Just c <- [getColumn cname df]
+                    , isSingletonIdentityAgg red c
+                    , cname `notElem` groupedColumns gdf
+                    ]
+        extraGatherCols =
+            [c | nm <- extraGatherNames, Just c <- [getColumn nm df]]
+        allGathered =
+            atIndicesStableMulti
+                (groupRepRows gdf)
+                (keyColsList ++ extraGatherCols)
+        (gatheredKeyCols, gatheredExtraCols) = splitAt nKeyCols allGathered
+        df' =
+            sub
+                { columns = V.fromList gatheredKeyCols
+                , dataframeDimensions = (nGroups, snd (dataframeDimensions sub))
+                }
+        extraGatheredMap = MS.fromList (zip extraGatherNames gatheredExtraCols)
+        singletonCols
+            | not allSingletons = MS.empty
+            | otherwise =
+                let ~onesCol =
+                        fromUnboxedVector (VU.replicate nGroups (1 :: Int))
+                 in MS.fromList
+                        [ (name, outCol)
+                        | (name, ue) <- aggs
+                        , Just (PlanScatter red cname) <- [planAgg gdf ue]
+                        , Just outCol <-
+                            [ if red == RCount
+                                then Just onesCol
+                                else case getColumn cname df of
+                                    Just c
+                                        | isSingletonIdentityAgg red c ->
+                                            case MS.lookup cname extraGatheredMap of
+                                                Just gc -> Just gc
+                                                Nothing -> getColumn cname df'
+                                    _ -> Nothing
+                            ]
+                        ]
 
         -- Under -XStrict this must stay cheap when the moment path covers it.
         fusedScatterCols :: MS.Map T.Text Column
@@ -104,7 +158,7 @@ aggregate aggs gdf =
                             | (name, ue) <- aggs
                             , Just (PlanScatter red cname) <- [planAgg gdf ue]
                             , Just c <- [getColumn cname df]
-                            , Just fa <- [mkFusedAgg nGroups (rowToGroup gdf) red c]
+                            , Just fa <- [mkFusedAggLookup nGroups gl red c]
                             ]
                      in if length cands >= 2
                             then
@@ -115,6 +169,7 @@ aggregate aggs gdf =
                     let cands =
                             [ (name, ga)
                             | (name, ue) <- aggs
+                            , not (MS.member name singletonCols)
                             , Just (PlanScatter red cname) <- [planAgg gdf ue]
                             , Just c <- [getColumn cname df]
                             , Just ga <-
@@ -158,23 +213,31 @@ aggregate aggs gdf =
 
         -- Fast path: a recognised reduction scatters in one unboxed pass.
         f ne@(name, uexpr) d =
-            let value = case MS.lookup name medianVarCols of
+            let value = case MS.lookup name singletonCols of
                     Just c -> c
-                    Nothing -> case MS.lookup name fusedScatterCols of
+                    Nothing -> case MS.lookup name medianVarCols of
                         Just c -> c
-                        Nothing -> case planAgg gdf uexpr of
-                            Just plan -> runPlan gdf (rowToGroup gdf) nGroups plan
-                            Nothing -> interpretNamed gdf ne
+                        Nothing -> case MS.lookup name fusedScatterCols of
+                            Just c -> c
+                            Nothing -> case planAgg gdf uexpr of
+                                Just plan -> runPlanLookup gdf nRows' gl nGroups plan
+                                Nothing -> interpretNamed gdf ne
              in insertColumn name value d
-
-        -- Fused fast path: the Q9 regression family becomes one scatter.
-        fusedMoments = do
-            mp <- planMoments gdf aggs :: Maybe MomentPlan
-            runMomentPlan gdf nGroups mp
      in
         case fusedMoments of
             Just cols -> fold (uncurry insertColumn) cols df'
             Nothing -> fold f aggs df'
+
+isSingletonIdentityAgg :: Reduction -> Column -> Bool
+isSingletonIdentityAgg red (UnboxedColumn Nothing (_ :: VU.Vector a)) =
+    case red of
+        RSum -> True
+        RMin -> True
+        RMax -> True
+        RMean
+            | Just Refl <- testEquality (typeRep @a) (typeRep @Double) -> True
+        _ -> False
+isSingletonIdentityAgg _ _ = False
 
 -- | The fall-back path: evaluate one named aggregation via the interpreter.
 interpretNamed :: GroupedDataFrame -> NamedExpr -> Column
@@ -187,7 +250,7 @@ interpretNamed gdf (_, SomeExpr (expr :: Expr a)) =
 selectIndices :: VU.Vector Int -> DataFrame -> DataFrame
 selectIndices xs df =
     df
-        { columns = V.map (atIndicesStable xs) (columns df)
+        { columns = gatherColumnsPar xs (columns df)
         , dataframeDimensions = (VU.length xs, V.length (columns df))
         }
 

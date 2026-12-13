@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE ExplicitNamespaces #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
@@ -12,6 +13,13 @@ module DataFrame.Internal.DataFrame (
     DataFrame (..),
     forceDataFrame,
     GroupedDataFrame (.., Grouped),
+    CodeToGroup,
+    IntKeyRange (..),
+    DictKeyCodes (..),
+    GroupLookup (..),
+    groupLookupOf,
+    groupIndexAt,
+    fillGroupBlock,
     TruncateConfig (..),
     defaultTruncateConfig,
     DisplayOptions (..),
@@ -81,8 +89,10 @@ import qualified Data.Map as M
 import qualified Data.Text as T
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
+import qualified Data.Vector.Unboxed.Mutable as VUM
 
 import Control.Exception (throw)
+import Control.Monad.ST (ST)
 import Data.Function (on)
 import Data.Int (Int16, Int32, Int64, Int8)
 import Data.List (sortBy, (\\))
@@ -127,7 +137,7 @@ import DataFrame.Internal.Column (
  )
 import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
 import DataFrame.Internal.Column.Merge (concatColumns)
-import DataFrame.Internal.Control.Concurrent (parThreshold)
+import DataFrame.Internal.Control.Parallel (parThreshold)
 import DataFrame.Internal.Data.PackedText (packedIndexText)
 import DataFrame.Internal.Expression hiding (App)
 import GHC.Conc (par, pseq)
@@ -158,6 +168,43 @@ forceDataFrame :: DataFrame -> DataFrame
 forceDataFrame df@(DataFrame cols idx dims _exprs) =
     V.foldl' (\() c -> forceColumn c) () cols `seq` idx `seq` dims `seq` df
 
+-- | Dense code-to-group-id remapping table, absent when codes equal group ids.
+type CodeToGroup = VU.Vector Int
+
+-- | Integer key column shifted by its minimum value into @[0, intKeyDomain)@.
+data IntKeyRange = IntKeyRange
+    { intKeyValues :: !(VU.Vector Int)
+    , intKeyMin :: {-# UNPACK #-} !Int
+    , intKeyDomain :: {-# UNPACK #-} !Int
+    }
+    deriving (Show)
+
+-- | Dictionary-encoded 32-bit key column with codes in @[0, dictKeyDomain)@.
+data DictKeyCodes = DictKeyCodes
+    { dictKeyCodes :: !(VU.Vector Int32)
+    , dictKeyDomain :: {-# UNPACK #-} !Int
+    }
+    deriving (Show)
+
+-- | Unboxed first-order representations of row-to-group lookup.
+data GroupLookup
+    = DirectGroupIds !(VU.Vector Int)
+    | OffsetIntKey {-# UNPACK #-} !IntKeyRange !(Maybe CodeToGroup)
+    | DictCodeKey {-# UNPACK #-} !DictKeyCodes !(Maybe CodeToGroup)
+    | DictPairKey
+        {-# UNPACK #-} !DictKeyCodes
+        {-# UNPACK #-} !DictKeyCodes
+        !(Maybe CodeToGroup)
+    | DictAndOffsetIntKey
+        {-# UNPACK #-} !DictKeyCodes
+        {-# UNPACK #-} !IntKeyRange
+        !(Maybe CodeToGroup)
+    | OffsetIntPairKey
+        {-# UNPACK #-} !IntKeyRange
+        {-# UNPACK #-} !IntKeyRange
+        !(Maybe CodeToGroup)
+    | ComputedGroupId (Int -> Int)
+
 -- | Row grouping of a dataframe; can only be used with 'aggregate'.
 data GroupedDataFrame = GroupedInternal
     { fullDataframe :: DataFrame
@@ -166,10 +213,86 @@ data GroupedDataFrame = GroupedInternal
     -- ^ Rows sorted by group id (stable); possibly an unevaluated thunk.
     , offsets :: VU.Vector Int
     , rowToGroup :: VU.Vector Int
-    -- ^ rowToGroup[i] is the group index for row i, built once in 'groupBy'.
+    -- ^ rowToGroup[i] is the group index for row i, built on demand.
     , groupRepRows :: VU.Vector Int
     -- ^ First original row of each group, length nGroups. See laziness note.
+    , rowGroupLookup :: Maybe GroupLookup
+    -- ^ Direct row-to-group descriptor avoiding materializing rowToGroup.
     }
+
+-- | Obtain the 'GroupLookup' descriptor without forcing 'rowToGroup' if direct.
+groupLookupOf :: GroupedDataFrame -> GroupLookup
+groupLookupOf gdf = case rowGroupLookup gdf of
+    Just gl -> gl
+    Nothing ->
+        let rtg = rowToGroup gdf
+         in rtg `seq` DirectGroupIds rtg
+
+-- | Look up the group index of row @i@ without forcing 'rowToGroup' if direct.
+groupIndexAt :: GroupedDataFrame -> (Int -> Int)
+groupIndexAt gdf = case groupLookupOf gdf of
+    DirectGroupIds rtg -> VU.unsafeIndex rtg
+    OffsetIntKey (IntKeyRange v mn _) Nothing -> \i -> VU.unsafeIndex v i - mn
+    OffsetIntKey (IntKeyRange v mn _) (Just ctg) ->
+        \i -> VU.unsafeIndex ctg (VU.unsafeIndex v i - mn)
+    DictCodeKey (DictKeyCodes s _) Nothing -> fromIntegral . VU.unsafeIndex s
+    DictCodeKey (DictKeyCodes s _) (Just ctg) ->
+        VU.unsafeIndex ctg . fromIntegral . VU.unsafeIndex s
+    DictPairKey (DictKeyCodes s1 _) (DictKeyCodes s2 d2) mCtg ->
+        let code i =
+                fromIntegral (VU.unsafeIndex s1 i) * d2
+                    + fromIntegral (VU.unsafeIndex s2 i)
+         in maybe code (\ctg i -> VU.unsafeIndex ctg (code i)) mCtg
+    DictAndOffsetIntKey (DictKeyCodes s1 _) (IntKeyRange v2 mn2 d2) mCtg ->
+        let code i =
+                fromIntegral (VU.unsafeIndex s1 i) * d2
+                    + (VU.unsafeIndex v2 i - mn2)
+         in maybe code (\ctg i -> VU.unsafeIndex ctg (code i)) mCtg
+    OffsetIntPairKey (IntKeyRange v1 mn1 _) (IntKeyRange v2 mn2 d2) mCtg ->
+        let code i =
+                (VU.unsafeIndex v1 i - mn1) * d2 + (VU.unsafeIndex v2 i - mn2)
+         in maybe code (\ctg i -> VU.unsafeIndex ctg (code i)) mCtg
+    ComputedGroupId fn -> fn
+
+-- | Decode group indices for rows @[lo, hi)@ into a 0-based L1 scratch buffer.
+fillGroupBlock ::
+    forall s. GroupLookup -> VUM.MVector s Int -> Int -> Int -> ST s ()
+fillGroupBlock gl dst !lo !hi =
+    let !len = hi - lo
+        fillBy :: (Int -> Int) -> ST s ()
+        fillBy f = go 0
+          where
+            go !j
+                | j >= len = pure ()
+                | otherwise = do
+                    VUM.unsafeWrite dst j (f (lo + j))
+                    go (j + 1)
+        {-# INLINE fillBy #-}
+        fillMapped :: Maybe CodeToGroup -> (Int -> Int) -> ST s ()
+        fillMapped Nothing f = fillBy f
+        fillMapped (Just ctg) f = fillBy (VU.unsafeIndex ctg . f)
+        {-# INLINE fillMapped #-}
+     in case gl of
+            DirectGroupIds rtg ->
+                VU.unsafeCopy (VUM.unsafeSlice 0 len dst) (VU.unsafeSlice lo len rtg)
+            OffsetIntKey (IntKeyRange v !mn _) mCtg ->
+                fillMapped mCtg (\i -> VU.unsafeIndex v i - mn)
+            DictCodeKey (DictKeyCodes s _) mCtg ->
+                fillMapped mCtg (fromIntegral . VU.unsafeIndex s)
+            DictPairKey (DictKeyCodes s1 _) (DictKeyCodes s2 !d2) mCtg ->
+                fillMapped mCtg $ \i ->
+                    fromIntegral (VU.unsafeIndex s1 i) * d2
+                        + fromIntegral (VU.unsafeIndex s2 i)
+            DictAndOffsetIntKey (DictKeyCodes s1 _) (IntKeyRange v2 !mn2 !d2) mCtg ->
+                fillMapped mCtg $ \i ->
+                    fromIntegral (VU.unsafeIndex s1 i) * d2
+                        + (VU.unsafeIndex v2 i - mn2)
+            OffsetIntPairKey (IntKeyRange v1 !mn1 _) (IntKeyRange v2 !mn2 !d2) mCtg ->
+                fillMapped mCtg $ \i ->
+                    (VU.unsafeIndex v1 i - mn1) * d2
+                        + (VU.unsafeIndex v2 i - mn2)
+            ComputedGroupId fn -> fillBy fn
+{-# INLINE fillGroupBlock #-}
 
 -- | The historical five-field view of 'GroupedDataFrame'.
 pattern Grouped ::
@@ -179,7 +302,7 @@ pattern Grouped ::
     VU.Vector Int ->
     VU.Vector Int ->
     GroupedDataFrame
-pattern Grouped df cols vis offs rtg <- GroupedInternal df cols vis offs rtg _
+pattern Grouped df cols vis offs rtg <- GroupedInternal df cols vis offs rtg _ _
     where
         Grouped df cols vis offs rtg =
             GroupedInternal
@@ -188,8 +311,12 @@ pattern Grouped df cols vis offs rtg <- GroupedInternal df cols vis offs rtg _
                 vis
                 offs
                 rtg
-                -- Parallel gather; indices are in-bounds by construction.
-                (parBackpermute2Int vis offs)
+                -- Identity when all groups are singletons; else parallel.
+                ( if VU.length offs - 1 == VU.length vis
+                    then vis
+                    else parBackpermute2Int vis offs
+                )
+                Nothing
 
 {-# COMPLETE Grouped #-}
 

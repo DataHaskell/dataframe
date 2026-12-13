@@ -10,32 +10,38 @@ module DataFrame.Internal.Grouping.Direct (
     tryDirectGroupColumn,
     groupCodesMaybe,
     directLayoutLazy,
+    directLayoutLazyFast,
+    FastCode (..),
     visFromRowToGroup,
+    visFromGroupAt,
     ascendingCodeGroups,
     rangeOf,
     useTwoLevel,
+    useVisTwoLevel,
     DirectGrouping (..),
 ) where
 
 import Data.Type.Equality (TestEquality (..), type (:~:) (Refl))
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
-import System.IO.Unsafe (unsafePerformIO)
 import Type.Reflection (typeRep)
 
-import Control.Monad (when)
-import Control.Monad.ST (runST)
+import Control.Monad (forM_, when)
+import Control.Monad.ST (ST, runST)
 import Data.Bits (countLeadingZeros, unsafeShiftL, unsafeShiftR, (.&.))
+import Data.Int (Int32)
 import DataFrame.Internal.Column.Base (Column (..))
-import DataFrame.Internal.Control.Concurrent (
+import DataFrame.Internal.Control.Parallel (
     capabilities,
     chunksFor,
-    forkJoin,
+    concatUnboxed,
+    parBoundsWith,
+    parChunksWith,
+    parGenerateUnboxedST,
+    parIndicesWith,
     parThreshold,
-    parallelChunks,
-    pooledIndices,
+    rwhnfUnit,
     shouldParallelize,
-    splitChunkRange,
  )
 
 -- | Largest key code domain the direct grouping path accepts.
@@ -67,29 +73,34 @@ tryDirectGroupColumn (UnboxedColumn Nothing (v :: VU.Vector a))
                 else Nothing
 tryDirectGroupColumn _ = Nothing
 
+-- | Strict pair of Ints so WHNF evaluates both bounds in a spark.
+data RangePair = RangePair !Int !Int
+
 -- | Parallel min/max reduce (order-independent).
 rangeOf :: VU.Vector Int -> (Int, Int)
 rangeOf v
-    | not (shouldParallelize parThreshold n) = rangeChunk v 0 n
-    | otherwise = unsafePerformIO $ do
-        rs <- parallelChunks parThreshold n (\lo hi -> pure $! rangeChunk v lo hi)
-        pure (combineRanges (filter (\(a, _) -> a /= maxBound) rs))
+    | not (shouldParallelize parThreshold n) =
+        case rangeChunk v 0 n of RangePair a b -> (a, b)
+    | otherwise =
+        let rs = parChunksWith rwhnfUnit (chunksFor parThreshold n) (rangeChunk v)
+         in combineRanges [p | p@(RangePair a _) <- rs, a /= maxBound]
   where
     !n = VU.length v
 {-# NOINLINE rangeOf #-}
 
-rangeChunk :: VU.Vector Int -> Int -> Int -> (Int, Int)
+rangeChunk :: VU.Vector Int -> Int -> Int -> RangePair
 rangeChunk v lo hi = go lo maxBound minBound
   where
     go !i !mn !mx
-        | i >= hi = (mn, mx)
+        | i >= hi = RangePair mn mx
         | otherwise =
             let !x = VU.unsafeIndex v i
              in go (i + 1) (min mn x) (max mx x)
 
-combineRanges :: [(Int, Int)] -> (Int, Int)
+combineRanges :: [RangePair] -> (Int, Int)
 combineRanges [] = (0, 0)
-combineRanges ((a0, b0) : rest) = foldr (\(a, b) (ma, mb) -> (min ma a, max mb b)) (a0, b0) rest
+combineRanges (RangePair a0 b0 : rest) =
+    foldr (\(RangePair a b) (!ma, !mb) -> (min ma a, max mb b)) (a0, b0) rest
 
 -- | Whether to fan out at this row count.
 shouldPar :: Int -> Bool
@@ -103,8 +114,6 @@ rowChunks = chunksFor parThreshold
 codeSlices :: Int -> [(Int, Int)]
 codeSlices = chunksFor 4096
 
--- un each action on its own thread and collect results in order.
-
 -- | Build the grouping by counting sort on a per-row code in @[0, card)@.
 groupCodesMaybe ::
     (Int -> Int) ->
@@ -113,9 +122,16 @@ groupCodesMaybe ::
     (VU.Vector Int -> (VU.Vector Int, Int)) ->
     Maybe DirectGrouping
 groupCodesMaybe codeAt n card mkGroups = do
-    (rtg, offs, _reps, nGroups) <- directLayoutLazy codeAt n card mkGroups
-    let !vis = visFromRowToGroup n nGroups offs rtg
+    (offs, _reps, codeToGroup, nGroups) <- directLayoutLazy codeAt n card mkGroups
+    let !rtg = rtgFromCodeMap codeAt codeToGroup n card
+        !vis = visFromRowToGroup n nGroups offs rtg
     Just (DirectGrouping rtg vis offs nGroups)
+
+-- | Unboxed per-row code source eliminating 20M closure calls in 'packChunk'.
+data FastCode
+    = OffsetIntCode !(VU.Vector Int) !Int
+    | DictCode32 !(VU.Vector Int32)
+    | ComputedCode (Int -> Int)
 
 -- | The layout every aggregation needs, without the O(n) stable placement.
 directLayoutLazy ::
@@ -124,11 +140,31 @@ directLayoutLazy ::
     Int ->
     (VU.Vector Int -> (VU.Vector Int, Int)) ->
     Maybe (VU.Vector Int, VU.Vector Int, VU.Vector Int, Int)
-directLayoutLazy codeAt n card mkGroups
-    | n <= 0 || card <= 0 = Nothing
-    | useTwoLevel n card = unsafePerformIO (layoutWide codeAt n card mkGroups)
-    | otherwise = unsafePerformIO (layoutNarrow codeAt n card mkGroups)
+directLayoutLazy codeAt = directLayoutLazyFast (ComputedCode codeAt) codeAt
 {-# NOINLINE directLayoutLazy #-}
+
+-- | Like 'directLayoutLazy' with an optional unboxed single-column code source.
+directLayoutLazyFast ::
+    FastCode ->
+    (Int -> Int) ->
+    Int ->
+    Int ->
+    (VU.Vector Int -> (VU.Vector Int, Int)) ->
+    Maybe (VU.Vector Int, VU.Vector Int, VU.Vector Int, Int)
+directLayoutLazyFast fc codeAt n card mkGroups
+    | n <= 0 || card <= 0 = Nothing
+    | useTwoLevel n card = layoutWide fc n card mkGroups
+    | otherwise = layoutNarrow codeAt n card mkGroups
+{-# NOINLINE directLayoutLazyFast #-}
+
+-- | Strict per-chunk narrow histogram: counts, first rows, validity flag.
+data NarrowHist = NarrowHist !(VU.Vector Int) !(VU.Vector Int) !Bool
+
+nhOk :: NarrowHist -> Bool
+nhOk (NarrowHist _ _ ok) = ok
+
+-- | Strict merged slice over a code subrange: counts and first rows.
+data CodeSlice = CodeSlice !(VU.Vector Int) !(VU.Vector Int)
 
 -- | Narrow domains: per-chunk histograms with first-occurrence tracking.
 layoutNarrow ::
@@ -136,31 +172,21 @@ layoutNarrow ::
     Int ->
     Int ->
     (VU.Vector Int -> (VU.Vector Int, Int)) ->
-    IO (Maybe (VU.Vector Int, VU.Vector Int, VU.Vector Int, Int))
-layoutNarrow codeAt n card mkGroups = do
-    let chunks = rowChunks n
-    parts <- forkJoin [histFirstChunk codeAt card lo hi | (lo, hi) <- chunks]
-    if not (all (\(_, _, ok) -> ok) parts)
-        then pure Nothing
-        else do
-            let partials = [(cs, fs) | (cs, fs, _) <- parts]
-            totalsM <- VUM.unsafeNew card
-            firstRowM <- VUM.unsafeNew card
-            _ <-
-                forkJoin
-                    [mergeSlice partials totalsM firstRowM lo hi | (lo, hi) <- codeSlices card]
-            counts <- VU.unsafeFreeze totalsM
-            firstRow <- VU.unsafeFreeze firstRowM
-            finishLayout codeAt n card mkGroups counts firstRow
+    Maybe (VU.Vector Int, VU.Vector Int, VU.Vector Int, Int)
+layoutNarrow codeAt n card mkGroups =
+    let parts = parChunksWith rwhnfUnit (rowChunks n) (histFirstChunk codeAt card)
+     in if not (all nhOk parts)
+            then Nothing
+            else
+                let slices =
+                        parChunksWith rwhnfUnit (codeSlices card) (mergeSlice parts)
+                    !counts = concatUnboxed [c | CodeSlice c _ <- slices]
+                    !firstRow = concatUnboxed [f | CodeSlice _ f <- slices]
+                 in Just (finishLayout card mkGroups counts firstRow)
 
 -- | Histogram one row chunk into a private count, recording first rows.
-histFirstChunk ::
-    (Int -> Int) ->
-    Int ->
-    Int ->
-    Int ->
-    IO (VUM.IOVector Int, VUM.IOVector Int, Bool)
-histFirstChunk codeAt card lo hi = do
+histFirstChunk :: (Int -> Int) -> Int -> Int -> Int -> NarrowHist
+histFirstChunk codeAt card lo hi = runST $ do
     acc <- VUM.replicate card (0 :: Int)
     firstV <- VUM.unsafeNew card
     let go !i
@@ -175,91 +201,86 @@ histFirstChunk codeAt card lo hi = do
                         VUM.unsafeWrite acc c (x + 1)
                         go (i + 1)
     ok <- go lo
-    pure (acc, firstV, ok)
+    NarrowHist <$> VU.unsafeFreeze acc <*> VU.unsafeFreeze firstV <*> pure ok
 
 -- | Merge per-chunk counts and first rows over one slice of the code domain.
-mergeSlice ::
-    [(VUM.IOVector Int, VUM.IOVector Int)] ->
-    VUM.IOVector Int ->
-    VUM.IOVector Int ->
-    Int ->
-    Int ->
-    IO ()
-mergeSlice partials totals firstRow lo hi = go lo
-  where
-    go !c
-        | c >= hi = pure ()
-        | otherwise = do
-            let sumP [] !acc = pure acc
-                sumP ((cs, fs) : ps) !acc = do
-                    x <- VUM.unsafeRead cs c
-                    when (acc == 0 && x > 0) $
-                        VUM.unsafeRead fs c >>= VUM.unsafeWrite firstRow c
-                    sumP ps (acc + x)
-            s <- sumP partials 0
-            VUM.unsafeWrite totals c s
-            go (c + 1)
+mergeSlice :: [NarrowHist] -> Int -> Int -> CodeSlice
+mergeSlice parts lo hi = runST $ do
+    let !len = hi - lo
+    totals <- VUM.unsafeNew len
+    firstRow <- VUM.unsafeNew len
+    let go !c
+            | c >= hi = pure ()
+            | otherwise = do
+                let !j = c - lo
+                    sumP [] !acc !fo = (acc, fo)
+                    sumP (NarrowHist cs fs _ : ps) !acc !fo =
+                        let !x = VU.unsafeIndex cs c
+                            !fo' = if acc == 0 && x > 0 then VU.unsafeIndex fs c else fo
+                         in sumP ps (acc + x) fo'
+                    (!s, !fo) = sumP parts 0 (-1)
+                VUM.unsafeWrite totals j s
+                VUM.unsafeWrite firstRow j fo
+                go (c + 1)
+    go lo
+    CodeSlice <$> VU.unsafeFreeze totals <*> VU.unsafeFreeze firstRow
 
 -- | Wide domains: a two-level radix over packed @(code, row)@ words.
 layoutWide ::
-    (Int -> Int) ->
+    FastCode ->
     Int ->
     Int ->
     (VU.Vector Int -> (VU.Vector Int, Int)) ->
-    IO (Maybe (VU.Vector Int, VU.Vector Int, VU.Vector Int, Int))
-layoutWide codeAt n card mkGroups = do
-    mPacked <- packBucketed True codeAt n card
-    case mPacked of
-        Nothing -> pure Nothing
-        Just (shift, bucketStart, packed) -> do
-            countsM <- VUM.unsafeNew card
-            firstRowM <- VUM.unsafeNew card
-            overBuckets
-                bucketStart
-                n
-                (countFirstBucket shift card bucketStart packed countsM firstRowM)
-                (countFirstBucketPar shift card bucketStart packed countsM firstRowM)
-            counts <- VU.unsafeFreeze countsM
-            firstRow <- VU.unsafeFreeze firstRowM
-            finishLayout codeAt n card mkGroups counts firstRow
+    Maybe (VU.Vector Int, VU.Vector Int, VU.Vector Int, Int)
+layoutWide fc n card mkGroups = do
+    (shift, nBuckets, chunks) <- packBucketedFast True fc n card
+    let slices =
+            parIndicesWith rwhnfUnit nBuckets $ \b ->
+                countFirstBucket shift card chunks b
+        !counts = concatUnboxed [c | CodeSlice c _ <- slices]
+        !firstRow = concatUnboxed [f | CodeSlice _ f <- slices]
+    Just (finishLayout card mkGroups counts firstRow)
 
 -- | Shared tail of 'directLayoutLazy': mapping, offsets and representatives.
 finishLayout ::
-    (Int -> Int) ->
-    Int ->
     Int ->
     (VU.Vector Int -> (VU.Vector Int, Int)) ->
     VU.Vector Int ->
     VU.Vector Int ->
-    IO (Maybe (VU.Vector Int, VU.Vector Int, VU.Vector Int, Int))
-finishLayout codeAt n card mkGroups counts firstRow = do
+    (VU.Vector Int, VU.Vector Int, VU.Vector Int, Int)
+finishLayout card mkGroups counts firstRow =
     let (!codeToGroup, !nGroups) = mkGroups counts
-    offs <- scanOffsets counts codeToGroup nGroups
-    repsM <- VUM.unsafeNew nGroups
-    let repLoop !c
-            | c >= card = pure ()
-            | VU.unsafeIndex counts c == 0 = repLoop (c + 1)
-            | otherwise = do
-                VUM.unsafeWrite
-                    repsM
-                    (VU.unsafeIndex codeToGroup c)
-                    (VU.unsafeIndex firstRow c)
-                repLoop (c + 1)
-    repLoop 0
-    reps <- VU.unsafeFreeze repsM
-    rtgM <- VUM.unsafeNew n
-    -- An identity code map lets us skip the per-row table lookup.
-    let identity = isIdentityMap codeToGroup
-    _ <-
-        forkJoin
-            [ ( if identity
-                    then rtgChunkIdentity codeAt rtgM lo hi
-                    else rtgChunk codeAt codeToGroup rtgM lo hi
-              )
-            | (lo, hi) <- rowChunks n
-            ]
-    rtg <- VU.unsafeFreeze rtgM
-    pure (Just (rtg, offs, reps, nGroups))
+        !offs = scanOffsets counts codeToGroup nGroups
+        !reps = VU.create $ do
+            repsM <- VUM.unsafeNew nGroups
+            let repLoop !c
+                    | c >= card = pure ()
+                    | VU.unsafeIndex counts c == 0 = repLoop (c + 1)
+                    | otherwise = do
+                        VUM.unsafeWrite
+                            repsM
+                            (VU.unsafeIndex codeToGroup c)
+                            (VU.unsafeIndex firstRow c)
+                        repLoop (c + 1)
+            repLoop 0
+            pure repsM
+     in (offs, reps, codeToGroup, nGroups)
+
+-- | Build @rowToGroup@ from per-row codes and @codeToGroup@ when demanded.
+rtgFromCodeMap :: (Int -> Int) -> VU.Vector Int -> Int -> Int -> VU.Vector Int
+rtgFromCodeMap codeAt codeToGroup n card
+    | identity && card <= 4096 =
+        VU.create $ do
+            rtgM <- VUM.unsafeNew n
+            rtgChunkIdentity codeAt rtgM 0 n
+            pure rtgM
+    | otherwise =
+        parGenerateUnboxedST parThreshold n $ \rtgM !lo !hi ->
+            if identity
+                then rtgChunkIdentity codeAt rtgM lo hi
+                else rtgChunk codeAt codeToGroup rtgM lo hi
+  where
+    !identity = isIdentityMap codeToGroup
 
 -- | Whether @codeToGroup@ maps every code to itself (fully occupied domain).
 isIdentityMap :: VU.Vector Int -> Bool
@@ -272,8 +293,8 @@ isIdentityMap m = go 0
         | otherwise = go (i + 1)
 
 -- | Exclusive prefix scan of per-group counts into the offsets array.
-scanOffsets :: VU.Vector Int -> VU.Vector Int -> Int -> IO (VU.Vector Int)
-scanOffsets counts codeToGroup nGroups = do
+scanOffsets :: VU.Vector Int -> VU.Vector Int -> Int -> VU.Vector Int
+scanOffsets counts codeToGroup nGroups = VU.create $ do
     let !card = VU.length counts
     grpCount <- VUM.new nGroups
     let gather !c
@@ -294,187 +315,231 @@ scanOffsets counts codeToGroup nGroups = do
                 c <- VUM.unsafeRead grpCount g
                 scan (g + 1) (acc + c)
     scan 0 0
-    VU.unsafeFreeze offsM
+    pure offsM
 
--- | @rowToGroup@ for one row chunk: remap each row's code through the table.
+-- | @rowToGroup@ for one row chunk into a 0-based slice.
 rtgChunk ::
-    (Int -> Int) -> VU.Vector Int -> VUM.IOVector Int -> Int -> Int -> IO ()
-rtgChunk codeAt codeToGroup rtgM lo hi = go lo
+    (Int -> Int) -> VU.Vector Int -> VUM.MVector s Int -> Int -> Int -> ST s ()
+rtgChunk codeAt codeToGroup rtgM !lo !hi = go 0
   where
-    go !i
-        | i >= hi = pure ()
+    !len = hi - lo
+    go !j
+        | j >= len = pure ()
         | otherwise = do
-            let !c = codeAt i
-            VUM.unsafeWrite rtgM i (VU.unsafeIndex codeToGroup c)
-            go (i + 1)
+            let !c = codeAt (lo + j)
+            VUM.unsafeWrite rtgM j (VU.unsafeIndex codeToGroup c)
+            go (j + 1)
 
 -- | 'rtgChunk' without the remap lookup (codeToGroup is the identity).
-rtgChunkIdentity :: (Int -> Int) -> VUM.IOVector Int -> Int -> Int -> IO ()
-rtgChunkIdentity codeAt rtgM lo hi = go lo
+rtgChunkIdentity ::
+    (Int -> Int) -> VUM.MVector s Int -> Int -> Int -> ST s ()
+rtgChunkIdentity codeAt rtgM !lo !hi = go 0
   where
-    go !i
-        | i >= hi = pure ()
+    !len = hi - lo
+    go !j
+        | j >= len = pure ()
         | otherwise = do
-            VUM.unsafeWrite rtgM i (codeAt i)
-            go (i + 1)
+            VUM.unsafeWrite rtgM j (codeAt (lo + j))
+            go (j + 1)
 
 -- | The unique stable counting-sort permutation of @rowToGroup@.
 visFromRowToGroup ::
     Int -> Int -> VU.Vector Int -> VU.Vector Int -> VU.Vector Int
-visFromRowToGroup n nGroups offs rtg
-    | n <= 0 = VU.empty
-    | useTwoLevel n nGroups = unsafePerformIO (visWide n nGroups offs rtg)
-    | otherwise = unsafePerformIO (visNarrow n nGroups offs rtg)
+visFromRowToGroup n nGroups offs rtg =
+    visFromGroupAt n nGroups offs (VU.unsafeIndex rtg)
 {-# NOINLINE visFromRowToGroup #-}
 
--- | Narrow group domains: per-chunk histograms, then parallel stable placement.
-visNarrow :: Int -> Int -> VU.Vector Int -> VU.Vector Int -> IO (VU.Vector Int)
-visNarrow n nGroups offs rtg = do
-    let chunks = rowChunks n
-    hists <-
-        forkJoin
-            [ do
-                acc <- VUM.replicate nGroups (0 :: Int)
-                let go !i
-                        | i >= hi = pure acc
-                        | otherwise = do
-                            let !g = VU.unsafeIndex rtg i
-                            x <- VUM.unsafeRead acc g
-                            VUM.unsafeWrite acc g (x + 1)
-                            go (i + 1)
-                go lo
-            | (lo, hi) <- chunks
-            ]
-    -- Each chunk histogram becomes its write cursor: offs[g] + earlier chunks.
-    _ <-
-        forkJoin
-            [ let seed !g
-                    | g >= hi = pure ()
-                    | otherwise = do
-                        let inner [] !_ = pure ()
-                            inner (h : hs) !a = do
-                                t <- VUM.unsafeRead h g
-                                VUM.unsafeWrite h g a
-                                inner hs (a + t)
-                        inner hists (VU.unsafeIndex offs g)
-                        seed (g + 1)
-               in seed lo
-            | (lo, hi) <- codeSlices nGroups
-            ]
+-- | Stable counting-sort permutation from a per-row group lookup function.
+visFromGroupAt ::
+    Int -> Int -> VU.Vector Int -> (Int -> Int) -> VU.Vector Int
+visFromGroupAt n nGroups offs gidAt
+    | n <= 0 = VU.empty
+    | not (shouldPar n) || nGroups > (1 `unsafeShiftL` 22) =
+        visSeq n nGroups offs gidAt
+    | useVisTwoLevel n nGroups = visWide n nGroups offs gidAt
+    | otherwise = visNarrow n nGroups offs gidAt
+{-# NOINLINE visFromGroupAt #-}
+
+visSeq :: Int -> Int -> VU.Vector Int -> (Int -> Int) -> VU.Vector Int
+visSeq n nGroups offs gidAt = VU.create $ do
+    cursor <- VUM.unsafeNew nGroups
+    VU.unsafeCopy cursor (VU.unsafeSlice 0 nGroups offs)
     visM <- VUM.unsafeNew n
-    _ <-
-        forkJoin
-            [ let place !i
-                    | i >= hi = pure ()
-                    | otherwise = do
-                        let !g = VU.unsafeIndex rtg i
-                        p <- VUM.unsafeRead cursor g
-                        VUM.unsafeWrite visM p i
-                        VUM.unsafeWrite cursor g (p + 1)
-                        place (i + 1)
-               in place lo
-            | ((lo, hi), cursor) <- zip chunks hists
-            ]
-    VU.unsafeFreeze visM
+    let place !i
+            | i >= n = pure ()
+            | otherwise = do
+                let !g = gidAt i
+                p <- VUM.unsafeRead cursor g
+                VUM.unsafeWrite visM p i
+                VUM.unsafeWrite cursor g (p + 1)
+                place (i + 1)
+    place 0
+    pure visM
+
+-- | One row chunk bucketed locally by group id: group offsets and row indices.
+data GroupBucket = GroupBucket !(VU.Vector Int) !(VU.Vector Int)
+
+-- | Split groups into contiguous ranges balanced by row count.
+groupBounds :: VU.Vector Int -> Int -> Int -> VU.Vector Int
+groupBounds offs nGroups caps = VU.create $ do
+    b <- VUM.new (caps + 1)
+    let !nRows = VU.unsafeIndex offs nGroups
+        !per = max 1 ((nRows + caps - 1) `div` caps)
+        adv !target !gg
+            | gg >= nGroups = nGroups
+            | VU.unsafeIndex offs gg >= target = gg
+            | otherwise = adv target (gg + 1)
+        go !w !prev
+            | w >= caps = VUM.unsafeWrite b caps nGroups
+            | otherwise = do
+                let !target = min nRows (w * per)
+                    !g = adv target prev
+                VUM.unsafeWrite b w g
+                go (w + 1) g
+    VUM.unsafeWrite b 0 0
+    go 1 0
+    pure b
+
+-- | Narrow group domains: chunk-local group buckets spliced by group range.
+visNarrow :: Int -> Int -> VU.Vector Int -> (Int -> Int) -> VU.Vector Int
+visNarrow n nGroups offs gidAt
+    | nGroups <= 0 = VU.empty
+    | otherwise =
+        let buckets =
+                parChunksWith rwhnfUnit (rowChunks n) $ \ !lo !hi ->
+                    runST $ do
+                        let !len = hi - lo
+                        hist <- VUM.replicate nGroups (0 :: Int)
+                        let count !i
+                                | i >= hi = pure ()
+                                | otherwise = do
+                                    VUM.unsafeModify hist (+ 1) (gidAt i)
+                                    count (i + 1)
+                        count lo
+                        gOffs <- VUM.unsafeNew (nGroups + 1)
+                        let prefix !g !acc
+                                | g >= nGroups = VUM.unsafeWrite gOffs nGroups acc
+                                | otherwise = do
+                                    VUM.unsafeWrite gOffs g acc
+                                    c <- VUM.unsafeRead hist g
+                                    VUM.unsafeWrite hist g acc
+                                    prefix (g + 1) (acc + c)
+                        prefix 0 0
+                        rowsM <- VUM.unsafeNew len
+                        let scatter !i
+                                | i >= hi = pure ()
+                                | otherwise = do
+                                    let !g = gidAt i
+                                    pos <- VUM.unsafeRead hist g
+                                    VUM.unsafeWrite hist g (pos + 1)
+                                    VUM.unsafeWrite rowsM pos i
+                                    scatter (i + 1)
+                        scatter lo
+                        GroupBucket
+                            <$> VU.unsafeFreeze gOffs
+                            <*> VU.unsafeFreeze rowsM
+            !caps = capabilities
+            !bounds = groupBounds offs nGroups caps
+         in concatUnboxed $
+                parBoundsWith rwhnfUnit caps bounds $ \ !gs !ge ->
+                    let !visLo = VU.unsafeIndex offs gs
+                        !visHi = VU.unsafeIndex offs ge
+                        !visLen = visHi - visLo
+                     in if visLen <= 0
+                            then VU.empty
+                            else VU.create $ do
+                                dst <- VUM.unsafeNew visLen
+                                let copyGrp !g !off
+                                        | g >= ge = pure ()
+                                        | otherwise = do
+                                            let copyChunks !o [] = pure o
+                                                copyChunks !o (GroupBucket gOffs rowsV : rest) = do
+                                                    let !s = VU.unsafeIndex gOffs g
+                                                        !len = VU.unsafeIndex gOffs (g + 1) - s
+                                                    when (len > 0) $
+                                                        VU.unsafeCopy
+                                                            (VUM.unsafeSlice o len dst)
+                                                            (VU.unsafeSlice s len rowsV)
+                                                    copyChunks (o + len) rest
+                                            off' <- copyChunks off buckets
+                                            copyGrp (g + 1) off'
+                                copyGrp gs 0
+                                pure dst
 
 -- | Wide group domains: two-level radix placement into @valueIndices@.
-visWide :: Int -> Int -> VU.Vector Int -> VU.Vector Int -> IO (VU.Vector Int)
-visWide n nGroups offs rtg = do
-    mPacked <- packBucketed False (VU.unsafeIndex rtg) n nGroups
-    case mPacked of
-        Nothing -> visNarrow n nGroups offs rtg -- unreachable: no validation
-        Just (shift, bucketStart, packed) -> do
-            visM <- VUM.unsafeNew n
-            overBuckets
-                bucketStart
-                n
-                (placeBucketOffs shift nGroups bucketStart offs packed visM)
-                (placeBucketOffsPar shift nGroups bucketStart offs packed visM)
-            VU.unsafeFreeze visM
+visWide :: Int -> Int -> VU.Vector Int -> (Int -> Int) -> VU.Vector Int
+visWide n nGroups offs gidAt =
+    case packBucketed False gidAt n nGroups of
+        Nothing -> visNarrow n nGroups offs gidAt
+        Just (shift, nBuckets, chunks) ->
+            concatUnboxed $
+                parIndicesWith rwhnfUnit nBuckets $ \b ->
+                    placeBucketOffs shift nGroups offs chunks b
 
--- | Stable placement of one bucket's packed slice at offset-seeded cursors.
+-- | Stable placement of one bucket's packed slice into its vis range.
 placeBucketOffs ::
     Int ->
     Int ->
     VU.Vector Int ->
-    VU.Vector Int ->
-    PackedBuckets ->
-    VUM.IOVector Int ->
+    [ChunkPacked] ->
     Int ->
-    IO ()
-placeBucketOffs shift card bucketStart offs (PackedBuckets packed) visM b = do
-    let !s = VU.unsafeIndex bucketStart b
-        !e = VU.unsafeIndex bucketStart (b + 1)
-        !base = b `unsafeShiftL` shift
-        !range = min (1 `unsafeShiftL` shift) (card - base)
-    cursor <- VUM.unsafeNew range
-    let initC !j
-            | j >= range = pure ()
-            | otherwise = do
-                VUM.unsafeWrite cursor j (VU.unsafeIndex offs (base + j))
-                initC (j + 1)
-    initC 0
-    let place !pos
-            | pos >= e = pure ()
-            | otherwise = do
-                pc <- VUM.unsafeRead packed pos
-                let !j = (pc `unsafeShiftR` packShift) - base
-                p <- VUM.unsafeRead cursor j
-                VUM.unsafeWrite visM p (pc .&. packRowMask)
-                VUM.unsafeWrite cursor j (p + 1)
-                place (pos + 1)
-    place s
-
--- | 'placeBucketOffs' for an oversized bucket, split into sub-chunks.
-placeBucketOffsPar ::
-    Int ->
-    Int ->
-    VU.Vector Int ->
-    VU.Vector Int ->
-    PackedBuckets ->
-    VUM.IOVector Int ->
-    Int ->
-    IO ()
-placeBucketOffsPar shift card bucketStart offs pb visM b = do
-    let !s = VU.unsafeIndex bucketStart b
-        !e = VU.unsafeIndex bucketStart (b + 1)
-        !base = b `unsafeShiftL` shift
-        !range = min (1 `unsafeShiftL` shift) (card - base)
-        packed = packedVec pb
-        subChunks = [(s + lo, s + hi) | (lo, hi) <- splitChunkRange capabilities (e - s)]
-    hists <-
-        forkJoin
-            [subHist pb base range lo hi | (lo, hi) <- subChunks]
-    let seed !j
-            | j >= range = pure ()
-            | otherwise = do
-                let inner [] !_ = pure ()
-                    inner (h : hs) !a = do
-                        t <- VUM.unsafeRead h j
-                        VUM.unsafeWrite h j a
-                        inner hs (a + t)
-                inner hists (VU.unsafeIndex offs (base + j))
-                seed (j + 1)
-    seed 0
-    _ <-
-        forkJoin
-            [ let place !pos
-                    | pos >= hi = pure ()
+    VU.Vector Int
+placeBucketOffs shift card offs chunks !b
+    | visLen <= 0 = VU.empty
+    | range == 1 =
+        -- Single group in bucket: chunk slices are already in stable order.
+        VU.create $ do
+            visM <- VUM.unsafeNew visLen
+            let copyOne !_ [] = pure ()
+                copyOne !dst (ChunkPacked bOffs packed _ : rest) = do
+                    let !s = VU.unsafeIndex bOffs b
+                        !e = VU.unsafeIndex bOffs (b + 1)
+                        loop !pos !d
+                            | pos >= e = pure d
+                            | otherwise = do
+                                let !pc = VU.unsafeIndex packed pos
+                                VUM.unsafeWrite visM d (pc .&. packRowMask)
+                                loop (pos + 1) (d + 1)
+                    dst' <- loop s dst
+                    copyOne dst' rest
+            copyOne 0 chunks
+            pure visM
+    | otherwise = VU.create $ do
+        cursor <- VUM.unsafeNew range
+        let initC !j
+                | j >= range = pure ()
+                | otherwise = do
+                    VUM.unsafeWrite cursor j (VU.unsafeIndex offs (base + j) - visBase)
+                    initC (j + 1)
+        initC 0
+        visM <- VUM.unsafeNew visLen
+        forM_ chunks $ \(ChunkPacked bOffs packed _) -> do
+            let !s = VU.unsafeIndex bOffs b
+                !e = VU.unsafeIndex bOffs (b + 1)
+                place !pos
+                    | pos >= e = pure ()
                     | otherwise = do
-                        pc <- VUM.unsafeRead packed pos
-                        let !j = (pc `unsafeShiftR` packShift) - base
+                        let !pc = VU.unsafeIndex packed pos
+                            !j = (pc `unsafeShiftR` packShift) - base
                         p <- VUM.unsafeRead cursor j
                         VUM.unsafeWrite visM p (pc .&. packRowMask)
                         VUM.unsafeWrite cursor j (p + 1)
                         place (pos + 1)
-               in place lo
-            | ((lo, hi), cursor) <- zip subChunks hists
-            ]
-    pure ()
+            place s
+        pure visM
+  where
+    !base = b `unsafeShiftL` shift
+    !range = min (1 `unsafeShiftL` shift) (card - base)
+    !visBase = VU.unsafeIndex offs base
+    !visLen = VU.unsafeIndex offs (base + range) - visBase
 
--- | Code-domain size above which parallel passes use two-level radix.
+-- | Code-domain size above which histogramming uses two-level radix.
 twoLevelCardThreshold :: Int
-twoLevelCardThreshold = 1024
+twoLevelCardThreshold = 32768
+
+-- | Group count above which 'visFromGroupAt' uses two-level radix scatter.
+visTwoLevelThreshold :: Int
+visTwoLevelThreshold = 1024
 
 -- | The two-level engine packs @(code, row)@ into one machine word.
 packShift :: Int
@@ -487,12 +552,20 @@ packRowMask = (1 `unsafeShiftL` packShift) - 1
 bucketBits :: Int
 bucketBits = 10
 
--- | Use the two-level engine? (Parallel-scale @n@, wide but packable domain.)
+-- | Use the two-level engine for histogramming?
 useTwoLevel :: Int -> Int -> Bool
 useTwoLevel n card =
     shouldPar n
         && card > twoLevelCardThreshold
         && card <= (1 `unsafeShiftL` 22)
+        && n <= packRowMask
+
+-- | Use the two-level radix scatter for 'valueIndices' placement?
+useVisTwoLevel :: Int -> Int -> Bool
+useVisTwoLevel n nGroups =
+    shouldPar n
+        && nGroups > visTwoLevelThreshold
+        && nGroups <= (1 `unsafeShiftL` 22)
         && n <= packRowMask
 
 -- | @ceilLog2 x@: smallest @s@ with @2^s >= x@ (for @x >= 1@).
@@ -501,54 +574,131 @@ ceilLog2 x
     | x <= 1 = 0
     | otherwise = 64 - countLeadingZeros (x - 1)
 
--- | The bucket store: rows partitioned by the top code bits.
-newtype PackedBuckets = PackedBuckets (VUM.IOVector Int)
+-- | One row chunk bucketed by top code bits: bucket offsets, packed words, ok.
+data ChunkPacked = ChunkPacked !(VU.Vector Int) !(VU.Vector Int) !Bool
 
-packedVec :: PackedBuckets -> VUM.IOVector Int
-packedVec (PackedBuckets v) = v
+cpOk :: ChunkPacked -> Bool
+cpOk (ChunkPacked _ _ ok) = ok
 
--- | Partition rows into buckets by top code bits as packed words.
+-- | Partition each row chunk into private buckets by top code bits.
 packBucketed ::
     Bool ->
     (Int -> Int) ->
     Int ->
     Int ->
-    IO (Maybe (Int, VU.Vector Int, PackedBuckets))
-packBucketed validate codeAt n card = do
+    Maybe (Int, Int, [ChunkPacked])
+packBucketed validate codeAt = packBucketedFast validate (ComputedCode codeAt)
+
+packBucketedFast ::
+    Bool ->
+    FastCode ->
+    Int ->
+    Int ->
+    Maybe (Int, Int, [ChunkPacked])
+packBucketedFast validate fc n card =
     let !shift = max 0 (ceilLog2 card - bucketBits)
         !nBuckets = ((card - 1) `unsafeShiftR` shift) + 1
-        chunks = rowChunks n
-    parts <-
-        forkJoin
-            [bucketHist validate codeAt card shift nBuckets lo hi | (lo, hi) <- chunks]
-    if not (all snd parts)
-        then pure Nothing
-        else do
-            let cursors = map fst parts
-            bucketStartM <- VUM.unsafeNew (nBuckets + 1)
-            let seed !b !acc
-                    | b >= nBuckets = VUM.unsafeWrite bucketStartM nBuckets acc
-                    | otherwise = do
-                        VUM.unsafeWrite bucketStartM b acc
-                        let inner [] !a = pure a
-                            inner (cur : rest) !a = do
-                                t <- VUM.unsafeRead cur b
-                                VUM.unsafeWrite cur b a
-                                inner rest (a + t)
-                        acc' <- inner cursors acc
-                        seed (b + 1) acc'
-            seed 0 0
-            bucketStart <- VU.unsafeFreeze bucketStartM
-            packed <- VUM.unsafeNew n
-            _ <-
-                forkJoin
-                    [ scatterPacked codeAt shift cur packed lo hi
-                    | ((lo, hi), cur) <- zip chunks cursors
-                    ]
-            pure (Just (shift, bucketStart, PackedBuckets packed))
+        chunks =
+            parChunksWith rwhnfUnit (rowChunks n) $ \ !lo !hi ->
+                case fc of
+                    OffsetIntCode v mn ->
+                        packChunkShift v mn shift nBuckets lo hi
+                    DictCode32 s ->
+                        packChunkSel32 validate s card shift nBuckets lo hi
+                    ComputedCode codeAt ->
+                        packChunk validate codeAt card shift nBuckets lo hi
+     in if all cpOk chunks
+            then Just (shift, nBuckets, chunks)
+            else Nothing
 
--- | Histogram one row chunk by bucket (top code bits) into a private count.
-bucketHist ::
+packChunkShift ::
+    VU.Vector Int -> Int -> Int -> Int -> Int -> Int -> ChunkPacked
+packChunkShift v !mn shift nBuckets !lo !hi = runST $ do
+    let !len = hi - lo
+    hist <- VUM.replicate nBuckets (0 :: Int)
+    let count !i
+            | i >= hi = pure ()
+            | otherwise = do
+                let !c = VU.unsafeIndex v i - mn
+                VUM.unsafeModify hist (+ 1) (c `unsafeShiftR` shift)
+                count (i + 1)
+    count lo
+    bOffs <- VUM.unsafeNew (nBuckets + 1)
+    let prefix !b !acc
+            | b >= nBuckets = VUM.unsafeWrite bOffs nBuckets acc
+            | otherwise = do
+                VUM.unsafeWrite bOffs b acc
+                cnt <- VUM.unsafeRead hist b
+                VUM.unsafeWrite hist b acc
+                prefix (b + 1) (acc + cnt)
+    prefix 0 0
+    packed <- VUM.unsafeNew len
+    let scatter !i
+            | i >= hi = pure ()
+            | otherwise = do
+                let !c = VU.unsafeIndex v i - mn
+                    !b = c `unsafeShiftR` shift
+                pos <- VUM.unsafeRead hist b
+                VUM.unsafeWrite hist b (pos + 1)
+                VUM.unsafeWrite packed pos ((c `unsafeShiftL` packShift) + i)
+                scatter (i + 1)
+    scatter lo
+    ChunkPacked
+        <$> VU.unsafeFreeze bOffs
+        <*> VU.unsafeFreeze packed
+        <*> pure True
+
+packChunkSel32 ::
+    Bool ->
+    VU.Vector Int32 ->
+    Int ->
+    Int ->
+    Int ->
+    Int ->
+    Int ->
+    ChunkPacked
+packChunkSel32 validate s card shift nBuckets !lo !hi = runST $ do
+    let !len = hi - lo
+    hist <- VUM.replicate nBuckets (0 :: Int)
+    let count !i
+            | i >= hi = pure True
+            | otherwise = do
+                let !c = fromIntegral (VU.unsafeIndex s i) :: Int
+                if validate && (c < 0 || c >= card)
+                    then pure False
+                    else do
+                        VUM.unsafeModify hist (+ 1) (c `unsafeShiftR` shift)
+                        count (i + 1)
+    ok <- count lo
+    if not ok
+        then pure (ChunkPacked VU.empty VU.empty False)
+        else do
+            bOffs <- VUM.unsafeNew (nBuckets + 1)
+            let prefix !b !acc
+                    | b >= nBuckets = VUM.unsafeWrite bOffs nBuckets acc
+                    | otherwise = do
+                        VUM.unsafeWrite bOffs b acc
+                        cnt <- VUM.unsafeRead hist b
+                        VUM.unsafeWrite hist b acc
+                        prefix (b + 1) (acc + cnt)
+            prefix 0 0
+            packed <- VUM.unsafeNew len
+            let scatter !i
+                    | i >= hi = pure ()
+                    | otherwise = do
+                        let !c = fromIntegral (VU.unsafeIndex s i) :: Int
+                            !b = c `unsafeShiftR` shift
+                        pos <- VUM.unsafeRead hist b
+                        VUM.unsafeWrite hist b (pos + 1)
+                        VUM.unsafeWrite packed pos ((c `unsafeShiftL` packShift) + i)
+                        scatter (i + 1)
+            scatter lo
+            ChunkPacked
+                <$> VU.unsafeFreeze bOffs
+                <*> VU.unsafeFreeze packed
+                <*> pure True
+
+packChunk ::
     Bool ->
     (Int -> Int) ->
     Int ->
@@ -556,153 +706,71 @@ bucketHist ::
     Int ->
     Int ->
     Int ->
-    IO (VUM.IOVector Int, Bool)
-bucketHist validate codeAt card shift nBuckets lo hi = do
-    acc <- VUM.replicate nBuckets (0 :: Int)
-    let bump !c !i = do
-            let !b = c `unsafeShiftR` shift
-            x <- VUM.unsafeRead acc b
-            VUM.unsafeWrite acc b (x + 1)
-            go (i + 1)
-        go !i
+    ChunkPacked
+packChunk validate codeAt card shift nBuckets !lo !hi = runST $ do
+    let !len = hi - lo
+    hist <- VUM.replicate nBuckets (0 :: Int)
+    let count !i
             | i >= hi = pure True
             | otherwise = do
                 let !c = codeAt i
                 if validate && (c < 0 || c >= card)
                     then pure False
-                    else bump c i
-    ok <- go lo
-    pure (acc, ok)
+                    else do
+                        let !b = c `unsafeShiftR` shift
+                        VUM.unsafeModify hist (+ 1) b
+                        count (i + 1)
+    ok <- count lo
+    if not ok
+        then pure (ChunkPacked VU.empty VU.empty False)
+        else do
+            bOffs <- VUM.unsafeNew (nBuckets + 1)
+            let prefix !b !acc
+                    | b >= nBuckets = VUM.unsafeWrite bOffs nBuckets acc
+                    | otherwise = do
+                        VUM.unsafeWrite bOffs b acc
+                        cnt <- VUM.unsafeRead hist b
+                        VUM.unsafeWrite hist b acc
+                        prefix (b + 1) (acc + cnt)
+            prefix 0 0
+            packed <- VUM.unsafeNew len
+            let scatter !i
+                    | i >= hi = pure ()
+                    | otherwise = do
+                        let !c = codeAt i
+                            !b = c `unsafeShiftR` shift
+                        pos <- VUM.unsafeRead hist b
+                        VUM.unsafeWrite hist b (pos + 1)
+                        VUM.unsafeWrite packed pos ((c `unsafeShiftL` packShift) + i)
+                        scatter (i + 1)
+            scatter lo
+            ChunkPacked
+                <$> VU.unsafeFreeze bOffs
+                <*> VU.unsafeFreeze packed
+                <*> pure True
 
--- | Scatter one row chunk's packed words through its bucket cursor.
-scatterPacked ::
-    (Int -> Int) ->
-    Int ->
-    VUM.IOVector Int ->
-    VUM.IOVector Int ->
-    Int ->
-    Int ->
-    IO ()
-scatterPacked codeAt shift cursor packed lo hi = go lo
-  where
-    go !i
-        | i >= hi = pure ()
-        | otherwise = do
-            let !c = codeAt i
-                !b = c `unsafeShiftR` shift
-            pos <- VUM.unsafeRead cursor b
-            VUM.unsafeWrite packed pos ((c `unsafeShiftL` packShift) + i)
-            VUM.unsafeWrite cursor b (pos + 1)
-            go (i + 1)
-
--- | Drive one action per bucket, with oversized buckets run first.
-overBuckets :: VU.Vector Int -> Int -> (Int -> IO ()) -> (Int -> IO ()) -> IO ()
-overBuckets bucketStart n small big = do
-    let !nBuckets = VU.length bucketStart - 1
-        !bigCut = max parThreshold (2 * (n `div` max 1 capabilities))
-        size b = VU.unsafeIndex bucketStart (b + 1) - VU.unsafeIndex bucketStart b
-    mapM_ big [b | b <- [0 .. nBuckets - 1], size b >= bigCut]
-    pooledIndices capabilities nBuckets $ \b ->
-        when (size b < bigCut) (small b)
-
--- | One bucket's exact per-code counts and first rows from its packed slice.
-countFirstBucket ::
-    Int ->
-    Int ->
-    VU.Vector Int ->
-    PackedBuckets ->
-    VUM.IOVector Int ->
-    VUM.IOVector Int ->
-    Int ->
-    IO ()
-countFirstBucket shift card bucketStart (PackedBuckets packed) countsM firstRowM b = do
-    let !s = VU.unsafeIndex bucketStart b
-        !e = VU.unsafeIndex bucketStart (b + 1)
-        !base = b `unsafeShiftL` shift
+-- | One bucket's exact per-code counts and first rows across chunk slices.
+countFirstBucket :: Int -> Int -> [ChunkPacked] -> Int -> CodeSlice
+countFirstBucket shift card chunks !b = runST $ do
+    let !base = b `unsafeShiftL` shift
         !range = min (1 `unsafeShiftL` shift) (card - base)
     local <- VUM.replicate range (0 :: Int)
-    let hist !pos
-            | pos >= e = pure ()
-            | otherwise = do
-                pc <- VUM.unsafeRead packed pos
-                let !j = (pc `unsafeShiftR` packShift) - base
-                x <- VUM.unsafeRead local j
-                when (x == 0) $
-                    VUM.unsafeWrite firstRowM (base + j) (pc .&. packRowMask)
-                VUM.unsafeWrite local j (x + 1)
-                hist (pos + 1)
-    hist s
-    let flush !j
-            | j >= range = pure ()
-            | otherwise = do
-                t <- VUM.unsafeRead local j
-                VUM.unsafeWrite countsM (base + j) t
-                flush (j + 1)
-    flush 0
-
--- | 'countFirstBucket' for an oversized bucket, chunked across capabilities.
-countFirstBucketPar ::
-    Int ->
-    Int ->
-    VU.Vector Int ->
-    PackedBuckets ->
-    VUM.IOVector Int ->
-    VUM.IOVector Int ->
-    Int ->
-    IO ()
-countFirstBucketPar shift card bucketStart pb countsM firstRowM b = do
-    let !s = VU.unsafeIndex bucketStart b
-        !e = VU.unsafeIndex bucketStart (b + 1)
-        !base = b `unsafeShiftL` shift
-        !range = min (1 `unsafeShiftL` shift) (card - base)
-        packed = packedVec pb
-        subChunks = [(s + lo, s + hi) | (lo, hi) <- splitChunkRange capabilities (e - s)]
-    parts <-
-        forkJoin
-            [ do
-                local <- VUM.replicate range (0 :: Int)
-                firstL <- VUM.unsafeNew range
-                let hist !pos
-                        | pos >= hi = pure (local, firstL)
-                        | otherwise = do
-                            pc <- VUM.unsafeRead packed pos
-                            let !j = (pc `unsafeShiftR` packShift) - base
-                            x <- VUM.unsafeRead local j
-                            when (x == 0) $
-                                VUM.unsafeWrite firstL j (pc .&. packRowMask)
-                            VUM.unsafeWrite local j (x + 1)
-                            hist (pos + 1)
-                hist lo
-            | (lo, hi) <- subChunks
-            ]
-    -- Merge in sub-chunk (= row) order: totals and global first occurrence.
-    let merge !j
-            | j >= range = pure ()
-            | otherwise = do
-                let inner [] !acc = pure acc
-                    inner ((cs, fs) : ps) !acc = do
-                        x <- VUM.unsafeRead cs j
-                        when (acc == 0 && x > 0) $
-                            VUM.unsafeRead fs j >>= VUM.unsafeWrite firstRowM (base + j)
-                        inner ps (acc + x)
-                t <- inner parts 0
-                VUM.unsafeWrite countsM (base + j) t
-                merge (j + 1)
-    merge 0
-
--- | Per-sub-chunk histogram of one bucket's packed slice (codes only).
-subHist :: PackedBuckets -> Int -> Int -> Int -> Int -> IO (VUM.IOVector Int)
-subHist (PackedBuckets packed) base range lo hi = do
-    acc <- VUM.replicate range (0 :: Int)
-    let go !pos
-            | pos >= hi = pure acc
-            | otherwise = do
-                pc <- VUM.unsafeRead packed pos
-                let !j = (pc `unsafeShiftR` packShift) - base
-                x <- VUM.unsafeRead acc j
-                VUM.unsafeWrite acc j (x + 1)
-                go (pos + 1)
-    go lo
+    firstM <- VUM.unsafeNew range
+    forM_ chunks $ \(ChunkPacked bOffs packed _) -> do
+        let !s = VU.unsafeIndex bOffs b
+            !e = VU.unsafeIndex bOffs (b + 1)
+            hist !pos
+                | pos >= e = pure ()
+                | otherwise = do
+                    let !pc = VU.unsafeIndex packed pos
+                        !j = (pc `unsafeShiftR` packShift) - base
+                    x <- VUM.unsafeRead local j
+                    when (x == 0) $
+                        VUM.unsafeWrite firstM j (pc .&. packRowMask)
+                    VUM.unsafeWrite local j (x + 1)
+                    hist (pos + 1)
+        hist s
+    CodeSlice <$> VU.unsafeFreeze local <*> VU.unsafeFreeze firstM
 
 -- | The ascending-code group order: dense ids for non-empty codes.
 ascendingCodeGroups :: VU.Vector Int -> (VU.Vector Int, Int)

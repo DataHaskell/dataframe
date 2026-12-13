@@ -33,12 +33,16 @@ import Type.Reflection (SomeTypeRep (..), TypeRep, Typeable, typeOf, typeRep)
 -- | Operators are an open typeclass so the simplifier can match them by 'cast'.
 class (Typeable op) => UnaryOp op where
     unaryFn :: op a b -> a -> b
+    unarySafeFn :: op a b -> Maybe (a -> Maybe b)
+    unarySafeFn _ = Nothing
     unaryId :: op a b -> OpRef UnOpId
     unarySymbol :: op a b -> Maybe T.Text
     unarySymbol _ = Nothing
 
 class (Typeable op) => BinaryOp op where
     binaryFn :: op a b c -> a -> b -> c
+    binarySafeFn :: op a b c -> Maybe (a -> b -> Maybe c)
+    binarySafeFn _ = Nothing
     binaryId :: op a b c -> OpRef BinOpId
     binarySymbol :: op a b c -> Maybe T.Text
     binarySymbol _ = Nothing
@@ -61,6 +65,9 @@ data UnUDF a b = MkUnaryOp
     , unarySymbol :: Maybe T.Text
     }
 
+data PartialUnUDF a b
+    = MkPartialUnaryOp (a -> b) (a -> Maybe b) (OpRef UnOpId) (Maybe T.Text)
+
 data BinUDF a b c = MkBinaryOp
     { binaryFn :: a -> b -> c
     , binaryId :: OpRef BinOpId
@@ -73,6 +80,12 @@ instance UnaryOp UnUDF where
     unaryFn (MkUnaryOp{unaryFn = f}) = f
     unaryId (MkUnaryOp{unaryId = n}) = n
     unarySymbol (MkUnaryOp{unarySymbol = s}) = s
+
+instance UnaryOp PartialUnUDF where
+    unaryFn (MkPartialUnaryOp f _ _ _) = f
+    unarySafeFn (MkPartialUnaryOp _ sf _ _) = Just sf
+    unaryId (MkPartialUnaryOp _ _ n _) = n
+    unarySymbol (MkPartialUnaryOp _ _ _ s) = s
 
 instance BinaryOp BinUDF where
     binaryFn (MkBinaryOp{binaryFn = f}) = f

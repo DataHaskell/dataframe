@@ -14,6 +14,7 @@ module DataFrame.Internal.Data.PackedText (
     mkOffsets,
     mkSel,
     packedGather,
+    packedGatherSeq,
     packedTake,
     packedRowOffsets,
     packedLength,
@@ -28,19 +29,18 @@ import qualified Data.Text.Array as A
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
+import Control.Monad.ST (ST)
 import Data.Int (Int32)
 import Data.Ord (comparing)
 import Data.Text.Internal (Text (Text))
-import DataFrame.Internal.Control.Concurrent (
+import DataFrame.Internal.Control.Parallel (
+    parGenerateUnboxedST,
     parThreshold,
-    parallelChunks_,
-    shouldParallelize,
  )
 import DataFrame.Internal.Data.PackedText.Utf8 (
     isValidUtf8Slice,
     lenientDecodeSlice,
  )
-import System.IO.Unsafe (unsafePerformIO)
 
 -- | Row byte-offsets, 'Int32' when every value fits and 'Int' otherwise.
 data PackedOffsets
@@ -124,7 +124,12 @@ packedGather indices (PackedTextData arr offs msel canon) =
                 | base <= int32Max -> Sel32 (gatherBaseTo32 indices base)
                 | otherwise -> Sel64 (gatherBaseTo64 indices base)
             Just (Sel32 s)
-                | base <= int32Max -> Sel32 (gatherSel32To32 indices s base)
+                | base <= int32Max ->
+                    Sel32
+                        ( if canon
+                            then gatherSel32Canon indices s
+                            else gatherSel32To32 indices s base
+                        )
                 | otherwise -> Sel64 (gatherSel32To64 indices s base)
             Just (Sel64 s)
                 | base <= int32Max -> Sel32 (gatherSel64To32 indices s base)
@@ -135,10 +140,79 @@ packedGather indices (PackedTextData arr offs msel canon) =
 
 gatherBaseTo32 :: VU.Vector Int -> Int -> VU.Vector Int32
 gatherBaseTo32 indices !base =
-    parGenSelInline (VU.length indices) $ \i ->
-        let !r = VU.unsafeIndex indices i
-         in if r >= 0 && r < base then fromIntegral r else -1
+    parGenerateUnboxedST parThreshold (VU.length indices) $
+        fillBase32Slice indices base
 {-# NOINLINE gatherBaseTo32 #-}
+
+fillBase32Slice ::
+    VU.Vector Int -> Int -> VUM.MVector s Int32 -> Int -> Int -> ST s ()
+fillBase32Slice indices !base mv !lo !hi =
+    let !len = hi - lo
+        !len4 = len - 3
+        pick !r = if r >= 0 && r < base then fromIntegral r else -1
+        go4 !j
+            | j < len4 = do
+                let !k = lo + j
+                    !x0 = pick (VU.unsafeIndex indices k)
+                    !x1 = pick (VU.unsafeIndex indices (k + 1))
+                    !x2 = pick (VU.unsafeIndex indices (k + 2))
+                    !x3 = pick (VU.unsafeIndex indices (k + 3))
+                VUM.unsafeWrite mv j x0
+                VUM.unsafeWrite mv (j + 1) x1
+                VUM.unsafeWrite mv (j + 2) x2
+                VUM.unsafeWrite mv (j + 3) x3
+                go4 (j + 4)
+            | otherwise = go1 j
+        go1 !j
+            | j >= len = pure ()
+            | otherwise = do
+                VUM.unsafeWrite mv j (pick (VU.unsafeIndex indices (lo + j)))
+                go1 (j + 1)
+     in go4 0
+{-# INLINE fillBase32Slice #-}
+
+gatherSel32Canon :: VU.Vector Int -> VU.Vector Int32 -> VU.Vector Int32
+gatherSel32Canon indices s =
+    parGenerateUnboxedST parThreshold (VU.length indices) $
+        fillSel32CanonSlice indices s
+{-# NOINLINE gatherSel32Canon #-}
+
+fillSel32CanonSlice ::
+    VU.Vector Int ->
+    VU.Vector Int32 ->
+    VUM.MVector s Int32 ->
+    Int ->
+    Int ->
+    ST s ()
+fillSel32CanonSlice indices s mv !lo !hi =
+    let !sn = VU.length s
+        !len = hi - lo
+        !len4 = len - 3
+        pick !j = if j >= 0 && j < sn then VU.unsafeIndex s j else -1
+        go4 !j
+            | j < len4 = do
+                let !k = lo + j
+                    !i0 = VU.unsafeIndex indices k
+                    !i1 = VU.unsafeIndex indices (k + 1)
+                    !i2 = VU.unsafeIndex indices (k + 2)
+                    !i3 = VU.unsafeIndex indices (k + 3)
+                    !x0 = pick i0
+                    !x1 = pick i1
+                    !x2 = pick i2
+                    !x3 = pick i3
+                VUM.unsafeWrite mv j x0
+                VUM.unsafeWrite mv (j + 1) x1
+                VUM.unsafeWrite mv (j + 2) x2
+                VUM.unsafeWrite mv (j + 3) x3
+                go4 (j + 4)
+            | otherwise = go1 j
+        go1 !j
+            | j >= len = pure ()
+            | otherwise = do
+                VUM.unsafeWrite mv j (pick (VU.unsafeIndex indices (lo + j)))
+                go1 (j + 1)
+     in go4 0
+{-# INLINE fillSel32CanonSlice #-}
 
 gatherBaseTo64 :: VU.Vector Int -> Int -> VU.Vector Int
 gatherBaseTo64 indices !base =
@@ -195,34 +269,165 @@ gatherSel64To64 indices s !base =
                     else -1
 {-# NOINLINE gatherSel64To64 #-}
 
+-- | Single-allocation sequential gather for column-parallel multi-gathers.
+packedGatherSeq :: VU.Vector Int -> PackedTextData -> PackedTextData
+packedGatherSeq indices (PackedTextData arr offs msel canon) =
+    let !base = offCount offs - 1
+        canon' = case msel of
+            Nothing -> False
+            Just _ -> canon
+        sel' = case msel of
+            Nothing
+                | base <= int32Max -> Sel32 (seqGatherBase32 indices base)
+                | otherwise -> Sel64 (seqGatherBase64 indices base)
+            Just (Sel32 s)
+                | base <= int32Max ->
+                    Sel32
+                        ( if canon
+                            then seqGatherSel32Canon indices s
+                            else seqGatherSel32To32 indices s base
+                        )
+                | otherwise -> Sel64 (seqGatherSel32To64 indices s base)
+            Just (Sel64 s)
+                | base <= int32Max -> Sel32 (seqGatherSel64To32 indices s base)
+                | otherwise -> Sel64 (seqGatherSel64To64 indices s base)
+     in PackedTextData arr offs (Just sel') canon'
+
+seqGatherBase32 :: VU.Vector Int -> Int -> VU.Vector Int32
+seqGatherBase32 indices !base = VU.create $ do
+    let !n = VU.length indices
+    mv <- VUM.unsafeNew n
+    fillBase32Slice indices base mv 0 n
+    pure mv
+{-# NOINLINE seqGatherBase32 #-}
+
+seqGatherBase64 :: VU.Vector Int -> Int -> VU.Vector Int
+seqGatherBase64 indices !base = VU.create $ do
+    let !n = VU.length indices
+    mv <- VUM.unsafeNew n
+    let go !i
+            | i >= n = pure ()
+            | otherwise = do
+                let !r = VU.unsafeIndex indices i
+                VUM.unsafeWrite mv i (if r >= 0 && r < base then r else -1)
+                go (i + 1)
+    go 0
+    pure mv
+{-# NOINLINE seqGatherBase64 #-}
+
+seqGatherSel32Canon :: VU.Vector Int -> VU.Vector Int32 -> VU.Vector Int32
+seqGatherSel32Canon indices s = VU.create $ do
+    let !n = VU.length indices
+    mv <- VUM.unsafeNew n
+    fillSel32CanonSlice indices s mv 0 n
+    pure mv
+{-# NOINLINE seqGatherSel32Canon #-}
+
+seqGatherSel32To32 ::
+    VU.Vector Int -> VU.Vector Int32 -> Int -> VU.Vector Int32
+seqGatherSel32To32 indices s !base = VU.create $ do
+    let !n = VU.length indices
+        !sn = VU.length s
+    mv <- VUM.unsafeNew n
+    let go !i
+            | i >= n = pure ()
+            | otherwise = do
+                let !j = VU.unsafeIndex indices i
+                    !out =
+                        if j >= 0 && j < sn
+                            then
+                                let !r = fromIntegral (VU.unsafeIndex s j) :: Int
+                                 in if r >= 0 && r < base then fromIntegral r else -1
+                            else -1
+                VUM.unsafeWrite mv i out
+                go (i + 1)
+    go 0
+    pure mv
+{-# NOINLINE seqGatherSel32To32 #-}
+
+seqGatherSel32To64 :: VU.Vector Int -> VU.Vector Int32 -> Int -> VU.Vector Int
+seqGatherSel32To64 indices s !base = VU.create $ do
+    let !n = VU.length indices
+        !sn = VU.length s
+    mv <- VUM.unsafeNew n
+    let go !i
+            | i >= n = pure ()
+            | otherwise = do
+                let !j = VU.unsafeIndex indices i
+                    !out =
+                        if j >= 0 && j < sn
+                            then
+                                let !r = fromIntegral (VU.unsafeIndex s j) :: Int
+                                 in if r >= 0 && r < base then r else -1
+                            else -1
+                VUM.unsafeWrite mv i out
+                go (i + 1)
+    go 0
+    pure mv
+{-# NOINLINE seqGatherSel32To64 #-}
+
+seqGatherSel64To32 :: VU.Vector Int -> VU.Vector Int -> Int -> VU.Vector Int32
+seqGatherSel64To32 indices s !base = VU.create $ do
+    let !n = VU.length indices
+        !sn = VU.length s
+    mv <- VUM.unsafeNew n
+    let go !i
+            | i >= n = pure ()
+            | otherwise = do
+                let !j = VU.unsafeIndex indices i
+                    !out =
+                        if j >= 0 && j < sn
+                            then
+                                let !r = VU.unsafeIndex s j
+                                 in if r >= 0 && r < base then fromIntegral r else -1
+                            else -1
+                VUM.unsafeWrite mv i out
+                go (i + 1)
+    go 0
+    pure mv
+{-# NOINLINE seqGatherSel64To32 #-}
+
+seqGatherSel64To64 :: VU.Vector Int -> VU.Vector Int -> Int -> VU.Vector Int
+seqGatherSel64To64 indices s !base = VU.create $ do
+    let !n = VU.length indices
+        !sn = VU.length s
+    mv <- VUM.unsafeNew n
+    let go !i
+            | i >= n = pure ()
+            | otherwise = do
+                let !j = VU.unsafeIndex indices i
+                    !out =
+                        if j >= 0 && j < sn
+                            then
+                                let !r = VU.unsafeIndex s j
+                                 in if r >= 0 && r < base then r else -1
+                            else -1
+                VUM.unsafeWrite mv i out
+                go (i + 1)
+    go 0
+    pure mv
+{-# NOINLINE seqGatherSel64To64 #-}
+
 -- elector generate over 'parallelChunks_', one chunk per capability.
 
 -- | 'parGenSel' with an INLINE body so each kernel inlines its pick function.
 parGenSelInline :: (VU.Unbox c) => Int -> (Int -> c) -> VU.Vector c
-parGenSelInline n f
-    | not (shouldParallelize parThreshold n) = VU.generate n f
-    | otherwise = unsafePerformIO $ do
-        mv <- VUM.unsafeNew n
-        parallelChunks_ parThreshold n $ \ !lo !hi ->
-            let fill !i
-                    | i >= hi = pure ()
-                    | otherwise = VUM.unsafeWrite mv i (f i) >> fill (i + 1)
-             in fill lo
-        VU.unsafeFreeze mv
+parGenSelInline n f = parGenerateUnboxedST parThreshold n (fillSelSlice f)
 {-# INLINE parGenSelInline #-}
 
 parGenSel :: (VU.Unbox c) => Int -> (Int -> c) -> VU.Vector c
-parGenSel n f
-    | not (shouldParallelize parThreshold n) = VU.generate n f
-    | otherwise = unsafePerformIO $ do
-        mv <- VUM.unsafeNew n
-        parallelChunks_ parThreshold n $ \ !lo !hi ->
-            let fill !i
-                    | i >= hi = pure ()
-                    | otherwise = VUM.unsafeWrite mv i (f i) >> fill (i + 1)
-             in fill lo
-        VU.unsafeFreeze mv
+parGenSel n f = parGenerateUnboxedST parThreshold n (fillSelSlice f)
 {-# NOINLINE parGenSel #-}
+
+fillSelSlice ::
+    (VU.Unbox c) => (Int -> c) -> VUM.MVector s c -> Int -> Int -> ST s ()
+fillSelSlice f mv !lo !hi =
+    let !len = hi - lo
+        fill !j
+            | j >= len = pure ()
+            | otherwise = VUM.unsafeWrite mv j (f (lo + j)) >> fill (j + 1)
+     in fill 0
+{-# INLINE fillSelSlice #-}
 
 -- | Take the first @k@ logical rows, sharing the byte buffer, in O(k).
 packedTake :: Int -> PackedTextData -> PackedTextData

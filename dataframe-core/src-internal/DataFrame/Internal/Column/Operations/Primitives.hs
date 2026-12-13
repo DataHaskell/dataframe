@@ -14,16 +14,19 @@ import qualified Data.Vector as VB
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
+import Control.Monad.ST (ST)
 import Data.Type.Equality (TestEquality (..))
 import DataFrame.Internal.Column.Base (Column (BoxedColumn), Columnable)
 import DataFrame.Internal.Column.Bitmap (Bitmap, bitmapHasNulls, bitmapTestBit)
 import DataFrame.Internal.Column.Conversion (fromVector)
-import DataFrame.Internal.Control.Concurrent (
+import DataFrame.Internal.Control.Parallel (
+    chunksFor,
+    concatUnboxed,
+    parChunksWith,
+    parGenerateUnboxedST,
     parThreshold,
-    parallelChunks_,
-    shouldParallelize,
+    rwhnfUnit,
  )
-import System.IO.Unsafe (unsafePerformIO)
 import Type.Reflection (
     Typeable,
     eqTypeRep,
@@ -35,32 +38,24 @@ import Type.Reflection (
 
 -- | Parallel unboxed 'VU.generate', one contiguous chunk per capability.
 parGenerateUnboxed :: (VU.Unbox c) => Int -> (Int -> c) -> VU.Vector c
-parGenerateUnboxed n f
-    | not (shouldParallelize parThreshold n) = VU.generate n f
-    | otherwise = unsafePerformIO $ do
-        mv <- VUM.unsafeNew n
-        parallelChunks_ parThreshold n (fillGenerate mv f)
-        VU.unsafeFreeze mv
+parGenerateUnboxed n f = parGenerateUnboxedST parThreshold n (fillGenerate f)
 {-# NOINLINE parGenerateUnboxed #-}
 
 -- | The chunk body shared by 'parGenerateUnboxed' and its inline variant.
 fillGenerate ::
-    (VU.Unbox c) => VUM.IOVector c -> (Int -> c) -> Int -> Int -> IO ()
-fillGenerate mv f !lo !hi =
-    let go !i
-            | i >= hi = pure ()
-            | otherwise = VUM.unsafeWrite mv i (f i) >> go (i + 1)
-     in go lo
+    (VU.Unbox c) => (Int -> c) -> VUM.MVector s c -> Int -> Int -> ST s ()
+fillGenerate f mv !lo !hi =
+    let !len = hi - lo
+        go !j
+            | j >= len = pure ()
+            | otherwise = VUM.unsafeWrite mv j (f (lo + j)) >> go (j + 1)
+     in go 0
 {-# INLINE fillGenerate #-}
 
 -- | 'parGenerateUnboxed' with an INLINE body for monomorphic wrappers.
 parGenerateUnboxedInline :: (VU.Unbox c) => Int -> (Int -> c) -> VU.Vector c
-parGenerateUnboxedInline n f
-    | not (shouldParallelize parThreshold n) = VU.generate n f
-    | otherwise = unsafePerformIO $ do
-        mv <- VUM.unsafeNew n
-        parallelChunks_ parThreshold n (fillGenerate mv f)
-        VU.unsafeFreeze mv
+parGenerateUnboxedInline n f =
+    parGenerateUnboxedST parThreshold n (fillGenerate f)
 {-# INLINE parGenerateUnboxedInline #-}
 
 -- | Run @k@ with the element type known, or 'Nothing' for other types.
@@ -87,18 +82,21 @@ validAt bm i = maybe True (`bitmapTestBit` i) bm
 -- | @g i@ for the valid rows only; null rows hold zero.
 generateValidUnboxed ::
     (VU.Unbox c) => Bitmap -> Int -> (Int -> c) -> VU.Vector c
-generateValidUnboxed bm n g = unsafePerformIO $ do
-    mv <- VUM.new n
-    let fill !lo !hi =
-            let go !i
-                    | i >= hi = pure ()
-                    | bitmapTestBit bm i = VUM.unsafeWrite mv i (g i) >> go (i + 1)
-                    | otherwise = go (i + 1)
-             in go lo
-    if shouldParallelize parThreshold n
-        then parallelChunks_ parThreshold n fill
-        else fill 0 n
-    VU.unsafeFreeze mv
+generateValidUnboxed bm n g
+    | n <= 0 = VU.empty
+    | otherwise =
+        concatUnboxed $
+            parChunksWith rwhnfUnit (chunksFor parThreshold n) $ \ !lo !hi ->
+                VU.create $ do
+                    let !len = hi - lo
+                    mv <- VUM.new len
+                    let go !j
+                            | j >= len = pure ()
+                            | bitmapTestBit bm (lo + j) =
+                                VUM.unsafeWrite mv j (g (lo + j)) >> go (j + 1)
+                            | otherwise = go (j + 1)
+                    go 0
+                    pure mv
 {-# NOINLINE generateValidUnboxed #-}
 
 -- | A boxed column of @g i@ for the valid rows only; null rows stay null.
