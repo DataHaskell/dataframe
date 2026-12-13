@@ -1,5 +1,4 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE CPP #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE MonoLocalBinds #-}
 {-# LANGUAGE NumericUnderscores #-}
@@ -78,14 +77,9 @@ import Data.Either (fromRight)
 import Data.Functor ((<&>))
 import Data.IORef (atomicModifyIORef', newIORef)
 import Data.Int (Int32, Int64)
-import Data.Maybe (fromJust, fromMaybe)
-#if !MIN_VERSION_base(4,20,0)
-import Data.List (foldl', transpose)
-#else
-import Data.List (transpose)
-#endif
 import qualified Data.List as L
 import qualified Data.Map as Map
+import Data.Maybe (fromJust, fromMaybe)
 import qualified Data.Text as T
 import Data.Time.Calendar (Day (ModifiedJulianDay))
 import Data.Time.Clock (UTCTime (UTCTime), picosecondsToDiffTime)
@@ -665,7 +659,7 @@ parseFileMetadata = do
     getMetadataSize footer =
         let sizes :: [Int]
             sizes = map (fromIntegral . BS.index footer) [0 .. 3]
-         in foldl' (.|.) 0 $ zipWith shiftL sizes [0, 8 .. 24]
+         in L.foldl' (.|.) 0 $ zipWith shiftL sizes [0, 8 .. 24]
 
 -- | Read the file metadata from a Parquet file at the given path.
 readMetadataFromPath :: FilePath -> IO FileMetadata
@@ -680,7 +674,7 @@ readMetadataFromHandle = runReaderIO parseFileMetadata
 -- | Collect column chunks per column (transposed across all row groups).
 columnChunksForAll :: FileMetadata -> [[ColumnChunk]]
 columnChunksForAll =
-    transpose . map (unField . rg_columns) . unField . row_groups
+    L.transpose . map (unField . rg_columns) . unField . row_groups
 
 -- | Dispatch a column's chunks to the correct decoder path.
 parseColumnChunks ::
