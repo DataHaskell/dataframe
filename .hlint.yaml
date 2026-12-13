@@ -30,6 +30,7 @@
   - {name: unsafeDupablePerformIO, within: []}
   - {name: unsafeInterleaveIO, within: []}
   - {name: accursedUnutterablePerformIO, within: []}
+  - {name: Prelude.foldl', within: [], message: "Use Data.List.foldl' for GHC 9.6 compatibility"}
 
 
 # Add custom hints for this project

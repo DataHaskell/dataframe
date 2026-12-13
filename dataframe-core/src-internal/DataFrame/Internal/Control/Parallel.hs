@@ -107,7 +107,7 @@ applyForce force f x =
 
 -- | Force elements back-to-front so Cap 0 avoids FIFO thief collisions.
 forceReverse :: [a] -> ()
-forceReverse = foldl' (\() y -> y `pseq` ()) () . reverse
+forceReverse = L.foldl' (\() y -> y `pseq` ()) () . reverse
 
 -- | Evaluate two thunks in parallel without worker-wrapper spark GC loss.
 parPair :: (() -> a) -> (() -> b) -> (a, b)

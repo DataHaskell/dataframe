@@ -86,6 +86,7 @@ radixPasses = radixPassesN 8
 
 -- | Run @np@ stable 8-bit LSD passes, skipping trivial single-bucket passes.
 radixPassesN ::
+    forall s.
     Int ->
     Int ->
     VUM.MVector s Int ->
@@ -95,7 +96,14 @@ radixPassesN ::
     ST s Bool
 radixPassesN np n keysA orderA keysB orderB = do
     counts <- VUM.unsafeNew 256
-    let pass !shiftBits !srcK !srcO !dstK !dstO = do
+    let pass ::
+            Int ->
+            VUM.MVector s Int ->
+            VUM.MVector s Int ->
+            VUM.MVector s Int ->
+            VUM.MVector s Int ->
+            ST s Bool
+        pass !shiftBits !srcK !srcO !dstK !dstO = do
             VUM.set counts 0
             let count !i
                     | i >= n = pure ()
