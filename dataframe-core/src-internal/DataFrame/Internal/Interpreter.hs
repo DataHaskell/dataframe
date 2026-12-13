@@ -489,6 +489,7 @@ zipNullableSafe sf left right =
                     (sliceColumn 0 0 left)
                     (sliceColumn 0 0 right)
   where
+    isValidAt :: Column -> Int -> Bool
     isValidAt (UnboxedColumn (Just bm) _) i = bitmapTestBit bm i
     isValidAt (BoxedColumn (Just bm) _) i = bitmapTestBit bm i
     isValidAt _ _ = True

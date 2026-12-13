@@ -719,16 +719,19 @@ concatContracts =
                     (sliceRows (seam - 10) 20 merged)
     ]
   where
+    sliceRows :: Int -> Int -> DF.DataFrame -> DF.DataFrame
     sliceRows off len df =
         DFI.fromColumns
             [ ("i", sliceCol off len (DFI.unsafeGetColumn "i" df))
             , ("d", sliceCol off len (DFI.unsafeGetColumn "d" df))
             , ("s", sliceCol off len (DFI.unsafeGetColumn "s" df))
             ]
+    sliceCol :: Int -> Int -> DI.Column -> DI.Column
     sliceCol off len c = case DI.materializePacked c of
         DI.UnboxedColumn mbm v -> DI.UnboxedColumn (fixBm off len mbm) (VU.slice off len v)
         DI.BoxedColumn mbm v -> DI.BoxedColumn (fixBm off len mbm) (V.slice off len v)
         other -> other
+    fixBm :: Int -> Int -> Maybe DI.Bitmap -> Maybe DI.Bitmap
     fixBm _ _ Nothing = Nothing
     fixBm off len (Just bm) =
         let s = DI.bitmapSlice off len bm
