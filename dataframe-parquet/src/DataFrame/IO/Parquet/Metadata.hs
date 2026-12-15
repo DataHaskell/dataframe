@@ -1,0 +1,123 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE MonoLocalBinds #-}
+{-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+
+module DataFrame.IO.Parquet.Metadata (
+    magic,
+    nativeTypeKeyPrefix,
+    NativeTypeHint (..),
+    leafOf,
+    nativeTypeKeyValues,
+    nativeTypeHints,
+    lookupNativeHint,
+    restoreNativeType,
+) where
+
+import qualified Data.ByteString as BS
+import Data.Either (fromRight)
+import Data.Int (Int32, Int64)
+import qualified Data.Map as Map
+import qualified Data.Text as T
+import Data.Time.Clock (UTCTime)
+import DataFrame.IO.Parquet.Thrift (
+    FileMetadata (..),
+    KeyValue (..),
+    unField,
+ )
+import DataFrame.Internal.Column (Column, Columnable, columnTypeString)
+import qualified DataFrame.Internal.Column as DI
+import DataFrame.Internal.DataFrame (DataFrame, getColumn)
+import DataFrame.Schema (Schema (..), SchemaType, makeSchema, schemaType)
+
+-- | Four-byte Parquet header and footer magic marker.
+magic :: BS.ByteString
+magic = "PAR1"
+
+-- | Footer key prefix used to round-trip native Haskell column types.
+nativeTypeKeyPrefix :: T.Text
+nativeTypeKeyPrefix = "dataframe.type."
+
+-- | Narrowed native Haskell integer hint recovered from Parquet footer stamps.
+data NativeTypeHint
+    = NativeDefault
+    | NativeInt
+    | NativeInteger
+    deriving (Eq, Show)
+
+-- | The last dot-separated segment of a column path.
+leafOf :: T.Text -> T.Text
+leafOf = last . T.splitOn "."
+
+-- | The type stamp for every column of @df@, as footer key-value pairs.
+nativeTypeKeyValues :: [T.Text] -> DataFrame -> [(T.Text, T.Text)]
+nativeTypeKeyValues names df =
+    [ (nativeTypeKeyPrefix <> name, T.pack (columnTypeString col))
+    | name <- names
+    , Just col <- [getColumn name df]
+    ]
+
+-- | Recover stamped Haskell column types from Parquet key-value metadata.
+nativeTypeHints :: FileMetadata -> Schema
+nativeTypeHints metadata =
+    makeSchema
+        [ (name, ty)
+        | kv <- concat (unField metadata.key_value_metadata)
+        , Just name <- [T.stripPrefix nativeTypeKeyPrefix (unField kv.kv_key)]
+        , Just value <- [unField kv.kv_value]
+        , Just ty <- [Map.lookup value stampedSchemaTypes]
+        ]
+
+stampedSchemaTypes :: Map.Map T.Text SchemaType
+stampedSchemaTypes =
+    Map.fromList $
+        concat
+            [ entry @Int "Int"
+            , entry @Int32 "Int32"
+            , entry @Int64 "Int64"
+            , entry @Integer "Integer"
+            , entry @Float "Float"
+            , entry @Double "Double"
+            , entry @Bool "Bool"
+            , entry @T.Text "Text"
+            , entry @UTCTime "UTCTime"
+            ]
+  where
+    entry ::
+        forall a.
+        (Columnable a, Read a, Columnable (Maybe a)) =>
+        T.Text ->
+        [(T.Text, SchemaType)]
+    entry name =
+        [ (name, schemaType @a)
+        , ("Maybe " <> name, schemaType @(Maybe a))
+        ]
+
+-- | Look up the native integer hint for a column path (with leaf fallback).
+lookupNativeHint :: Schema -> T.Text -> NativeTypeHint
+lookupNativeHint hints name = case lookupHint of
+    Just ty
+        | stampedAs @Int ty -> NativeInt
+        | stampedAs @Integer ty -> NativeInteger
+    _ -> NativeDefault
+  where
+    lookupHint =
+        case Map.lookup name (elements hints) of
+            Just ty -> Just ty
+            Nothing -> Map.lookup (leafOf name) (elements hints)
+    stampedAs ::
+        forall a. (Columnable a, Read a, Columnable (Maybe a)) => SchemaType -> Bool
+    stampedAs ty = ty == schemaType @a || ty == schemaType @(Maybe a)
+
+-- | Restore a stamped native integer column type after decoding INT64 values.
+restoreNativeType :: Schema -> T.Text -> Column -> Column
+restoreNativeType hints name col = case lookupNativeHint hints name of
+    NativeInt -> narrow (fromIntegral @Int64 @Int)
+    NativeInteger -> narrow (fromIntegral @Int64 @Integer)
+    NativeDefault -> col
+  where
+    narrow :: (Columnable a) => (Int64 -> a) -> Column
+    narrow f = fromRight col (DI.mapColumn f col)

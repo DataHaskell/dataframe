@@ -3,15 +3,22 @@
 module DataFrame.IO.Parquet.Time where
 
 import qualified Data.ByteString as BS
+import Data.Int (Int64)
 import Data.Time
 import Data.Word
-
+import DataFrame.IO.Parquet.Thrift (
+    LogicalType (LT_TIMESTAMP),
+    MicroSeconds (MicroSeconds),
+    TimeUnit (..),
+    TimestampType (..),
+ )
 import DataFrame.Internal.Binary (
     littleEndianWord32,
     littleEndianWord64,
     word32ToLittleEndian,
     word64ToLittleEndian,
  )
+import Pinch (putField)
 
 int96ToUTCTime :: BS.ByteString -> UTCTime
 int96ToUTCTime bytes
@@ -64,3 +71,40 @@ dayToJulianDay day =
             - y `div` 100
             + y `div` 400
             - 32_045
+
+-- | Default Parquet logical type for UTC microsecond timestamps.
+timestampLogical :: LogicalType
+timestampLogical =
+    LT_TIMESTAMP
+        ( putField
+            TimestampType
+                { timestamp_isAdjustedToUTC = putField True
+                , timestamp_unit = putField (MICROS (putField MicroSeconds))
+                }
+        )
+
+-- | Tick rate @(ticksPerSecond, picosecondsPerTick)@ for a Parquet time unit.
+timestampUnitScale :: TimeUnit -> (Int64, Integer)
+timestampUnitScale (MILLIS _) = (1_000, 1_000_000_000)
+timestampUnitScale (MICROS _) = (1_000_000, 1_000_000)
+timestampUnitScale (NANOS _) = (1_000_000_000, 1_000)
+{-# INLINE timestampUnitScale #-}
+
+-- | Convert a 'UTCTime' to signed microseconds since the Unix epoch.
+utcToMicros :: UTCTime -> Int64
+utcToMicros (UTCTime day dt) =
+    fromIntegral
+        ( (toModifiedJulianDay day - 40_587) * 86_400 * 1_000_000
+            + diffTimeToPicoseconds dt `div` 1_000_000
+        )
+{-# INLINE utcToMicros #-}
+
+-- | Convert an epoch timestamp with the given tick rate to 'UTCTime'.
+epochToUTCTime :: Int64 -> Integer -> Int64 -> UTCTime
+epochToUTCTime ticksPerSecond psPerTick v =
+    let (s, subTicks) = v `divMod` ticksPerSecond
+        (days, sInDay) = s `divMod` 86_400
+        ps = fromIntegral sInDay * 1_000_000_000_000 + fromIntegral subTicks * psPerTick
+     in UTCTime
+            (ModifiedJulianDay (40_587 + fromIntegral days))
+            (picosecondsToDiffTime ps)

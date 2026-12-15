@@ -1,7 +1,6 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE MonoLocalBinds #-}
-{-# LANGUAGE NumericUnderscores #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -81,8 +80,6 @@ import qualified Data.List as L
 import qualified Data.Map as Map
 import Data.Maybe (fromJust, fromMaybe)
 import qualified Data.Text as T
-import Data.Time.Calendar (Day (ModifiedJulianDay))
-import Data.Time.Clock (UTCTime (UTCTime), picosecondsToDiffTime)
 import Data.Type.Equality (testEquality, (:~:) (Refl))
 import qualified Data.Vector as Vector
 import qualified Data.Vector.Mutable as MVector
@@ -97,6 +94,12 @@ import DataFrame.IO.Parquet.Dictionary (
     dictInt64,
     word32At,
     word64At,
+ )
+import DataFrame.IO.Parquet.Metadata (
+    leafOf,
+    magic,
+    nativeTypeHints,
+    restoreNativeType,
  )
 import DataFrame.IO.Parquet.Page (
     PageDecoder,
@@ -115,6 +118,10 @@ import DataFrame.IO.Parquet.Page (
     int64Decoder,
     int96Decoder,
  )
+import DataFrame.IO.Parquet.Reader.Options (
+    ParquetReadOptions (..),
+    defaultParquetReadOptions,
+ )
 import DataFrame.IO.Parquet.Seeking (
     FileBufferedOrSeekable (..),
     ForceNonSeekable,
@@ -125,15 +132,14 @@ import DataFrame.IO.Parquet.Thrift (
     ColumnMetaData (..),
     DecimalType (..),
     FileMetadata (..),
-    KeyValue (..),
     LogicalType (..),
     RowGroup (..),
     Statistics (..),
     ThriftType (..),
-    TimeUnit (..),
     TimestampType (..),
     unField,
  )
+import DataFrame.IO.Parquet.Time (epochToUTCTime, timestampUnitScale)
 import DataFrame.IO.Parquet.Utils (
     ColumnDescription (..),
     foldNonNullable,
@@ -149,7 +155,6 @@ import DataFrame.IO.Parquet.Writer (
     ParquetWriteOptions (..),
     WriterStrategy (..),
     defaultParquetWriteOptions,
-    nativeTypeKeyPrefix,
     writeParquet,
     writeParquetWithOptions,
  )
@@ -176,12 +181,6 @@ import DataFrame.Internal.Expression (
     getColumns,
  )
 import qualified DataFrame.Operations.Subset as DS
-import DataFrame.Schema (
-    Schema (..),
-    SchemaType,
-    makeSchema,
-    schemaType,
- )
 import GHC.Float (castWord32ToFloat, castWord64ToDouble)
 import qualified Pinch
 import System.Directory (doesDirectoryExist)
@@ -189,35 +188,6 @@ import System.FilePath ((</>))
 import System.FilePath.Glob (glob)
 import System.IO (IOMode (ReadMode))
 import Type.Reflection (typeRep)
-
--- | Options for reading Parquet data.
-data ParquetReadOptions = ParquetReadOptions
-    { selectedColumns :: Maybe [T.Text]
-    -- ^ Columns to keep in the final dataframe.
-    , predicate :: Maybe (Expr Bool)
-    -- ^ Optional row filter expression applied before projection.
-    , rowRange :: Maybe (Int, Int)
-    -- ^ Optional row slice @(start, end)@, start-inclusive, end-exclusive.
-    , safeColumns :: Bool
-    -- ^ Promote every column to OptionalColumn after read.
-    , widenIntegers :: Bool
-    -- ^ Decode INT32 and INT64 columns as 'Int'.
-    , parallel :: Bool
-    -- ^ Decode row groups concurrently using every RTS capability.
-    }
-    deriving (Show)
-
--- | Default Parquet read options.
-defaultParquetReadOptions :: ParquetReadOptions
-defaultParquetReadOptions =
-    ParquetReadOptions
-        { selectedColumns = Nothing
-        , predicate = Nothing
-        , rowRange = Nothing
-        , safeColumns = False
-        , widenIntegers = False
-        , parallel = True
-        }
 
 -- | Read a parquet file from path and load it into a dataframe.
 readParquet :: FilePath -> IO DataFrame
@@ -547,10 +517,6 @@ columnMatches allNames requested name =
     name == requested
         || (leafOf name == requested && requested `notElem` allNames)
 
--- | The last dot-separated segment of a column path.
-leafOf :: T.Text -> T.Text
-leafOf = last . T.splitOn "."
-
 -- | Validate the requested columns against the schema and pick what to decode.
 planColumns :: ParquetReadOptions -> FileMetadata -> ColumnPlan
 planColumns opts metadata =
@@ -644,11 +610,11 @@ assembleDataFrame opts totalRows metadata plan rawCols =
 parseFileMetadata :: (RandomAccess m) => m FileMetadata
 parseFileMetadata = do
     footerBytes <- readSuffix 8
-    let magic = BS.drop 4 footerBytes
-    when (magic /= "PAR1") $
+    let fileMagic = BS.drop 4 footerBytes
+    when (fileMagic /= magic) $
         error
             ( "Not a valid Parquet file: expected magic bytes \"PAR1\", got "
-                ++ show magic
+                ++ show fileMagic
             )
     let size = getMetadataSize footerBytes
     rawMetadata <- readSuffix (size + 8) <&> BS.take size
@@ -915,10 +881,8 @@ applyLogicalType (Just (LT_TIMESTAMP f)) col =
     let ts = unField f
         unit = unField ts.timestamp_unit
         -- Convert at native precision (ticks per second, ps per tick).
-        conv = case unit of
-            MILLIS _ -> epochToUTCTime 1_000 1_000_000_000
-            MICROS _ -> epochToUTCTime 1_000_000 1_000_000
-            NANOS _ -> epochToUTCTime 1_000_000_000 1_000
+        (ticksPerSec, psPerTick) = timestampUnitScale unit
+        conv = epochToUTCTime ticksPerSec psPerTick
      in fromRight col $ DI.mapColumn conv col
 applyLogicalType (Just (LT_DECIMAL f)) col =
     let dt = unField f
@@ -935,65 +899,3 @@ applyLogicalType (Just (LT_DECIMAL f)) col =
                             DI.mapColumn (\raw -> fromIntegral @Int64 @Double raw / 10 ^ scale) col
                     else col
 applyLogicalType _ col = col
-
-nativeTypeHints :: FileMetadata -> Schema
-nativeTypeHints metadata =
-    makeSchema
-        [ (name, ty)
-        | kv <- concat (unField metadata.key_value_metadata)
-        , Just name <- [T.stripPrefix nativeTypeKeyPrefix (unField kv.kv_key)]
-        , Just value <- [unField kv.kv_value]
-        , Just ty <- [Map.lookup value stampedSchemaTypes]
-        ]
-
-stampedSchemaTypes :: Map.Map T.Text SchemaType
-stampedSchemaTypes =
-    Map.fromList $
-        concat
-            [ entry @Int "Int"
-            , entry @Int32 "Int32"
-            , entry @Int64 "Int64"
-            , entry @Integer "Integer"
-            , entry @Float "Float"
-            , entry @Double "Double"
-            , entry @Bool "Bool"
-            , entry @T.Text "Text"
-            , entry @UTCTime "UTCTime"
-            ]
-  where
-    entry ::
-        forall a.
-        (Columnable a, Read a, Columnable (Maybe a)) =>
-        T.Text ->
-        [(T.Text, SchemaType)]
-    entry name =
-        [ (name, schemaType @a)
-        , ("Maybe " <> name, schemaType @(Maybe a))
-        ]
-
-restoreNativeType :: Schema -> T.Text -> DI.Column -> DI.Column
-restoreNativeType hints name col = case lookupHint of
-    Just ty
-        | stampedAs @Int ty -> narrow (fromIntegral @Int64 @Int)
-        | stampedAs @Integer ty -> narrow (fromIntegral @Int64 @Integer)
-    _ -> col
-  where
-    lookupHint =
-        case Map.lookup name (elements hints) of
-            Just ty -> Just ty
-            Nothing -> Map.lookup (leafOf name) (elements hints)
-    stampedAs ::
-        forall a. (Columnable a, Read a, Columnable (Maybe a)) => SchemaType -> Bool
-    stampedAs ty = ty == schemaType @a || ty == schemaType @(Maybe a)
-    narrow :: (Columnable a) => (Int64 -> a) -> DI.Column
-    narrow f = fromRight col (DI.mapColumn f col)
-
--- | Convert an epoch timestamp with the given tick rate to 'UTCTime'.
-epochToUTCTime :: Int64 -> Integer -> Int64 -> UTCTime
-epochToUTCTime ticksPerSecond psPerTick v =
-    let (s, subTicks) = v `divMod` ticksPerSecond
-        (days, sInDay) = s `divMod` 86_400
-        ps = fromIntegral sInDay * 1_000_000_000_000 + fromIntegral subTicks * psPerTick
-     in UTCTime
-            (ModifiedJulianDay (40_587 + fromIntegral days))
-            (picosecondsToDiffTime ps)

@@ -1,6 +1,7 @@
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE MagicHash #-}
 {-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 module DataFrame.IO.Utils.RandomAccess (
     uncurry3,
@@ -9,6 +10,7 @@ module DataFrame.IO.Utils.RandomAccess (
     ReaderIO (runReaderIO),
     LocalFile,
     MMappedFile,
+    withMMappedFile,
     ChunkBuffer (..),
     unsafeToByteString,
     WritableBinaryHandle,
@@ -38,12 +40,20 @@ module DataFrame.IO.Utils.RandomAccess (
     writeByteStringToFile,
 ) where
 
-import Control.Exception (bracket, bracketOnError, finally, throw)
+import Control.Exception (
+    IOException,
+    bracket,
+    bracketOnError,
+    catch,
+    finally,
+    throw,
+ )
 import Control.Monad (when)
 import Control.Monad.IO.Class (MonadIO (..))
 import Control.Monad.ST (RealWorld, ST, stToIO)
 import Data.Bits (shiftR)
-import Data.ByteString.Internal (ByteString (BS, PS), create)
+import qualified Data.ByteString as BS
+import Data.ByteString.Internal (ByteString (BS, PS), create, toForeignPtr)
 import qualified Data.ByteString.Unsafe as BU
 import Data.Int (Int64)
 import Data.Primitive.ByteArray (
@@ -83,6 +93,7 @@ import System.IO (
     openBinaryFile,
     openBinaryTempFileWithDefaultPermissions,
  )
+import System.IO.MMap (Mode (ReadOnly), mmapFileForeignPtr)
 
 uncurry3 :: (a -> b -> c -> d) -> (a, b, c) -> d
 uncurry3 f (a, b, c) = f a b c
@@ -134,7 +145,7 @@ instance RandomAccess (ReaderIO ChunkBuffer) where
 
 type MMappedFile = ReaderIO (VS.Vector Word8)
 
--- The instance exists but we don't have the means to mmap the file currently
+-- | Read ranges directly from a read-only memory-mapped file vector.
 instance RandomAccess MMappedFile where
     readBytes (Range offset' length') =
         ReaderIO $
@@ -145,6 +156,19 @@ instance RandomAccess MMappedFile where
                 n' = min n len
                 start = len - n'
              in pure . unsafeToByteString $ VS.slice start n' v
+
+-- | Map a file read-only as a byte vector, falling back to 'BS.readFile'.
+withMMappedFile :: FilePath -> (VS.Vector Word8 -> IO a) -> IO a
+withMMappedFile path action =
+    ( do
+        (fptr, off, len) <- mmapFileForeignPtr path ReadOnly Nothing
+        action (VS.unsafeFromForeignPtr fptr off len)
+    )
+        `catch` ( \(_ :: IOException) -> do
+                    bs <- BS.readFile path
+                    let (fptr, off, len) = toForeignPtr bs
+                    action (VS.unsafeFromForeignPtr fptr off len)
+                )
 
 unsafeToByteString :: VS.Vector Word8 -> ByteString
 unsafeToByteString v = PS (castForeignPtr ptr) offset' len
