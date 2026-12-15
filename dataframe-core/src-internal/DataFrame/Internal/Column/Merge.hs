@@ -19,7 +19,7 @@ import qualified Data.Vector as VB
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
-import Control.Monad (foldM_)
+import Control.Monad (foldM_, when)
 import Control.Monad.ST (runST)
 import Data.Int (Int32)
 import Data.Type.Equality (testEquality, (:~:) (Refl))
@@ -227,7 +227,7 @@ expandSelectedPacked bm p = runST $ do
             | otherwise = do
                 let (src, !o, !l) = packedSlice p i
                     !endP = pos + l
-                Control.Monad.when (l > 0) $ A.copyI l arr pos src o
+                when (l > 0) $ A.copyI l arr pos src o
                 VUM.unsafeWrite offs (i + 1) endP
                 fill endP (i + 1)
     fill 0 0

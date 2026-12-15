@@ -12,6 +12,7 @@ module DataFrame.Internal.Data.PackedText.Regex (
     packedRegexReplace,
 ) where
 
+import Control.Monad (when)
 import Control.Monad.ST (runST)
 import Data.Array.Byte (ByteArray (..))
 import Data.Bits (bit, complement, setBit, testBit, xor, (.&.))
@@ -1035,7 +1036,7 @@ runSubsliceReplace !n (PackedTextData arr offs msel _) spanFn
                 | otherwise = do
                     !endOff <- VUM.unsafeRead mOffs (j + 1)
                     let !gl = endOff - prevOff
-                    Control.Monad.when (gl > 0) $ do
+                    when (gl > 0) $ do
                         !gs <- VUM.unsafeRead mStarts j
                         A.copyI gl mOut prevOff arr gs
                     pass2 (j + 1) endOff
@@ -1110,7 +1111,7 @@ spliceChunks !totalBytes !totalRows chunks = runST $ do
                     | otherwise = do
                         VUM.unsafeWrite offs (rBase + i) (bBase + VU.unsafeIndex o i)
                         writeOffs (i + 1)
-            Control.Monad.when (used > 0) $ A.copyI used arr bBase a 0
+            when (used > 0) $ A.copyI used arr bBase a 0
             writeOffs 1
             splice (bBase + used) (rBase + rows) rest
     splice 0 0 chunks
