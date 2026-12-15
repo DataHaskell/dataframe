@@ -214,18 +214,26 @@ foldNullable maxDef totalRows runPages = do
     mvValid <- liftIO (VUM.new totalRows :: IO (VUM.IOVector Word8))
     (_, hasNull) <-
         runPages
-            ( \(rowOff, anyNull) (vals, defs, _) -> liftIO $ do
-                let nDefs = VU.length defs
-                    go i j acc
-                        | i >= nDefs = return acc
-                        | VU.unsafeIndex defs i == maxDef = do
-                            let !v = VB.unsafeIndex vals j
-                            VBM.unsafeWrite mvDat (rowOff + i) v
-                            VUM.unsafeWrite mvValid (rowOff + i) 1
-                            go (i + 1) (j + 1) acc
-                        | otherwise = go (i + 1) j True
-                newNull <- go 0 0 False
-                return (rowOff + nDefs, anyNull || newNull)
+            ( \(rowOff, anyNull) (vals, defs, _) ->
+                liftIO $
+                    if VU.null defs
+                        then do
+                            let !n = VB.length vals
+                            VB.copy (VBM.unsafeSlice rowOff n mvDat) vals
+                            VUM.set (VUM.unsafeSlice rowOff n mvValid) 1
+                            return (rowOff + n, anyNull)
+                        else do
+                            let nDefs = VU.length defs
+                                go i j acc
+                                    | i >= nDefs = return acc
+                                    | VU.unsafeIndex defs i == maxDef = do
+                                        let !v = VB.unsafeIndex vals j
+                                        VBM.unsafeWrite mvDat (rowOff + i) v
+                                        VUM.unsafeWrite mvValid (rowOff + i) 1
+                                        go (i + 1) (j + 1) acc
+                                    | otherwise = go (i + 1) j True
+                            newNull <- go 0 0 False
+                            return (rowOff + nDefs, anyNull || newNull)
             )
             (0 :: Int, False)
     dat <- liftIO $ VB.unsafeFreeze mvDat
@@ -251,17 +259,25 @@ foldNullableUnboxed maxDef totalRows runPages = do
     mvValid <- liftIO (VUM.new totalRows :: IO (VUM.IOVector Word8))
     (_, hasNull) <-
         runPages
-            ( \(rowOff, anyNull) (vals, defs, _) -> liftIO $ do
-                let !nDefs = VU.length defs
-                    go !i !j !acc
-                        | i >= nDefs = pure acc
-                        | VU.unsafeIndex defs i == maxDef = do
-                            VUM.unsafeWrite mvDat (rowOff + i) (VU.unsafeIndex vals j)
-                            VUM.unsafeWrite mvValid (rowOff + i) 1
-                            go (i + 1) (j + 1) acc
-                        | otherwise = go (i + 1) j True
-                !newNull <- go 0 0 False
-                return (rowOff + nDefs, anyNull || newNull)
+            ( \(rowOff, anyNull) (vals, defs, _) ->
+                liftIO $
+                    if VU.null defs
+                        then do
+                            let !n = VU.length vals
+                            VU.unsafeCopy (VUM.unsafeSlice rowOff n mvDat) vals
+                            VUM.set (VUM.unsafeSlice rowOff n mvValid) 1
+                            return (rowOff + n, anyNull)
+                        else do
+                            let !nDefs = VU.length defs
+                                go !i !j !acc
+                                    | i >= nDefs = pure acc
+                                    | VU.unsafeIndex defs i == maxDef = do
+                                        VUM.unsafeWrite mvDat (rowOff + i) (VU.unsafeIndex vals j)
+                                        VUM.unsafeWrite mvValid (rowOff + i) 1
+                                        go (i + 1) (j + 1) acc
+                                    | otherwise = go (i + 1) j True
+                            !newNull <- go 0 0 False
+                            return (rowOff + nDefs, anyNull || newNull)
             )
             (0 :: Int, False)
     dat <- liftIO $ VU.unsafeFreeze mvDat

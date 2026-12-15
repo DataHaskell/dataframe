@@ -4,6 +4,7 @@ module DataFrame.Lazy.Internal.LogicalPlan where
 
 import qualified Data.Text as T
 import DataFrame.IO.CSV (CsvBytesReader, CsvReader)
+import qualified DataFrame.IO.Parquet as Parquet
 import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Internal.Expression as E
 import DataFrame.Operations.Join (JoinType)
@@ -17,6 +18,10 @@ data DataSource
     | CsvSourceStreaming FilePath Char CsvReader
     | CsvSourceStreamingBytes FilePath Char CsvBytesReader
     | ParquetSource FilePath
+    | -- | Path, pre-parsed footer metadata, and @widenIntegers@ flag.
+      ParquetSourceWithMetadata FilePath Parquet.FileMetadata !Bool
+    | -- | Stream Parquet row groups with optional cached metadata and widening.
+      ParquetSourceStreaming FilePath (Maybe Parquet.FileMetadata) !Bool
 
 instance Show DataSource where
     show (CsvSource path sep _) =
@@ -26,6 +31,10 @@ instance Show DataSource where
     show (CsvSourceStreamingBytes path sep _) =
         "CsvSourceStreamingBytes " ++ show path ++ " " ++ show sep ++ " <reader>"
     show (ParquetSource path) = "ParquetSource " ++ show path
+    show (ParquetSourceWithMetadata path _ widen) =
+        "ParquetSourceWithMetadata " ++ show path ++ " <metadata> " ++ show widen
+    show (ParquetSourceStreaming path _ widen) =
+        "ParquetSourceStreaming " ++ show path ++ " <metadata> " ++ show widen
 
 -- | Columns a generic node reads and defines; 'Nothing' reads means all.
 data ColumnEffect = ColumnEffect

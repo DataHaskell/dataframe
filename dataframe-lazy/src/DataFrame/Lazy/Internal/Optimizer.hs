@@ -227,6 +227,26 @@ toPhysical batchSz (Scan (ParquetSource path) schema) =
     PhysicalScan
         (ParquetSource path)
         (ScanConfig batchSz ',' schema Nothing)
+toPhysical batchSz (Filter p (Scan (ParquetSourceWithMetadata path meta widen) schema)) =
+    PhysicalScan
+        (ParquetSourceWithMetadata path meta widen)
+        (ScanConfig batchSz ',' schema (Just p))
+toPhysical batchSz (Scan (ParquetSourceWithMetadata path meta widen) schema) =
+    PhysicalScan
+        (ParquetSourceWithMetadata path meta widen)
+        (ScanConfig batchSz ',' schema Nothing)
+toPhysical batchSz (Filter p (Scan (ParquetSourceStreaming path mMeta widen) schema)) =
+    PhysicalScan
+        (ParquetSourceStreaming path mMeta widen)
+        (ScanConfig batchSz ',' schema (Just p))
+toPhysical batchSz (Scan (ParquetSourceStreaming path mMeta widen) schema) =
+    PhysicalScan
+        (ParquetSourceStreaming path mMeta widen)
+        (ScanConfig batchSz ',' schema Nothing)
+toPhysical batchSz (Limit n (Offset off (Sort ords child))) =
+    PhysicalTopK off n ords (toPhysical batchSz child)
+toPhysical batchSz (Limit n (Sort ords child)) =
+    PhysicalTopK 0 n ords (toPhysical batchSz child)
 toPhysical batchSz (Project cols child) =
     PhysicalProject cols (toPhysical batchSz child)
 toPhysical batchSz (Filter p child) =

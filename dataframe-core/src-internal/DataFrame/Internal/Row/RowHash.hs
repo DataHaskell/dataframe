@@ -86,24 +86,29 @@ data PreparedHashCol
     = DictHashedCol !PackedSel !Int !(VU.Vector Int)
     | RawHashCol !Column
 
--- | Precompute small dictionary hash tables once across all parallel chunks.
+-- | Share small and medium dictionary hash tables across parallel chunks.
 prepareHashCols :: Bool -> Int -> [Column] -> [PreparedHashCol]
 prepareHashCols _ _ [] = []
-prepareHashCols useDictCodes totalRows (c0 : cs) =
-    prepOne (materializeMerged c0) : map (RawHashCol . materializeMerged) cs
+prepareHashCols useDictCodes totalRows cols =
+    map (prepOne . materializeMerged) cols
   where
     prepOne col@(PackedText Nothing p)
-        | not useDictCodes
+        | not (useDictCodes && ptCanonicalSel p)
         , Just sel <- ptSel p
         , let !dictSize = offCount (ptOffsets p) - 1
-        , dictSize > 0 && dictSize * 4 < totalRows =
+        , dictSize > 0 && dictSize * 2 <= totalRows =
             let !arr = ptBytes p
                 !offs = ptOffsets p
                 !dictHashes =
-                    VU.generate dictSize $ \r ->
-                        let !o = offAt offs r
-                            !l = offAt offs (r + 1) - o
-                         in mixBytes fnvOffset arr o l
+                    parGenerateUnboxedST parRowHashThreshold dictSize $ \mv !lo !hi ->
+                        let fill !r
+                                | r >= hi = pure ()
+                                | otherwise = do
+                                    let !o = offAt offs r
+                                        !l = offAt offs (r + 1) - o
+                                    VUM.unsafeWrite mv (r - lo) (mixBytes fnvOffset arr o l)
+                                    fill (r + 1)
+                         in fill lo
              in DictHashedCol sel dictSize dictHashes
     prepOne col = RawHashCol col
 
@@ -116,7 +121,35 @@ hashPreparedRange useDictCodes mv lo hi (p0 : rest) = do
         DictHashedCol sel dictSize dictHashes ->
             seedPrecomputedDict mv lo hi sel dictSize dictHashes
         RawHashCol c0 -> seedColumnRange useDictCodes mv lo hi c0
-    mapM_ (mixColumnRange useDictCodes mv lo hi) [c | RawHashCol c <- rest]
+    mapM_ mixRest rest
+  where
+    mixRest (DictHashedCol sel dictSize dictHashes) =
+        mixPrecomputedDict mv lo hi sel dictSize dictHashes
+    mixRest (RawHashCol c) =
+        mixColumnRange useDictCodes mv lo hi c
+
+mixPrecomputedDict ::
+    VUM.MVector s Int ->
+    Int ->
+    Int ->
+    PackedSel ->
+    Int ->
+    VU.Vector Int ->
+    ST s ()
+mixPrecomputedDict mv !lo !hi !sel !dictSize !dictHashes = go 0
+  where
+    !len = hi - lo
+    go !j
+        | j >= len = pure ()
+        | otherwise = do
+            !h <- VUM.unsafeRead mv j
+            let !r = selAt sel (lo + j)
+                !dh =
+                    if r >= 0 && r < dictSize
+                        then VU.unsafeIndex dictHashes r
+                        else fnvOffset
+            VUM.unsafeWrite mv j (mixInt h dh)
+            go (j + 1)
 
 seedPrecomputedDict ::
     VUM.MVector s Int ->

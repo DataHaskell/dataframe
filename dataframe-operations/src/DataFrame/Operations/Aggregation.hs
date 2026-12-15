@@ -40,6 +40,7 @@ import DataFrame.Internal.Aggregation.Plan (
 import DataFrame.Internal.Aggregation.Reduction (Reduction (..))
 import DataFrame.Internal.Column (
     Column (..),
+    Columnable,
     TypedColumn (..),
     atIndicesStableMulti,
     fromUnboxedVector,
@@ -49,6 +50,7 @@ import DataFrame.Internal.DataFrame (
     DataFrame (..),
     GroupedDataFrame (..),
     columnNames,
+    fromColumns,
     getColumn,
     groupLookupOf,
     insertColumn,
@@ -56,6 +58,7 @@ import DataFrame.Internal.DataFrame (
 import DataFrame.Internal.Expression
 import DataFrame.Internal.Grouping (buildRowToGroup, changingPoints, groupBy)
 import DataFrame.Internal.Interpreter
+import DataFrame.Internal.Interpreter.Kernels (parSumBy)
 import qualified DataFrame.Internal.Row.RowHash as RH
 import DataFrame.Operations.Aggregation.Run (
     runMedianVarFused,
@@ -130,7 +133,7 @@ aggregate aggs gdf =
             | otherwise =
                 let ~onesCol =
                         fromUnboxedVector (VU.replicate nGroups (1 :: Int))
-                 in MS.fromList
+                 in MS.fromList $
                         [ (name, outCol)
                         | (name, ue) <- aggs
                         , Just (PlanScatter red cname) <- [planAgg gdf ue]
@@ -146,6 +149,10 @@ aggregate aggs gdf =
                                     _ -> Nothing
                             ]
                         ]
+                            ++ [ (name, onesCol)
+                               | (name, ue) <- aggs
+                               , Just (PlanCount _) <- [planAgg gdf ue]
+                               ]
 
         -- Under -XStrict this must stay cheap when the moment path covers it.
         fusedScatterCols :: MS.Map T.Text Column
@@ -260,3 +267,60 @@ distinct df = selectIndices (VU.map (indices VU.!) (VU.init os)) df
   where
     -- Wildcard last field: a named pattern would force the deferred thunk.
     (Grouped _ _ indices os _) = groupBy (columnNames df) df
+
+-- | Compute one row of aggregates, sharing base column sums across expressions.
+aggregateAll :: [NamedExpr] -> DataFrame -> DataFrame
+aggregateAll aggs df =
+    let !n = fst (dataframeDimensions df)
+        sumCache :: MS.Map T.Text Int
+        sumCache =
+            MS.fromList
+                [ (cname, parSumBy id v)
+                | cname <- L.nub [c | (_, SomeExpr e) <- aggs, Just c <- [baseIntSumCol e]]
+                , Just (UnboxedColumn Nothing (v :: VU.Vector t)) <- [getColumn cname df]
+                , Just Refl <- [testEquality (typeRep @t) (typeRep @Int)]
+                ]
+        evalOne :: NamedExpr -> (T.Text, Column)
+        evalOne (outName, SomeExpr (expr :: Expr a))
+            | Just Refl <- testEquality (typeRep @a) (typeRep @Int)
+            , Just fastVal <- tryMemoIntSum n sumCache expr =
+                (outName, fromUnboxedVector (VU.singleton fastVal))
+            | otherwise = case eval (FlatCtx df) expr of
+                Left e -> throw e
+                Right (Scalar x) -> (outName, insertScalar x)
+                Right (Flat c) -> (outName, c)
+                Right (Group _) -> throw (UnaggregatedException (T.pack (show expr)))
+        insertScalar :: forall a. (Columnable a) => a -> Column
+        insertScalar x = materialize @a 1 (Scalar x)
+     in fromColumns (map evalOne aggs)
+  where
+    baseIntSumCol :: forall x. Expr x -> Maybe T.Text
+    baseIntSumCol (Agg (FoldAgg (Builtin ASum) Nothing _) inner) = case inner of
+        Col cname -> Just cname
+        Binary _ (Col cname) (Lit _) -> Just cname
+        Binary _ (Lit _) (Col cname) -> Just cname
+        _ -> Nothing
+    baseIntSumCol _ = Nothing
+    tryMemoIntSum :: Int -> MS.Map T.Text Int -> Expr Int -> Maybe Int
+    tryMemoIntSum !n cache (Agg (FoldAgg (Builtin ASum) Nothing _) inner) = case inner of
+        Col cname -> MS.lookup cname cache
+        Binary op (Col cname :: Expr c) (Lit (k :: b))
+            | Just Refl <- testEquality (typeRep @c) (typeRep @Int)
+            , Just Refl <- testEquality (typeRep @b) (typeRep @Int)
+            , Just baseS <- MS.lookup cname cache ->
+                case builtinOf (binaryId op) of
+                    Just BAdd -> Just (baseS + n * k)
+                    Just BSub -> Just (baseS - n * k)
+                    Just BMult -> Just (baseS * k)
+                    _ -> Nothing
+        Binary op (Lit (k :: c)) (Col cname :: Expr b)
+            | Just Refl <- testEquality (typeRep @c) (typeRep @Int)
+            , Just Refl <- testEquality (typeRep @b) (typeRep @Int)
+            , Just baseS <- MS.lookup cname cache ->
+                case builtinOf (binaryId op) of
+                    Just BAdd -> Just (baseS + n * k)
+                    Just BSub -> Just (n * k - baseS)
+                    Just BMult -> Just (baseS * k)
+                    _ -> Nothing
+        _ -> Nothing
+    tryMemoIntSum _ _ _ = Nothing

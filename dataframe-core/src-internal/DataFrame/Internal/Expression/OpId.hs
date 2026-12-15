@@ -84,6 +84,7 @@ data UnOpId
     | USplitOn !T.Text
     | UMatch !T.Text
     | UMatchAll !T.Text
+    | URegexReplace !T.Text !T.Text
     | UParseDate !T.Text
     | -- | The mapping, rendered with 'show'.
       URecode !T.Text
@@ -230,6 +231,8 @@ unOpName op = case op of
     USplitOn _ -> "splitOn"
     UMatch r -> "match " <> T.pack (show r)
     UMatchAll r -> "matchAll " <> T.pack (show r)
+    URegexReplace pat repl ->
+        "regexReplace " <> T.pack (show pat) <> " " <> T.pack (show repl)
     UParseDate f -> "parseDate " <> f
     URecode m -> "recode " <> m
     URecodeWithDefault d m -> "recodeWithDefault " <> d <> " " <> m

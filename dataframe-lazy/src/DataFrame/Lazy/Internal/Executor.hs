@@ -3,6 +3,7 @@
 {-# LANGUAGE ExplicitNamespaces #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TupleSections #-}
@@ -108,11 +109,14 @@ isBounded (PhysicalScan (CsvSource{}) _) = True
 isBounded (PhysicalScan (CsvSourceStreaming{}) _) = False
 isBounded (PhysicalScan (CsvSourceStreamingBytes{}) _) = False
 isBounded (PhysicalScan (ParquetSource _) _) = True
+isBounded (PhysicalScan (ParquetSourceWithMetadata{}) _) = True
+isBounded (PhysicalScan (ParquetSourceStreaming{}) _) = False
 isBounded (PhysicalProject _ c) = isBounded c
 isBounded (PhysicalFilter _ c) = isBounded c
 isBounded (PhysicalDerive _ _ c) = isBounded c
 isBounded (PhysicalLimit _ c) = isBounded c
 isBounded (PhysicalSort _ c) = isBounded c
+isBounded (PhysicalTopK _ _ _ c) = isBounded c
 isBounded (PhysicalHashAggregate _ _ c) = isBounded c
 isBounded (PhysicalSpill c _) = isBounded c
 isBounded (PhysicalSourceDF _ _) = True
@@ -151,6 +155,10 @@ buildStream (PhysicalScan (CsvSourceStreamingBytes path sep reader) cfg) =
     executeCsvScanStreamingBytes path sep reader cfg
 buildStream (PhysicalScan (ParquetSource path) cfg) =
     executeParquetScan path cfg
+buildStream (PhysicalScan (ParquetSourceWithMetadata path meta widen) cfg) =
+    executeParquetScanWithMeta path meta widen cfg
+buildStream (PhysicalScan (ParquetSourceStreaming path mMeta widen) cfg) =
+    executeParquetScanStreaming path mMeta widen cfg
 buildStream (PhysicalSpill child path) = do
     df <- execute child
     Bin.spillToDisk path df
@@ -223,6 +231,48 @@ buildStream (PhysicalLimit n child) = do
 buildStream (PhysicalSort ords child) = do
     df <- execute child
     materialized (Perm.sortBy ords df)
+buildStream (PhysicalTopK off n ords (PhysicalScan (ParquetSource path) cfg))
+    | shouldLateMaterialize ords cfg = do
+        isDir <- doesDirectoryExist path
+        if isDir
+            then
+                execute (PhysicalScan (ParquetSource path) cfg)
+                    >>= materialized . Perm.topBy off n ords
+            else do
+                meta <- Parquet.readMetadataFromPath path
+                executeLateMaterializeTopK path meta False cfg off n ords >>= materialized
+buildStream
+    ( PhysicalTopK
+            off
+            n
+            ords
+            (PhysicalScan (ParquetSourceWithMetadata path meta widen) cfg)
+        )
+        | shouldLateMaterialize ords cfg =
+            executeLateMaterializeTopK path meta widen cfg off n ords >>= materialized
+buildStream (PhysicalTopK off n ords child)
+    | isBounded child = do
+        df <- execute child
+        materialized (Perm.topBy off n ords df)
+    | otherwise = do
+        childStream <- buildStream child
+        let !keepK = max 0 off + max 0 n
+            drain !acc = do
+                mb <- pullBatch childStream
+                case mb of
+                    Nothing -> pure (reverse acc)
+                    Just df
+                        | Core.nRows df <= 0 -> drain acc
+                        | otherwise -> do
+                            !topBatch <- evaluate (Perm.topBy 0 keepK ords df)
+                            drain (topBatch : acc)
+        winners <- drain []
+        case winners of
+            [] -> return (Stream (return Nothing))
+            _ -> materialized (Perm.topBy off n ords (concatBatches winners))
+buildStream (PhysicalHashAggregate [] aggs child) = do
+    df <- execute child
+    materialized (Agg.aggregateAll aggs df)
 buildStream (PhysicalHashAggregate keys aggs child)
     | isBounded child = do
         df <- execute child
@@ -371,7 +421,12 @@ isStreamableAgg (E.SomeExpr (E.Agg (E.FoldAgg _ (Just _) (_ :: a -> b -> a)) _))
             case testEquality (typeRep @a) (typeRep @b) of
                 Just Refl -> True
                 Nothing -> False
-isStreamableAgg (E.SomeExpr (E.Agg (E.MergeAgg{}) _)) = True
+isStreamableAgg (E.SomeExpr (E.Agg (E.MergeAgg op _ _ _ _) _)) =
+    case E.builtinOf op of
+        Just E.ACountDistinct -> False
+        Just (E.ATopK _) -> False
+        Just (E.ABottomK _) -> False
+        _ -> True
 isStreamableAgg _ = False
 
 -- | Build the (partial, merge, finalizer) plan for streamable aggregates.
@@ -454,31 +509,47 @@ buildAggPlan aggs = foldl combine ([], [], id) (map processAgg aggs)
                             (fin :: acc -> a)
                         )
                     (inner :: E.Expr b)
-                ) ->
-                let partialExpr =
-                        E.SomeExpr
-                            ( E.Agg
-                                (E.FoldAgg (phase "partial_" n) (Just seed) step)
-                                inner
+                )
+                | Just E.ACount <- E.builtinOf n
+                , Just Refl <- testEquality (typeRep @a) (typeRep @Int) ->
+                    ( [(name, ue)]
+                    ,
+                        [
+                            ( name
+                            , E.SomeExpr
+                                ( E.Agg
+                                    (E.FoldAgg (E.Builtin E.ASum) Nothing ((+) :: Int -> Int -> Int))
+                                    (E.Col @Int name)
+                                )
                             )
-                    mergeExpr =
-                        E.SomeExpr
-                            ( E.Agg
-                                (E.FoldAgg (phase "merge_" n) Nothing merge)
-                                (E.Col @acc name)
-                            )
-                    finalize df =
-                        let accCol = D.unsafeGetColumn name df
-                            finalCol =
-                                either
-                                    (error "buildAggPlan: MergeAgg finalize failed")
-                                    id
-                                    (C.mapColumn @acc @a fin accCol)
-                         in D.insertColumn name finalCol df
-                 in ( [(name, partialExpr)]
-                    , [(name, mergeExpr)]
-                    , finalize
+                        ]
+                    , id
                     )
+                | otherwise ->
+                    let partialExpr =
+                            E.SomeExpr
+                                ( E.Agg
+                                    (E.FoldAgg (phase "partial_" n) (Just seed) step)
+                                    inner
+                                )
+                        mergeExpr =
+                            E.SomeExpr
+                                ( E.Agg
+                                    (E.FoldAgg (phase "merge_" n) Nothing merge)
+                                    (E.Col @acc name)
+                                )
+                        finalize df =
+                            let accCol = D.unsafeGetColumn name df
+                                finalCol =
+                                    either
+                                        (error "buildAggPlan: MergeAgg finalize failed")
+                                        id
+                                        (C.mapColumn @acc @a fin accCol)
+                             in D.insertColumn name finalCol df
+                     in ( [(name, partialExpr)]
+                        , [(name, mergeExpr)]
+                        , finalize
+                        )
         _ -> ([(name, ue)], [(name, ue)], id)
 
 -- | Scan a Parquet file, directory or glob; each file becomes one batch.
@@ -508,6 +579,118 @@ executeParquetScan path cfg = do
                     opts' =
                         opts{Parquet.selectedColumns = fileOrder names <$> Parquet.selectedColumns opts}
                 Just <$> Parquet.readParquetWithMetadata Nothing metadata opts' f
+
+-- | Test for over eight projected columns unused by Top-K filter or sort keys.
+shouldLateMaterialize :: [Perm.SortOrder] -> ScanConfig -> Bool
+shouldLateMaterialize ords cfg =
+    let projCols = M.keys (elements (scanSchema cfg))
+        predCols = maybe [] E.getColumns (scanPushdownPredicate cfg)
+        sortCols = concatMap Perm.sortOrderColumns ords
+        narrowCols = L.nub (predCols ++ sortCols)
+     in not (null narrowCols) && length projCols - length narrowCols > 8
+
+-- | Defer decoding wide Parquet columns until the Top-K rows are known.
+executeLateMaterializeTopK ::
+    FilePath ->
+    Parquet.FileMetadata ->
+    Bool ->
+    ScanConfig ->
+    Int ->
+    Int ->
+    [Perm.SortOrder] ->
+    IO D.DataFrame
+executeLateMaterializeTopK path metadata widen cfg off n ords = do
+    let names = Parquet.getColumnNames (drop 1 (unField (Thrift.schema metadata)))
+        projCols = fileOrder names (M.keys (elements (scanSchema cfg)))
+        predCols = maybe [] E.getColumns (scanPushdownPredicate cfg)
+        sortCols = concatMap Perm.sortOrderColumns ords
+        narrowCols = fileOrder names (L.nub (predCols ++ sortCols))
+        narrowOpts =
+            Parquet.defaultParquetReadOptions
+                { Parquet.selectedColumns = Just narrowCols
+                , Parquet.widenIntegers = widen
+                }
+    narrowDf <- Parquet.readParquetWithMetadata Nothing metadata narrowOpts path
+    let !totalN = Core.nRows narrowDf
+        withRowId =
+            D.insertColumn
+                "__lazy_row_id"
+                (C.UnboxedColumn Nothing (VU.enumFromN (0 :: Int) totalN))
+                narrowDf
+        filtered = case scanPushdownPredicate cfg of
+            Nothing -> withRowId
+            Just p -> Sub.filter p withRowId
+        winners = Perm.topBy off n ords filtered
+        winIds = case D.unsafeGetColumn "__lazy_row_id" winners of
+            C.UnboxedColumn Nothing (v :: VU.Vector t)
+                | Just Refl <- testEquality (typeRep @t) (typeRep @Int) -> v
+            _ -> VU.empty
+        fullOpts =
+            Parquet.defaultParquetReadOptions
+                { Parquet.selectedColumns = Just projCols
+                , Parquet.selectedRows = Just winIds
+                , Parquet.widenIntegers = widen
+                }
+    Parquet.readParquetWithMetadata Nothing metadata fullOpts path
+
+-- | Scan a single Parquet file using pre-parsed footer metadata.
+executeParquetScanWithMeta ::
+    FilePath -> Parquet.FileMetadata -> Bool -> ScanConfig -> IO Stream
+executeParquetScanWithMeta path metadata widen cfg = do
+    let names = Parquet.getColumnNames (drop 1 (unField (Thrift.schema metadata)))
+        opts =
+            Parquet.defaultParquetReadOptions
+                { Parquet.selectedColumns =
+                    Just (fileOrder names (M.keys (elements (scanSchema cfg))))
+                , Parquet.predicate = scanPushdownPredicate cfg
+                , Parquet.widenIntegers = widen
+                }
+    doneRef <- newIORef False
+    return . Stream $ do
+        alreadyDone <- atomicModifyIORef' doneRef (True,)
+        if alreadyDone
+            then return Nothing
+            else Just <$> Parquet.readParquetWithMetadata Nothing metadata opts path
+
+-- | Thread-safe row-group-by-row-group streaming Parquet scan.
+executeParquetScanStreaming ::
+    FilePath -> Maybe Parquet.FileMetadata -> Bool -> ScanConfig -> IO Stream
+executeParquetScanStreaming path mMeta widen cfg = do
+    metadata <- maybe (Parquet.readMetadataFromPath path) pure mMeta
+    let names = Parquet.getColumnNames (drop 1 (unField (Thrift.schema metadata)))
+        rgRows =
+            map
+                (fromIntegral . unField . Thrift.rg_num_rows)
+                (unField (Thrift.row_groups metadata))
+        rgStarts = scanl (+) 0 rgRows
+        ranges = zip rgStarts (zipWith (+) rgStarts rgRows)
+        baseOpts =
+            Parquet.defaultParquetReadOptions
+                { Parquet.selectedColumns =
+                    Just (fileOrder names (M.keys (elements (scanSchema cfg))))
+                , Parquet.predicate = scanPushdownPredicate cfg
+                , Parquet.widenIntegers = widen
+                , Parquet.parallel = False
+                }
+    rangesRef <- newIORef ranges
+    return . Stream $
+        let nextBatch = do
+                mRange <- atomicModifyIORef' rangesRef $ \case
+                    [] -> ([], Nothing)
+                    (r : rs) -> (rs, Just r)
+                case mRange of
+                    Nothing -> return Nothing
+                    Just rng -> do
+                        df <-
+                            Parquet.readParquetWithMetadata
+                                Nothing
+                                metadata
+                                baseOpts{Parquet.rowRange = Just rng}
+                                path
+                        if Core.nRows df == 0
+                            then nextBatch
+                            else return (Just df)
+         in nextBatch
 
 -- | Read options for a CSV scan: schema gives types, source the separator.
 scanReadOptions :: Char -> ScanConfig -> ReadOptions

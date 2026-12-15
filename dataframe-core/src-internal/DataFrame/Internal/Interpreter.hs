@@ -47,6 +47,7 @@ import DataFrame.Internal.Aggregation.Kernel.Distinct (
  )
 import DataFrame.Internal.Column
 import DataFrame.Internal.Data.PackedText (packedIndexText, packedLength)
+import DataFrame.Internal.Data.PackedText.Regex (packedRegexReplace, regexValid)
 import DataFrame.Internal.DataFrame
 import DataFrame.Internal.Expression
 import qualified DataFrame.Internal.Grouping as G
@@ -351,6 +352,14 @@ builtinUnary UTextLength
     , Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
         Just $ \case
             Flat (PackedText Nothing p) -> Just (Flat (UnboxedColumn Nothing (K.packedCharCount p)))
+            _ -> Nothing
+builtinUnary (URegexReplace pat repl)
+    | Just Refl <- testEquality (typeRep @b) (typeRep @T.Text)
+    , Just Refl <- testEquality (typeRep @a) (typeRep @T.Text)
+    , regexValid pat =
+        Just $ \case
+            Flat (PackedText Nothing p) ->
+                Just (Flat (PackedText Nothing (packedRegexReplace pat repl p)))
             _ -> Nothing
 builtinUnary _ = Nothing
 
@@ -1758,10 +1767,10 @@ fusedSum df expr = case expr of
 sumInt :: Maybe (BinOpId, Int, Bool) -> VU.Vector Int -> Maybe Int
 sumInt combo v = case combo of
     Nothing -> Just (K.parSumBy id v)
-    Just (BAdd, k, _) -> Just (K.parSumBy (+ k) v)
-    Just (BMult, k, _) -> Just (K.parSumBy (* k) v)
-    Just (BSub, k, False) -> Just (K.parSumBy (subtract k) v)
-    Just (BSub, k, True) -> Just (K.parSumBy (k -) v)
+    Just (BAdd, k, _) -> Just (K.parSumBy id v + VU.length v * k)
+    Just (BMult, k, _) -> Just (K.parSumBy id v * k)
+    Just (BSub, k, False) -> Just (K.parSumBy id v - VU.length v * k)
+    Just (BSub, k, True) -> Just (VU.length v * k - K.parSumBy id v)
     _ -> Nothing
 
 sumDouble :: Maybe (BinOpId, Double, Bool) -> VU.Vector Double -> Maybe Double

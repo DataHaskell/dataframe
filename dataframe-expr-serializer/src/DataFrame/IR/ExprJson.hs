@@ -635,6 +635,11 @@ recognizeUnary ident = case ident of
                             ]
                     ]
                 )
+        URegexReplace pat repl ->
+            Right
+                ( "regexReplace"
+                , ["params" .= object ["regex" .= pat, "replacement" .= repl]]
+                )
         UListMaximumOr d ->
             Right ("listMaximumOr", ["params" .= object ["default" .= d]])
         UFromMaybe d ->
@@ -1007,6 +1012,11 @@ parseUnary o op outType argType rawArg = case op of
         fromFmt <- params .: "from" :: JSON.Parser T.Text
         toFmt <- params .: "to" :: JSON.Parser T.Text
         textUnary outType argType rawArg (F.reformatDate fromFmt toFmt)
+    "regexReplace" -> do
+        params <- o .: "params"
+        pat <- params .: "regex" :: JSON.Parser T.Text
+        repl <- params .: "replacement" :: JSON.Parser T.Text
+        textUnary outType argType rawArg (F.regexReplace pat repl)
     "positionOf" -> do
         requireTag outType "int"
         requireTag argType "text"

@@ -61,6 +61,7 @@ import DataFrame.Internal.Regex (
     regexMatchSpans,
     regexValid,
  )
+import qualified DataFrame.Internal.Regex as Regex
 import Type.Reflection (typeRep)
 import Prelude hiding (maximum, minimum)
 import Prelude as P
@@ -663,6 +664,20 @@ matchAll regex =
             (Builtin (UMatchAll regex))
             Nothing
         )
+
+-- | Replace disjoint matches using captures @\\1@–@\\9@ or @$1@–@$9@.
+regexReplace :: T.Text -> T.Text -> Expr T.Text -> Expr T.Text
+regexReplace regex repl
+    | regexValid regex =
+        liftBuiltin (URegexReplace regex repl) (Regex.regexReplace regex repl) Nothing
+    | otherwise =
+        Unary
+            ( MkPartialUnaryOp
+                (Regex.regexReplace regex repl)
+                (const Nothing)
+                (Builtin (URegexReplace regex repl))
+                Nothing
+            )
 
 parseDate ::
     (ParseTime t, Columnable t) => T.Text -> Expr T.Text -> Expr (Maybe t)

@@ -20,7 +20,7 @@ import qualified Data.Vector.Unboxed as VU
 
 import DataFrame.Internal.Aggregation.Kernel.Distinct (distinctSupported)
 import DataFrame.Internal.Aggregation.Reduction (Reduction (..))
-import DataFrame.Internal.Column.Base (Column (..))
+import DataFrame.Internal.Column.Base (Column (..), columnBitmap)
 import DataFrame.Internal.DataFrame (
     DataFrame (derivingExpressions),
     GroupedDataFrame (..),
@@ -51,6 +51,10 @@ data AggPlan
       PlanCountDistinct T.Text
     | -- | Largest (True) or smallest (False) k values over a numeric column.
       PlanTopK !Bool !Int !T.Text
+    | -- | Non-null count over any column type (PackedText, Boxed, Unboxed).
+      PlanCount !T.Text
+    | -- | Lexicographic maximum (True) or minimum (False) of clean PackedText.
+      PlanTextExtrema !Bool !T.Text
 
 -- | Plan a named output expression, or 'Nothing' if the shape is unsupported.
 planAgg :: GroupedDataFrame -> SomeExpr -> Maybe AggPlan
@@ -67,12 +71,28 @@ planAgg gdf (SomeExpr (expr :: Expr a)) = case expr of
   where
     foldPlan tag name = case tag of
         ASum -> require name (PlanScatter RSum name)
-        AMinimum -> require name (PlanScatter RMin name)
-        AMaximum -> require name (PlanScatter RMax name)
+        AMinimum ->
+            case require name (PlanScatter RMin name) of
+                Just p -> Just p
+                Nothing -> textExtremaPlan False name
+        AMaximum ->
+            case require name (PlanScatter RMax name) of
+                Just p -> Just p
+                Nothing -> textExtremaPlan True name
         _ -> Nothing
+    textExtremaPlan isMax name = do
+        outputType @T.Text
+        PackedText Nothing _ <- getColumn name (fullDataframe gdf)
+        Just (PlanTextExtrema isMax name)
     mergePlan tag name = case tag of
         AMean -> outputType @Double >> require name (PlanScatter RMean name)
-        ACount -> outputType @Int >> require name (PlanScatter RCount name)
+        ACount -> do
+            outputType @Int
+            case require name (PlanScatter RCount name) of
+                Just p -> Just p
+                Nothing -> do
+                    _ <- getColumn name (fullDataframe gdf)
+                    Just (PlanCount name)
         ACountDistinct -> do
             outputType @Int
             c <- getColumn name (fullDataframe gdf)

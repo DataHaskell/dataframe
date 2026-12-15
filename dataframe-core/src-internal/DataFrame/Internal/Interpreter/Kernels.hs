@@ -1,5 +1,6 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE GADTs #-}
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -25,20 +26,33 @@ module DataFrame.Internal.Interpreter.Kernels (
 ) where
 
 import Control.Monad.ST (runST)
-import Data.Bits ((.&.))
+import Data.Array.Byte (ByteArray (..))
+import Data.Bits (
+    complement,
+    countTrailingZeros,
+    popCount,
+    unsafeShiftL,
+    unsafeShiftR,
+    xor,
+    (.&.),
+ )
 import qualified Data.Text as T
 import qualified Data.Text.Array as A
 import Data.Text.Internal (Text (Text))
 import Data.Type.Equality (testEquality, (:~:) (Refl))
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
+import GHC.Exts (Int (I#), indexWord8ArrayAsWord64#)
+import GHC.Word (Word64 (W64#))
 import Type.Reflection (Typeable, typeRep)
 
 import DataFrame.Internal.Column.Operations (parGenerateUnboxedInline)
 import DataFrame.Internal.Control.Parallel (parChunks, parThreshold)
 import DataFrame.Internal.Data.PackedText (
     PackedOffsets (..),
+    PackedSel (..),
     PackedTextData (..),
+    offCount,
     packedLength,
     selAt,
     sliceEqBytes,
@@ -188,15 +202,37 @@ intToDouble :: VU.Vector Int -> VU.Vector Double
 intToDouble v = parGenerateUnboxedInline (VU.length v) (fromIntegral . VU.unsafeIndex v)
 {-# NOINLINE intToDouble #-}
 
+-- | Gather a dictionary-level unboxed result vector by a 'PackedSel'.
+gatherDictResult ::
+    (VU.Unbox a) => PackedSel -> a -> VU.Vector a -> VU.Vector a
+gatherDictResult sel negVal dictRes = case sel of
+    Sel32 sv ->
+        parGenerateUnboxedInline (VU.length sv) $ \i ->
+            let !r = fromIntegral (VU.unsafeIndex sv i) :: Int
+             in if r < 0 then negVal else VU.unsafeIndex dictRes r
+    Sel64 sv ->
+        parGenerateUnboxedInline (VU.length sv) $ \i ->
+            let !r = VU.unsafeIndex sv i
+             in if r < 0 then negVal else VU.unsafeIndex dictRes r
+{-# INLINE gatherDictResult #-}
+
 -- | Whether each row of a packed Text column equals a literal.
 packedEqLit :: Bool -> PackedTextData -> T.Text -> VU.Vector Bool
-packedEqLit wantEq p@(PackedTextData arr offs sel _) (Text la lo ll) =
-    -- Match the layout once so each row costs two offset reads and a compare.
-    case (sel, offs) of
-        (Nothing, Offs32 o) -> gen id (off32 o)
-        (Nothing, Offs64 o) -> gen id (VU.unsafeIndex o)
-        (Just s, Offs32 o) -> gen (selAt s) (off32 o)
-        (Just s, Offs64 o) -> gen (selAt s) (VU.unsafeIndex o)
+packedEqLit wantEq p@(PackedTextData arr offs sel _) lit@(Text la lo ll)
+    | Just s <- sel
+    , let !dictN = max 0 (offCount offs - 1)
+    , dictN > 0
+    , dictN * 2 <= packedLength p =
+        let !dictRes = packedEqLit wantEq (PackedTextData arr offs Nothing False) lit
+            !negVal = (ll == 0) == wantEq
+         in gatherDictResult s negVal dictRes
+    | otherwise =
+        -- Match the layout once for two offset reads per row.
+        case (sel, offs) of
+            (Nothing, Offs32 o) -> gen id (off32 o)
+            (Nothing, Offs64 o) -> gen id (VU.unsafeIndex o)
+            (Just s, Offs32 o) -> gen (selAt s) (off32 o)
+            (Just s, Offs64 o) -> gen (selAt s) (VU.unsafeIndex o)
   where
     off32 o i = fromIntegral (VU.unsafeIndex o i)
     -- A negative base row is the empty string.
@@ -209,10 +245,16 @@ packedEqLit wantEq p@(PackedTextData arr offs sel _) (Text la lo ll) =
     {-# INLINE gen #-}
 {-# NOINLINE packedEqLit #-}
 
--- | Whether each row of a packed Text column contains a literal substring.
+-- | Test packed rows for a literal using dictionary reuse and SWAR search.
 packedContainsLit :: PackedTextData -> T.Text -> VU.Vector Bool
-packedContainsLit p@(PackedTextData arr offs sel _) (Text la lo ll)
+packedContainsLit p@(PackedTextData arr@(ByteArray arr#) offs sel _) lit@(Text la lo ll)
     | ll == 0 = VU.replicate (packedLength p) True
+    | Just s <- sel
+    , let !dictN = max 0 (offCount offs - 1)
+    , dictN > 0
+    , dictN * 2 <= packedLength p =
+        let !dictRes = packedContainsLit (PackedTextData arr offs Nothing False) lit
+         in gatherDictResult s False dictRes
     | otherwise = case (sel, offs) of
         (Nothing, Offs32 o) -> gen id (off32 o)
         (Nothing, Offs64 o) -> gen id (VU.unsafeIndex o)
@@ -220,40 +262,106 @@ packedContainsLit p@(PackedTextData arr offs sel _) (Text la lo ll)
         (Just s, Offs64 o) -> gen (selAt s) (VU.unsafeIndex o)
   where
     off32 o i = fromIntegral (VU.unsafeIndex o i)
-    !first = A.unsafeIndex la lo
+    !first8 = A.unsafeIndex la lo
+    !last8 = A.unsafeIndex la (lo + ll - 1)
+    !loOnes = 0x0101010101010101 :: Word64
+    !hiBits = 0x8080808080808080 :: Word64
+    !mask0 = loOnes * fromIntegral first8
+    !maskLast = loOnes * fromIntegral last8
+    !midLen = ll - 2
+    !loMid = lo + 1
+
+    readW64 :: Int -> Word64
+    readW64 (I# k#) = W64# (indexWord8ArrayAsWord64# arr# k#)
+    {-# INLINE readW64 #-}
+
+    hasZeroBytes :: Word64 -> Word64
+    hasZeroBytes !x = (x - loOnes) .&. complement x .&. hiBits
+    {-# INLINE hasZeroBytes #-}
+
     gen base off =
         parGenerateUnboxedInline (packedLength p) $ \i ->
             let !r = base i
              in r >= 0 && search (off r) (off (r + 1))
     {-# INLINE gen #-}
-    -- Scan for the needle's first byte, then compare the rest.
-    search !o !end = go o
+
+    search !o !end
+        | ll == 1 = search1 o
+        | otherwise = search2 o
       where
         !lastStart = end - ll
-        go !k
+
+        -- Single-byte needle: SWAR 8 bytes per iteration.
+        search1 !k
+            | k + 8 <= end =
+                let !z = hasZeroBytes (readW64 k `xor` mask0)
+                 in z /= 0 || search1 (k + 8)
+            | otherwise = tail1 k
+        tail1 !k
+            | k >= end = False
+            | A.unsafeIndex arr k == first8 = True
+            | otherwise = tail1 (k + 1)
+
+        -- Use SWAR to find both end bytes before comparing the full needle.
+        search2 !k
+            | k + 7 <= lastStart =
+                let !z0 = hasZeroBytes (readW64 k `xor` mask0)
+                    !zL = hasZeroBytes (readW64 (k + ll - 1) `xor` maskLast)
+                    !hits = z0 .&. zL
+                 in checkHits k hits
+            | otherwise = tail2 k
+
+        checkHits !k !hits
+            | hits == 0 = search2 (k + 8)
+            | otherwise =
+                let !byteOff = countTrailingZeros hits `unsafeShiftR` 3
+                    !cand = k + byteOff
+                 in ( (midLen == 0 || sliceEqBytes arr (cand + 1) midLen la loMid midLen)
+                        || checkHits k (hits .&. (hits - 1))
+                    )
+
+        tail2 !k
             | k > lastStart = False
-            | A.unsafeIndex arr k == first && sliceEqBytes arr k ll la lo ll = True
-            | otherwise = go (k + 1)
+            | A.unsafeIndex arr k == first8
+                && A.unsafeIndex arr (k + ll - 1) == last8
+                && (midLen == 0 || sliceEqBytes arr (k + 1) midLen la loMid midLen) =
+                True
+            | otherwise = tail2 (k + 1)
 {-# NOINLINE packedContainsLit #-}
 
--- | Character count of each row of a packed Text column (UTF-8 lead bytes).
+-- | Count UTF-8 lead bytes per packed row using SWAR.
 packedCharCount :: PackedTextData -> VU.Vector Int
-packedCharCount p@(PackedTextData arr offs sel _) = case (sel, offs) of
-    (Nothing, Offs32 o) -> gen id (off32 o)
-    (Nothing, Offs64 o) -> gen id (VU.unsafeIndex o)
-    (Just s, Offs32 o) -> gen (selAt s) (off32 o)
-    (Just s, Offs64 o) -> gen (selAt s) (VU.unsafeIndex o)
+packedCharCount p@(PackedTextData arr@(ByteArray arr#) offs sel _)
+    | Just s <- sel
+    , let !dictN = max 0 (offCount offs - 1)
+    , dictN > 0
+    , dictN * 2 <= packedLength p =
+        let !dictRes = packedCharCount (PackedTextData arr offs Nothing False)
+         in gatherDictResult s 0 dictRes
+    | otherwise = case (sel, offs) of
+        (Nothing, Offs32 o) -> gen id (off32 o)
+        (Nothing, Offs64 o) -> gen id (VU.unsafeIndex o)
+        (Just s, Offs32 o) -> gen (selAt s) (off32 o)
+        (Just s, Offs64 o) -> gen (selAt s) (VU.unsafeIndex o)
   where
     off32 o i = fromIntegral (VU.unsafeIndex o i)
+    !hiBits = 0x8080808080808080 :: Word64
     gen base off =
         parGenerateUnboxedInline (packedLength p) $ \i ->
             let !r = base i
-             in if r < 0 then 0 else count (off r) (off (r + 1)) 0
+             in if r < 0 then 0 else countWord (off r) (off (r + 1)) 0
     {-# INLINE gen #-}
-    count !k !end !n
+    countWord !k !end !n
+        | k + 8 <= end =
+            let !(I# k#) = k
+                !w = W64# (indexWord8ArrayAsWord64# arr# k#)
+                !cont = (w .&. hiBits) .&. (complement w `unsafeShiftL` 1)
+             in countWord (k + 8) end (n + 8 - popCount cont)
+        | otherwise = countByte k end n
+    countByte !k !end !n
         | k >= end = n
-        | A.unsafeIndex arr k .&. 0xC0 == 0x80 = count (k + 1) end n
-        | otherwise = count (k + 1) end (n + 1)
+        | A.unsafeIndex arr k .&. 0xC0 == 0x80 = countByte (k + 1) end n
+        | otherwise = countByte (k + 1) end (n + 1)
 {-# NOINLINE packedCharCount #-}
 
 -- | @sum (map f v)@ as one parallel loop with no intermediate column.

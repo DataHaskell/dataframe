@@ -219,12 +219,16 @@ import DataFrame.Lazy as Lazy (
     scanCsv,
     scanCsvWith,
     scanParquet,
+    scanParquetStreaming,
+    scanParquetStreamingWithMetadata,
+    scanParquetWithMetadata,
     scanSeparated,
     scanSeparatedWith,
  )
 #endif
 import DataFrame.Operations.Aggregation as Aggregation (
     aggregate,
+    aggregateAll,
     distinct,
     groupBy,
  )

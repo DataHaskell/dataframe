@@ -21,6 +21,10 @@ module DataFrame.Internal.Column.Builder (
     appendText,
     appendTextSlice,
     appendTextSliceFromPtr,
+    appendPlainPageIO,
+    appendPlainNullablePageIO,
+    appendDictPageIO,
+    appendDictNullablePageIO,
     freezeTextChunk,
     concatColumns,
     mergeTextChunks,
@@ -32,11 +36,11 @@ import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
 import Control.Monad (when)
-import Control.Monad.ST (ST)
-import Data.Bits (shiftR)
+import Control.Monad.ST (RealWorld, ST, stToIO)
+import Data.Bits (shiftL, shiftR, (.|.))
 import Data.STRef
 import Data.Text.Internal (Text (..))
-import Data.Word (Word8)
+import Data.Word (Word32, Word8)
 import DataFrame.Internal.Column.Base (Column (UnboxedColumn), Columnable)
 import DataFrame.Internal.Column.Bitmap (packValidity)
 import DataFrame.Internal.Column.Merge (
@@ -44,7 +48,8 @@ import DataFrame.Internal.Column.Merge (
     concatColumns,
     mergeTextChunks,
  )
-import Foreign.Ptr (Ptr)
+import Foreign.Ptr (Ptr, plusPtr)
+import Foreign.Storable (peekByteOff)
 
 -- | Operations shared by all column builders; do not use after freezing.
 class ColumnBuilder b where
@@ -287,3 +292,201 @@ instance ColumnBuilder TextBuilder where
     freezeBuilder b = do
         chunk <- freezeTextChunk b
         pure $! mergeTextChunks [chunk]
+
+-- | Reserve capacity for @extraRows@ and @extraBytes@ in one call.
+reserveTextBatch ::
+    TextBuilder s -> Int -> Int -> ST s (Int, Int, TextArrays s)
+reserveTextBatch b !extraRows !extraBytes = do
+    n <- VUM.unsafeRead (tbCounters b) cRows
+    pos <- VUM.unsafeRead (tbCounters b) cBytes
+    arrs <- readSTRef (tbArrays b)
+    arrs' <-
+        if n + extraRows <= VUM.length (taValid arrs)
+            && pos + extraBytes <= taByteCap arrs
+            then pure arrs
+            else growText b arrs (n + extraRows) (pos + extraBytes)
+    pure (n, pos, arrs')
+{-# INLINE reserveTextBatch #-}
+
+-- | Read a little-endian 4-byte length from raw memory.
+readLE32 :: Ptr Word8 -> Int -> IO Int
+readLE32 p !off = do
+    b0 <- peekByteOff p off :: IO Word8
+    b1 <- peekByteOff p (off + 1) :: IO Word8
+    b2 <- peekByteOff p (off + 2) :: IO Word8
+    b3 <- peekByteOff p (off + 3) :: IO Word8
+    pure $!
+        fromIntegral b0
+            .|. (fromIntegral b1 `shiftL` 8)
+            .|. (fromIntegral b2 `shiftL` 16)
+            .|. (fromIntegral b3 `shiftL` 24)
+{-# INLINE readLE32 #-}
+
+-- | Bulk-append a non-null PLAIN BYTE_ARRAY page into a 'TextBuilder'.
+appendPlainPageIO :: TextBuilder RealWorld -> Int -> Ptr Word8 -> IO ()
+appendPlainPageIO b !nRows ptr
+    | nRows <= 0 = pure ()
+    | otherwise = do
+        let sumPlain !off !i !tot
+                | i >= nRows = pure tot
+                | otherwise = do
+                    !len <- readLE32 ptr off
+                    sumPlain (off + 4 + len) (i + 1) (tot + len)
+        !totalBytes <- sumPlain 0 0 0
+        (!baseRow, !basePos, arrs) <- stToIO (reserveTextBatch b nRows totalBytes)
+        anyNull <- stToIO (VUM.unsafeRead (tbCounters b) cAnyNull)
+        when (anyNull /= 0) $
+            stToIO (VUM.set (VUM.unsafeSlice baseRow nRows (taValid arrs)) 1)
+        let mBytes = taBytes arrs
+            mOffs = taOffsets arrs
+            fillPlain !srcOff !dstPos !i
+                | i >= nRows = pure dstPos
+                | otherwise = do
+                    !len <- readLE32 ptr srcOff
+                    let !endP = dstPos + len
+                    stToIO $ do
+                        when (len > 0) $
+                            A.copyFromPointer mBytes dstPos (ptr `plusPtr` (srcOff + 4)) len
+                        VUM.unsafeWrite mOffs (baseRow + i + 1) endP
+                    fillPlain (srcOff + 4 + len) endP (i + 1)
+        !endPos <- fillPlain 0 basePos 0
+        stToIO $ do
+            VUM.unsafeWrite (tbCounters b) cRows (baseRow + nRows)
+            VUM.unsafeWrite (tbCounters b) cBytes endPos
+
+-- | Append a nullable PLAIN BYTE_ARRAY page. Empty @defs@ means no nulls.
+appendPlainNullablePageIO ::
+    TextBuilder RealWorld -> Int -> Int -> VU.Vector Int -> Ptr Word8 -> IO ()
+appendPlainNullablePageIO b !maxDef !nPresent defs ptr
+    | VU.null defs = appendPlainPageIO b nPresent ptr
+    | otherwise = do
+        let !nRows = VU.length defs
+            sumPlain !off !i !tot !sawNull
+                | i >= nRows = pure (tot, sawNull)
+                | VU.unsafeIndex defs i == maxDef = do
+                    !len <- readLE32 ptr off
+                    sumPlain (off + 4 + len) (i + 1) (tot + len) sawNull
+                | otherwise = sumPlain off (i + 1) tot True
+        (!totalBytes, !pageHasNull) <- sumPlain 0 0 0 False
+        if not pageHasNull
+            then appendPlainPageIO b nRows ptr
+            else do
+                (!baseRow, !basePos, arrs) <- stToIO (reserveTextBatch b nRows totalBytes)
+                stToIO $ do
+                    anyNull <- VUM.unsafeRead (tbCounters b) cAnyNull
+                    when (anyNull == 0) $ do
+                        VUM.set (VUM.unsafeSlice 0 baseRow (taValid arrs)) 1
+                        VUM.unsafeWrite (tbCounters b) cAnyNull 1
+                let mBytes = taBytes arrs
+                    mOffs = taOffsets arrs
+                    mVal = taValid arrs
+                    fillPlain !srcOff !dstPos !i
+                        | i >= nRows = pure dstPos
+                        | VU.unsafeIndex defs i == maxDef = do
+                            !len <- readLE32 ptr srcOff
+                            let !endP = dstPos + len
+                            stToIO $ do
+                                when (len > 0) $
+                                    A.copyFromPointer mBytes dstPos (ptr `plusPtr` (srcOff + 4)) len
+                                VUM.unsafeWrite mVal (baseRow + i) 1
+                                VUM.unsafeWrite mOffs (baseRow + i + 1) endP
+                            fillPlain (srcOff + 4 + len) endP (i + 1)
+                        | otherwise = do
+                            stToIO $ do
+                                VUM.unsafeWrite mVal (baseRow + i) 0
+                                VUM.unsafeWrite mOffs (baseRow + i + 1) dstPos
+                            fillPlain srcOff dstPos (i + 1)
+                !endPos <- fillPlain 0 basePos 0
+                stToIO $ do
+                    VUM.unsafeWrite (tbCounters b) cRows (baseRow + nRows)
+                    VUM.unsafeWrite (tbCounters b) cBytes endPos
+
+-- | Bulk-append a non-null dictionary-encoded BYTE_ARRAY page in one ST pass.
+appendDictPageIO ::
+    TextBuilder RealWorld ->
+    Ptr Word8 ->
+    VU.Vector Int ->
+    VU.Vector Int ->
+    VU.Vector Word32 ->
+    IO ()
+appendDictPageIO b ptr starts lens rawIdxs
+    | nRows <= 0 = pure ()
+    | otherwise = stToIO $ do
+        (!baseRow, !basePos, arrs) <- reserveTextBatch b nRows totalBytes
+        anyNull <- VUM.unsafeRead (tbCounters b) cAnyNull
+        when (anyNull /= 0) $
+            VUM.set (VUM.unsafeSlice baseRow nRows (taValid arrs)) 1
+        let mBytes = taBytes arrs
+            mOffs = taOffsets arrs
+            fillDict !dstPos !i
+                | i >= nRows = pure dstPos
+                | otherwise = do
+                    let !d = fromIntegral (VU.unsafeIndex rawIdxs i) :: Int
+                        !len = VU.unsafeIndex lens d
+                        !endP = dstPos + len
+                    when (len > 0) $
+                        A.copyFromPointer mBytes dstPos (ptr `plusPtr` VU.unsafeIndex starts d) len
+                    VUM.unsafeWrite mOffs (baseRow + i + 1) endP
+                    fillDict endP (i + 1)
+        !endPos <- fillDict basePos 0
+        VUM.unsafeWrite (tbCounters b) cRows (baseRow + nRows)
+        VUM.unsafeWrite (tbCounters b) cBytes endPos
+  where
+    !nRows = VU.length rawIdxs
+    sumDict !i !tot
+        | i >= nRows = tot
+        | otherwise =
+            let !d = fromIntegral (VU.unsafeIndex rawIdxs i) :: Int
+             in sumDict (i + 1) (tot + VU.unsafeIndex lens d)
+    !totalBytes = sumDict 0 0
+
+-- | Append a dictionary BYTE_ARRAY page. Empty @defs@ means no nulls.
+appendDictNullablePageIO ::
+    TextBuilder RealWorld ->
+    Int ->
+    Ptr Word8 ->
+    VU.Vector Int ->
+    VU.Vector Int ->
+    VU.Vector Word32 ->
+    VU.Vector Int ->
+    IO ()
+appendDictNullablePageIO b !maxDef ptr starts lens rawIdxs defs
+    | VU.null defs = appendDictPageIO b ptr starts lens rawIdxs
+    | nRows <= 0 = pure ()
+    | not pageHasNull = appendDictPageIO b ptr starts lens rawIdxs
+    | otherwise = stToIO $ do
+        (!baseRow, !basePos, arrs) <- reserveTextBatch b nRows totalBytes
+        anyNull <- VUM.unsafeRead (tbCounters b) cAnyNull
+        when (anyNull == 0) $ do
+            VUM.set (VUM.unsafeSlice 0 baseRow (taValid arrs)) 1
+            VUM.unsafeWrite (tbCounters b) cAnyNull 1
+        let mBytes = taBytes arrs
+            mOffs = taOffsets arrs
+            mVal = taValid arrs
+            fillDict !dstPos !j !i
+                | i >= nRows = pure dstPos
+                | VU.unsafeIndex defs i == maxDef = do
+                    let !d = fromIntegral (VU.unsafeIndex rawIdxs j) :: Int
+                        !len = VU.unsafeIndex lens d
+                        !endP = dstPos + len
+                    when (len > 0) $
+                        A.copyFromPointer mBytes dstPos (ptr `plusPtr` VU.unsafeIndex starts d) len
+                    VUM.unsafeWrite mVal (baseRow + i) 1
+                    VUM.unsafeWrite mOffs (baseRow + i + 1) endP
+                    fillDict endP (j + 1) (i + 1)
+                | otherwise = do
+                    VUM.unsafeWrite mVal (baseRow + i) 0
+                    VUM.unsafeWrite mOffs (baseRow + i + 1) dstPos
+                    fillDict dstPos j (i + 1)
+        !endPos <- fillDict basePos 0 0
+        VUM.unsafeWrite (tbCounters b) cRows (baseRow + nRows)
+        VUM.unsafeWrite (tbCounters b) cBytes endPos
+  where
+    !nRows = VU.length defs
+    sumNullDict !j !i !tot !sawNull
+        | i >= nRows = (tot, sawNull)
+        | VU.unsafeIndex defs i == maxDef =
+            let !d = fromIntegral (VU.unsafeIndex rawIdxs j) :: Int
+             in sumNullDict (j + 1) (i + 1) (tot + VU.unsafeIndex lens d) sawNull
+        | otherwise = sumNullDict j (i + 1) tot True
+    (!totalBytes, !pageHasNull) = sumNullDict 0 0 0 False

@@ -1,6 +1,7 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE MonoLocalBinds #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE NumericUnderscores #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -52,6 +53,7 @@ module DataFrame.IO.Parquet (
     applyPredicate,
     applySelectedColumns,
     applyRowRange,
+    applySelectedRows,
     applySafeRead,
 
     -- * Data sources
@@ -77,9 +79,11 @@ import Data.Either (fromRight)
 import Data.Functor ((<&>))
 import Data.IORef (atomicModifyIORef', newIORef)
 import Data.Int (Int32, Int64)
+import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import qualified Data.List as L
 import qualified Data.Map as Map
-import Data.Maybe (fromJust, fromMaybe)
+import Data.Maybe (fromJust, fromMaybe, isNothing)
 import qualified Data.Text as T
 import Data.Time.Calendar (Day (ModifiedJulianDay))
 import Data.Time.Clock (UTCTime (UTCTime), picosecondsToDiffTime)
@@ -89,6 +93,7 @@ import qualified Data.Vector.Mutable as MVector
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 import DataFrame.Errors (DataFrameException (ColumnsNotFoundException))
+import DataFrame.Expression.Operators ((.&&.))
 import DataFrame.IO.Parquet.Dictionary (
     DictVals,
     dictDouble,
@@ -105,6 +110,8 @@ import DataFrame.IO.Parquet.Page (
     appendStringPageIO,
     boolDecoder,
     byteArrayDecoder,
+    decodeByteArrayChunk,
+    decodeChunkAtSortedRows,
     decodeRequiredNumericInto,
     doubleDecoder,
     fixedLenByteArrayDecoder,
@@ -159,7 +166,7 @@ import DataFrame.IO.Utils.RandomAccess (
     Range (Range),
     ReaderIO (runReaderIO),
  )
-import DataFrame.Internal.Column (Column, Columnable)
+import DataFrame.Internal.Column (Column, Columnable, TypedColumn (TColumn))
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Column.Builder (
     concatColumns,
@@ -174,7 +181,9 @@ import DataFrame.Internal.Expression (
     Expr (..),
     builtinOf,
     getColumns,
+    normalize,
  )
+import DataFrame.Internal.Interpreter (interpret)
 import qualified DataFrame.Operations.Subset as DS
 import DataFrame.Schema (
     Schema (..),
@@ -198,6 +207,8 @@ data ParquetReadOptions = ParquetReadOptions
     -- ^ Optional row filter expression applied before projection.
     , rowRange :: Maybe (Int, Int)
     -- ^ Optional row slice @(start, end)@, start-inclusive, end-exclusive.
+    , selectedRows :: Maybe (VU.Vector Int)
+    -- ^ Optional global row indices (0-based) for page skipping.
     , safeColumns :: Bool
     -- ^ Promote every column to OptionalColumn after read.
     , widenIntegers :: Bool
@@ -214,6 +225,7 @@ defaultParquetReadOptions =
         { selectedColumns = Nothing
         , predicate = Nothing
         , rowRange = Nothing
+        , selectedRows = Nothing
         , safeColumns = False
         , widenIntegers = False
         , parallel = True
@@ -249,17 +261,27 @@ readParquetWithMetadata ::
 readParquetWithMetadata extraConfig metadata opts path = do
     caps <- getNumCapabilities
     let nRowGroups = length (unField metadata.row_groups)
-    if parallel opts && extraConfig /= Just True && caps > 1 && nRowGroups > 1
-        then decodeRowGroupsParallel caps opts path metadata
-        else withFileBufferedOrSeekable extraConfig path ReadMode $ \file ->
-            runReaderIO (parseParquetWithOpts opts) file
+    case selectedRows opts of
+        Just selRows
+            | extraConfig /= Just True ->
+                decodeColumnsAtGlobalRows
+                    (if parallel opts then max 1 caps else 1)
+                    opts{selectedRows = Nothing}
+                    path
+                    metadata
+                    (planColumns opts metadata)
+                    selRows
+        _ ->
+            if parallel opts && extraConfig /= Just True && caps > 1 && nRowGroups > 1
+                then decodeRowGroupsParallel caps opts path metadata
+                else withFileBufferedOrSeekable extraConfig path ReadMode $ \file ->
+                    runReaderIO (parseParquetWithOpts opts) file
 
--- | Decode row groups in parallel, one task per (row group, column).
+-- | Decode groups in parallel, filtering on cheap columns before projection.
 decodeRowGroupsParallel ::
     Int -> ParquetReadOptions -> FilePath -> FileMetadata -> IO DataFrame
 decodeRowGroupsParallel caps opts0 path metadata = do
     let plan = planColumns opts0 metadata
-        descs = Vector.fromList (planDescs plan)
         allRowGroupRows =
             map (fromIntegral . unField . rg_num_rows) (unField metadata.row_groups)
         allOffsets = scanl (+) 0 allRowGroupRows
@@ -269,6 +291,343 @@ decodeRowGroupsParallel caps opts0 path metadata = do
             | (g, rg) <- zip [0 ..] (unField metadata.row_groups)
             , maybe True (rowGroupMayMatch metadata rg) (predicate opts0)
             ]
+    case tryPlanTwoPhase opts0 metadata plan statsGroups of
+        Just (phase1Cols, phase1Conjs, deferredCols, deferredConjs) -> do
+            phase1Df <-
+                decodeBulkGroups
+                    caps
+                    opts0{selectedColumns = Just phase1Cols, predicate = Nothing}
+                    path
+                    metadata
+                    ( planColumns
+                        opts0{selectedColumns = Just phase1Cols, predicate = Nothing}
+                        metadata
+                    )
+                    statsGroups
+            let phase1Pred = L.foldl1' (.&&.) phase1Conjs
+                keptLocalIdxs = evalMaskIndices phase1Pred phase1Df
+                totalKeptRows = fst (dataframeDimensions phase1Df)
+            if VU.null keptLocalIdxs
+                then do
+                    emptyDeferred <-
+                        decodeColumnsAtGlobalRows
+                            caps
+                            opts0
+                                { selectedColumns = Just deferredCols
+                                , predicate = Nothing
+                                , selectedRows = Nothing
+                                }
+                            path
+                            metadata
+                            ( planColumns
+                                opts0{selectedColumns = Just deferredCols, predicate = Nothing}
+                                metadata
+                            )
+                            VU.empty
+                    let phase1Empty =
+                            phase1Df
+                                { columns = DI.gatherColumnsPar VU.empty (columns phase1Df)
+                                , dataframeDimensions = (0, snd (dataframeDimensions phase1Df))
+                                }
+                    pure
+                        ( applySafeRead opts0
+                            . applySelectedColumns opts0
+                            $ combineSubFrames (planNames plan) 0 phase1Empty emptyDeferred
+                        )
+                else
+                    if VU.length keptLocalIdxs * 20 <= totalKeptRows
+                        then do
+                            let phase1Filtered =
+                                    phase1Df
+                                        { columns = DI.gatherColumnsPar keptLocalIdxs (columns phase1Df)
+                                        , dataframeDimensions =
+                                            (VU.length keptLocalIdxs, snd (dataframeDimensions phase1Df))
+                                        }
+                                globalIdxs =
+                                    mapKeptToGlobal statsGroups allRowGroupRows allOffsets keptLocalIdxs
+                            deferredDf <-
+                                decodeColumnsAtGlobalRows
+                                    caps
+                                    opts0
+                                        { selectedColumns = Just deferredCols
+                                        , predicate = Nothing
+                                        , selectedRows = Nothing
+                                        }
+                                    path
+                                    metadata
+                                    ( planColumns
+                                        opts0{selectedColumns = Just deferredCols, predicate = Nothing}
+                                        metadata
+                                    )
+                                    globalIdxs
+                            let combined =
+                                    combineSubFrames
+                                        (planNames plan)
+                                        (VU.length keptLocalIdxs)
+                                        phase1Filtered
+                                        deferredDf
+                                afterDeferred =
+                                    if null deferredConjs
+                                        then combined
+                                        else DS.filter (L.foldl1' (.&&.) deferredConjs) combined
+                            pure (applySafeRead opts0 (applySelectedColumns opts0 afterDeferred))
+                        else do
+                            -- Bulk-decode when over half the rows survive.
+                            deferredBulk <-
+                                decodeBulkGroups
+                                    caps
+                                    opts0{selectedColumns = Just deferredCols, predicate = Nothing}
+                                    path
+                                    metadata
+                                    ( planColumns
+                                        opts0{selectedColumns = Just deferredCols, predicate = Nothing}
+                                        metadata
+                                    )
+                                    statsGroups
+                            let combinedFull =
+                                    combineSubFrames (planNames plan) totalKeptRows phase1Df deferredBulk
+                                gatheredPhase1 =
+                                    combinedFull
+                                        { columns = DI.gatherColumnsPar keptLocalIdxs (columns combinedFull)
+                                        , dataframeDimensions =
+                                            (VU.length keptLocalIdxs, snd (dataframeDimensions combinedFull))
+                                        }
+                                afterDeferred =
+                                    if null deferredConjs
+                                        then gatheredPhase1
+                                        else DS.filter (L.foldl1' (.&&.) deferredConjs) gatheredPhase1
+                            pure (applySafeRead opts0 (applySelectedColumns opts0 afterDeferred))
+        Nothing ->
+            decodeBulkGroups caps opts0 path metadata plan statsGroups
+
+-- | Split cheap first-phase conjuncts from expensive deferred columns.
+tryPlanTwoPhase ::
+    ParquetReadOptions ->
+    FileMetadata ->
+    ColumnPlan ->
+    [Int] ->
+    Maybe ([T.Text], [Expr Bool], [T.Text], [Expr Bool])
+tryPlanTwoPhase opts metadata plan statsGroups
+    | not (isNothing (rowRange opts) && isNothing (selectedRows opts)) = Nothing
+    | null statsGroups = Nothing
+    | otherwise = do
+        predExpr <- predicate opts
+        let allSchemaNames = getColumnNames (drop 1 (unField metadata.schema))
+            conjs = splitConjuncts predExpr
+            chunkBytes cc = case unField (cc_meta_data cc) of
+                Just m -> fromIntegral (unField (cmd_total_compressed_size m)) :: Int
+                Nothing -> 0
+            colCostMap =
+                Map.fromList
+                    [ (nm, sum [chunkBytes (cs !! g) | g <- statsGroups])
+                    | (nm, cs) <- zip (planNames plan) (planChunks plan)
+                    ]
+            resolveName req =
+                fromMaybe req (L.find (columnMatches allSchemaNames req) (planNames plan))
+            conjCols c = L.nub (map resolveName (getColumns c))
+            conjCost c = sum [Map.findWithDefault 0 nm colCostMap | nm <- conjCols c]
+            sortedConjs = L.sortOn conjCost conjs
+        case sortedConjs of
+            [] -> Nothing
+            (firstC : restC) ->
+                let !c0Cost = conjCost firstC
+                    !budget = max (2 * 1024 * 1024) (c0Cost * 2)
+                    pickCheap !accCols !accConjs [] = (L.nub accCols, reverse accConjs, [])
+                    pickCheap !accCols !accConjs (c : cs) =
+                        let newCols = L.nub (accCols ++ conjCols c)
+                            newCost = sum [Map.findWithDefault 0 nm colCostMap | nm <- newCols]
+                         in if newCost <= budget
+                                then pickCheap newCols (c : accConjs) cs
+                                else (L.nub accCols, reverse accConjs, c : cs)
+                    (p1ColsRaw, p1Conjs, defConjs) =
+                        pickCheap (conjCols firstC) [firstC] restC
+                    -- Preserve schema order for both column subsets.
+                    p1Cols = [nm | nm <- planNames plan, nm `elem` p1ColsRaw]
+                    defCols = [nm | nm <- planNames plan, nm `notElem` p1Cols]
+                    !p1Bytes = sum [Map.findWithDefault 0 nm colCostMap | nm <- p1Cols]
+                    !defBytes = sum [Map.findWithDefault 0 nm colCostMap | nm <- defCols]
+                 in if not (null p1Cols)
+                        && not (null defCols)
+                        && defBytes > max (1024 * 1024) p1Bytes
+                        then Just (p1Cols, p1Conjs, defCols, defConjs)
+                        else Nothing
+
+splitConjuncts :: Expr Bool -> [Expr Bool]
+splitConjuncts (Binary op (l :: Expr lt) (r :: Expr rt))
+    | Just BAnd <- builtinOf (binaryId op)
+    , Just Refl <- testEquality (typeRep @lt) (typeRep @Bool)
+    , Just Refl <- testEquality (typeRep @rt) (typeRep @Bool) =
+        splitConjuncts l ++ splitConjuncts r
+splitConjuncts e = [e]
+
+evalMaskIndices :: Expr Bool -> DataFrame -> VU.Vector Int
+evalMaskIndices expr df =
+    let (TColumn col') = case interpret @Bool df (normalize expr) of
+            Left e -> throw e
+            Right c -> c
+     in case col' of
+            DI.UnboxedColumn Nothing (mask :: VU.Vector b)
+                | Just Refl <- testEquality (typeRep @b) (typeRep @Bool) -> DI.maskIndices mask
+            _ -> case DI.findIndices id col' of
+                Right ixs -> ixs
+                Left e -> throw e
+
+-- | Map offsets in concatenated @statsGroups@ to global file row indices.
+mapKeptToGlobal :: [Int] -> [Int] -> [Int] -> VU.Vector Int -> VU.Vector Int
+mapKeptToGlobal statsGroups allRgRows allOffsets localIdxs =
+    let rgLens = VU.fromList [allRgRows !! g | g <- statsGroups]
+        rgGlobalStarts = VU.fromList [allOffsets !! g | g <- statsGroups]
+        rgLocalStarts = VU.prescanl' (+) 0 rgLens
+        !nKept = VU.length rgLens
+        !n = VU.length localIdxs
+     in VU.create $ do
+            out <- VUM.unsafeNew n
+            let go !_ !i | i >= n = pure ()
+                go !rgCursor !i = do
+                    let !loc = VU.unsafeIndex localIdxs i
+                        advanceRg !r
+                            | r + 1 < nKept
+                                && loc >= VU.unsafeIndex rgLocalStarts r + VU.unsafeIndex rgLens r =
+                                advanceRg (r + 1)
+                            | otherwise = r
+                        !r' = advanceRg rgCursor
+                        !withinRg = loc - VU.unsafeIndex rgLocalStarts r'
+                    VUM.unsafeWrite out i (VU.unsafeIndex rgGlobalStarts r' + withinRg)
+                    go r' (i + 1)
+            go 0 0
+            pure out
+
+combineSubFrames :: [T.Text] -> Int -> DataFrame -> DataFrame -> DataFrame
+combineSubFrames orderedNames nRowsOut dfA dfB =
+    let lookupCol nm = case Map.lookup nm (columnIndices dfA) of
+            Just idx -> columns dfA Vector.! idx
+            Nothing -> case Map.lookup nm (columnIndices dfB) of
+                Just idx -> columns dfB Vector.! idx
+                Nothing -> error ("combineSubFrames: missing column " ++ T.unpack nm)
+        cols = map lookupCol orderedNames
+        idxs = Map.fromList (zip orderedNames [0 ..])
+     in DataFrame
+            (Vector.fromListN (length cols) cols)
+            idxs
+            (nRowsOut, length cols)
+            Map.empty
+
+-- | Decode global 0-based rows in parallel, skipping unneeded pages.
+decodeColumnsAtGlobalRows ::
+    Int ->
+    ParquetReadOptions ->
+    FilePath ->
+    FileMetadata ->
+    ColumnPlan ->
+    VU.Vector Int ->
+    IO DataFrame
+decodeColumnsAtGlobalRows caps opts path metadata plan wantedRows = do
+    let allRowGroupRows =
+            map (fromIntegral . unField . rg_num_rows) (unField metadata.row_groups)
+        allOffsets = scanl (+) 0 allRowGroupRows
+        !totalFileRows = sum allRowGroupRows
+        validWanted = VU.filter (\r -> r >= 0 && r < totalFileRows) wantedRows
+        isAsc =
+            VU.length validWanted <= 1
+                || VU.and (VU.zipWith (<) validWanted (VU.tail validWanted))
+        (sortedUnique, restorePerm)
+            | isAsc = (validWanted, Nothing)
+            | otherwise =
+                let uniqList = IS.toAscList (IS.fromList (VU.toList validWanted))
+                    uniqVec = VU.fromList uniqList
+                    posMap = IM.fromList (zip uniqList [0 ..])
+                    perm = VU.map (posMap IM.!) validWanted
+                 in (uniqVec, Just perm)
+        -- Partition sortedUnique into per-row-group local sorted slices.
+        rgSlices =
+            [ (g, rgLen, localSlice)
+            | (g, rgStart, rgLen) <- zip3 [0 ..] allOffsets allRowGroupRows
+            , let localSlice =
+                    VU.map (subtract rgStart)
+                        . VU.takeWhile (< rgStart + rgLen)
+                        . VU.dropWhile (< rgStart)
+                        $ sortedUnique
+            , not (VU.null localSlice)
+            ]
+        descs = Vector.fromList (planDescs plan)
+        nCols = Vector.length descs
+    if null rgSlices
+        then do
+            -- Produce an empty 0-row DataFrame with exact column types.
+            decodeBulkGroups
+                caps
+                opts{rowRange = Just (0, 0), predicate = Nothing, selectedRows = Nothing}
+                path
+                metadata
+                plan
+                (take 1 [0 .. length allRowGroupRows - 1])
+        else do
+            let keptGroups = [g | (g, _, _) <- rgSlices]
+                rgRowCounts = Vector.fromList [len | (_, len, _) <- rgSlices]
+                rgLocalVecs = Vector.fromList [sl | (_, _, sl) <- rgSlices]
+                chunks =
+                    Vector.fromList
+                        [Vector.fromList [cs !! g | g <- keptGroups] | cs <- planChunks plan]
+                nRg = Vector.length rgRowCounts
+                nTasks = nCols * nRg
+            results <- MVector.new nTasks
+            counter <- newIORef (0 :: Int)
+            let worker = withFileBufferedOrSeekable Nothing path ReadMode $ \file ->
+                    let loop = do
+                            t <- atomicModifyIORef' counter (\n -> (n + 1, n))
+                            when (t < nTasks) $ do
+                                let (r, c) = t `divMod` nCols
+                                    desc = descs Vector.! c
+                                    chunk = chunks Vector.! c Vector.! r
+                                    rgN = rgRowCounts Vector.! r
+                                    locRows = rgLocalVecs Vector.! r
+                                    (base, len) = chunkRange chunk
+                                bytes <- runReaderIO (readBytes (Range base len)) file
+                                let buffer = ChunkBuffer base bytes
+                                mCol <- runReaderIO (decodeChunkAtSortedRows rgN locRows desc chunk) buffer
+                                col <- case mCol of
+                                    Just sc -> pure sc
+                                    Nothing ->
+                                        DI.atIndicesStable locRows
+                                            <$> runReaderIO (parseColumnChunks rgN [chunk] desc) buffer
+                                MVector.write results (c * nRg + r) col
+                                loop
+                     in loop
+            replicateConcurrently_ (max 1 (min caps nTasks)) worker
+            rawCols <-
+                forM [0 .. nCols - 1] $ \c ->
+                    concatColumns <$> forM [0 .. nRg - 1] (\r -> MVector.read results (c * nRg + r))
+            let assembled =
+                    assembleDataFrame
+                        opts{rowRange = Nothing, predicate = Nothing, selectedRows = Nothing}
+                        (VU.length sortedUnique)
+                        metadata
+                        plan
+                        rawCols
+                reordered = case restorePerm of
+                    Nothing -> assembled
+                    Just perm ->
+                        assembled
+                            { columns = DI.gatherColumnsPar perm (columns assembled)
+                            , dataframeDimensions =
+                                (VU.length perm, snd (dataframeDimensions assembled))
+                            }
+            pure (applyReadOptions opts{selectedRows = Nothing} reordered)
+
+-- | Bulk parallel decode of a pre-selected list of row group indices.
+decodeBulkGroups ::
+    Int ->
+    ParquetReadOptions ->
+    FilePath ->
+    FileMetadata ->
+    ColumnPlan ->
+    [Int] ->
+    IO DataFrame
+decodeBulkGroups caps opts0 path metadata plan statsGroups = do
+    let descs = Vector.fromList (planDescs plan)
+        allRowGroupRows =
+            map (fromIntegral . unField . rg_num_rows) (unField metadata.row_groups)
+        allOffsets = scanl (+) 0 allRowGroupRows
         -- A row range only touches overlapping groups, then is rebased.
         (keptGroups, opts) = case rowRange opts0 of
             Nothing -> (statsGroups, opts0)
@@ -293,7 +652,10 @@ decodeRowGroupsParallel caps opts0 path metadata = do
         nRg = Vector.length rowGroupRows
         nTasks = nCols * nRg
         taskChunk t = let (r, c) = t `divMod` nCols in chunks Vector.! c Vector.! r
-    sinks <- Vector.mapM (newSink (widenIntegers opts) totalRows) descs
+    sinks <-
+        Vector.imapM
+            (\c desc -> newSink (widenIntegers opts) totalRows (chunks Vector.! c) desc)
+            descs
     results <- MVector.new nTasks
     counter <- newIORef (0 :: Int)
     -- Each worker owns a handle, so chunk reads run in parallel too.
@@ -338,10 +700,13 @@ decodeRowGroupsParallel caps opts0 path metadata = do
                             SinkFloat out -> into dictFloat plainFloat 4 out
                             SinkDouble out -> into dictDouble plainDouble 8 out
                             SinkRows -> do
+                                let rgN = rowGroupRows Vector.! r
                                 col <-
-                                    runReaderIO
-                                        (parseColumnChunks (rowGroupRows Vector.! r) [chunk] desc)
-                                        buffer
+                                    case (desc.maxRepetitionLevel, desc.colElementType) of
+                                        (0, Just (BYTE_ARRAY _)) ->
+                                            runReaderIO (decodeByteArrayChunk rgN desc chunk) buffer
+                                        _ ->
+                                            runReaderIO (parseColumnChunks rgN [chunk] desc) buffer
                                 MVector.write results (c * nRg + r) col
                         loop
              in loop
@@ -367,9 +732,24 @@ data ColumnSink
     | SinkDouble !(VUM.IOVector Double)
     | SinkRows
 
-newSink :: Bool -> Int -> ColumnDescription -> IO ColumnSink
-newSink widen totalRows description
-    | description.maxRepetitionLevel /= 0 || description.maxDefinitionLevel /= 0 =
+-- | True when every chunk reports @null_count == 0@.
+chunksHaveZeroNulls :: Vector.Vector ColumnChunk -> Bool
+chunksHaveZeroNulls ccs =
+    not (Vector.null ccs) && Vector.all chunkZeroNulls ccs
+  where
+    chunkZeroNulls cc =
+        case unField (cc_meta_data cc)
+            >>= unField . cmd_statistics
+            >>= unField . stats_null_count of
+            Just 0 -> True
+            _ -> False
+
+newSink ::
+    Bool -> Int -> Vector.Vector ColumnChunk -> ColumnDescription -> IO ColumnSink
+newSink widen totalRows colChunks description
+    | description.maxRepetitionLevel /= 0 = pure SinkRows
+    | description.maxDefinitionLevel /= 0
+        && not (description.maxDefinitionLevel == 1 && chunksHaveZeroNulls colChunks) =
         pure SinkRows
     | otherwise = case description.colElementType of
         Just (INT32 _)
@@ -697,6 +1077,10 @@ parseColumnChunks ::
     #-}
 {-# INLINEABLE parseColumnChunks #-}
 parseColumnChunks totalRows chunks description
+    | description.maxRepetitionLevel == 0
+    , Just (BYTE_ARRAY _) <- description.colElementType
+    , [singleChunk] <- chunks =
+        decodeByteArrayChunk totalRows description singleChunk
     | description.maxRepetitionLevel == 0 && description.maxDefinitionLevel == 0 =
         getNonNullableColumn totalRows description chunks
     | description.maxRepetitionLevel == 0 =
@@ -886,6 +1270,10 @@ applyRowRange :: ParquetReadOptions -> DataFrame -> DataFrame
 applyRowRange opts df =
     maybe df (`DS.range` df) (rowRange opts)
 
+applySelectedRows :: ParquetReadOptions -> DataFrame -> DataFrame
+applySelectedRows opts df =
+    maybe df (\rs -> DS.selectRows (VU.toList rs) df) (selectedRows opts)
+
 applySelectedColumns :: ParquetReadOptions -> DataFrame -> DataFrame
 applySelectedColumns opts df =
     maybe df (`DS.select` df) (selectedColumns opts)
@@ -902,6 +1290,7 @@ applySafeRead opts df
 applyReadOptions :: ParquetReadOptions -> DataFrame -> DataFrame
 applyReadOptions opts =
     applySafeRead opts
+        . applySelectedRows opts
         . applyRowRange opts
         . applySelectedColumns opts
         . applyPredicate opts

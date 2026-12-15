@@ -898,6 +898,7 @@ canReifyUnOp uid trIn trOut = case uid of
     URoundDateTime{} -> trIn == utcTimeTR && trOut == utcTimeTR
     UFormatDateTime _ -> trIn == utcTimeTR && trOut == textTR
     UPositionOf{} -> trIn == textTR && trOut == intTR
+    URegexReplace{} -> trIn == textTR && trOut == textTR
     UListSum -> isJust (listElemTR trIn >>= \e -> guard (e == trOut && hasNum e))
     UListMaximumMaybe ->
         isJust
@@ -1049,6 +1050,9 @@ reifyUnOp st trOut trIn uid x = do
         UPositionOf occ rx aft -> do
             Refl <- testEquality (typeRep @x) (typeRep @T.Text)
             pure (AnyExpr (F.positionOf occ rx aft x))
+        URegexReplace pat repl -> do
+            Refl <- testEquality (typeRep @x) (typeRep @T.Text)
+            pure (AnyExpr (F.regexReplace pat repl x))
         UListSum -> do
             elemTR <- listElemTR trIn
             ColDict (_ :: TypeRep e) <- lookupCol st elemTR

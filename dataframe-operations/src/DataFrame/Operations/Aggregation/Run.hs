@@ -45,7 +45,9 @@ import DataFrame.Internal.Aggregation.Reduction (
     Reduction (..),
     cleanDoubleVector,
  )
-import DataFrame.Internal.Column (Column (..), fromUnboxedVector)
+import DataFrame.Internal.Column (Column (..), columnBitmap, fromUnboxedVector)
+import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
+import DataFrame.Internal.Column.Operations (parGenerateUnboxedInline)
 import DataFrame.Internal.Control.Parallel (
     capabilities,
     chunksFor,
@@ -56,6 +58,13 @@ import DataFrame.Internal.Control.Parallel (
     parThreshold,
     rwhnfUnit,
     shouldParallelize,
+ )
+import DataFrame.Internal.Data.PackedText (
+    PackedSel (..),
+    PackedTextData (..),
+    packedGather,
+    packedSlice,
+    sliceCmpBytes,
  )
 import DataFrame.Internal.DataFrame (
     DataFrame (dataframeDimensions),
@@ -98,9 +107,54 @@ runPlanLookup gdf nRows gl nGroups plan = case plan of
             Nothing -> error "runPlan: countDistinctGroups rejected a planned column"
     PlanTopK largest k name ->
         runTopKPlan gdf nRows gl nGroups largest k (col name)
+    PlanCount name ->
+        runAnyCount (col name)
+    PlanTextExtrema isMax name ->
+        runTextExtrema isMax (col name)
   where
     vis = valueIndices gdf
     offs = offsets gdf
+    runAnyCount c = case columnBitmap c of
+        Nothing ->
+            fromUnboxedVector $
+                parGenerateUnboxedInline nGroups $ \g ->
+                    VU.unsafeIndex offs (g + 1) - VU.unsafeIndex offs g
+        Just bm ->
+            fromUnboxedVector @Int $
+                parGenerateUnboxedInline nGroups $ \g ->
+                    let !s = VU.unsafeIndex offs g
+                        !e = VU.unsafeIndex offs (g + 1)
+                        loop !k !acc
+                            | k >= e = acc
+                            | bitmapTestBit bm (VU.unsafeIndex vis k) = loop (k + 1) (acc + 1)
+                            | otherwise = loop (k + 1) acc
+                     in loop s (0 :: Int)
+    runTextExtrema !isMax c = case c of
+        PackedText Nothing p ->
+            let better :: Int -> Int -> Bool
+                better = case ptSel p of
+                    Just (Sel32 sv) -> \cand best ->
+                        let !ca = VU.unsafeIndex sv cand
+                            !cb = VU.unsafeIndex sv best
+                         in ca /= cb && cmpSlices p isMax cand best
+                    _ -> cmpSlices p isMax
+                !bestRows =
+                    parGenerateUnboxedInline nGroups $ \g ->
+                        let !s = VU.unsafeIndex offs g
+                            !e = VU.unsafeIndex offs (g + 1)
+                            loop !bestR !k
+                                | k >= e = bestR
+                                | otherwise =
+                                    let !candR = VU.unsafeIndex vis k
+                                     in loop (if better candR bestR then candR else bestR) (k + 1)
+                         in loop (VU.unsafeIndex vis s) (s + 1)
+             in PackedText Nothing (packedGather bestRows p)
+        _ -> error "runPlan: PlanTextExtrema expected clean PackedText"
+    cmpSlices p !isMax !i !j =
+        let (ai, !oi, !li) = packedSlice p i
+            (aj, !oj, !lj) = packedSlice p j
+            !ord = sliceCmpBytes ai oi li aj oj lj
+         in if isMax then ord == GT else ord == LT
     scatterColumn red name =
         let c = col name
             dense
