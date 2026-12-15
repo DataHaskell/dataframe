@@ -1,31 +1,52 @@
 dataframe
 =========
 
-A practical DataFrame library for Haskell, focused on type-safe data wrangling and analysis.
+A practical, modern DataFrame library for Haskell.
 
-**dataframe** lets you load tabular data and transform it with a functional, composable API. It leans on Haskell’s type system to help you catch common mistakes early (like mixing types or referencing missing columns), while still aiming to stay pleasant to use for everyday analysis.
+The API allows you to move between two axes that other dataframe implementations don't let you:
+
+* dynamic, notebook-friendly ergonomics and statically-typed compile-safety for workflows.
+* an eager API and deferred query optimization for larger than memory datasets.
+
+``dataframe`` gives lets you do this with a cohesive API backed by an Arrow-compatible columnar engine benchmarked 
+against mainstream engines on the `DuckDB Database-like Ops Benchmark <https://duckdblabs.github.io/db-benchmark/>`_.
 
 *******************************
 Why use this DataFrame library?
 *******************************
 
-**Type Safety Meets Data Analysis**
+There are many dataframe implementations to choose from. In fact, the popular ones (like Polars and DuckDB) are typically the most
+obvious choice. But ``dataframe`` brings some unique benefits for to your data pipeline that are inaccessible to
+most other languages and ecosystems.
 
-* **Catch bugs before runtime**: Statically typed expressions makes code easier to reason about and catches many bugs at compile time—before your code ever runs.
+* **Flexible enough to transition from exploration to production** The code you write can transition from scratch code to production code with compile time guarantees fairly easily.
+* **Catch bugs before runtime**: if you use typed dataframes then if it compiles then it likely won't crash. You get schema tracking and provenance from the compile without bolting on validation tools.
 * **Expressive and composable**: Encourages concise, declarative, and composable data pipelines that read like the logic you're thinking.
-
-**Designed for Productivity**
-
-* **Interactive-first design**: Expressive syntax, helpful error messages, and sensible defaults make safe exploration a joy.
+* **Interactive-first design**: Familiar syntax, helpful error messages, and sensible defaults make safe exploration enjoyable (not usually the case with Haskell libraries).
 * **Works everywhere**: Works seamlessly in both command-line and notebook environments—great for exploration and scripting alike.
-* **Familiar operations**: If you've used pandas, dplyr, or polars, you'll feel right at home.
 
-****************
-Who is this for?
-****************
+Example using typed, pipeline-style dataframe:
 
-* **Data scientists and analysts** who want type safety with minimal cognitive/code overhead.
-* **Haskell developers** building data/machine learning pipelines or analytics applications
+.. code-block:: haskell
+
+   -- cabal: build-depends: dataframe == 3.10.0.0, text
+   {-# LANGUAGE DataKinds #-}
+   {-# LANGUAGE OverloadedStrings #-}
+
+   import qualified DataFrame.Typed as DT
+   import Data.Text (Text)
+   import Data.Function
+
+   type IrisSchema = '[ '("sepal.width", Double)
+                      , '("sepal.length", Double)
+                      , '("petal.width", Double)
+                      , '("petal.length", Double)
+                      , '("variety", Text)]
+
+   df <- DT.readParquet @IrisSchema "./examples/data/iris.parquet"
+   df & DT.derive @"petal.area" (DT.col @"petal.width" * DT.col @"petal.length")
+      & DT.derive @"sepal.area" (DT.col @"sepal.width" * DT.col @"sepal.length")
+      & DT.select @'["petal.area", "sepal.area", "variety"]
 
 Tutorials
 ---------
