@@ -34,7 +34,7 @@ import Data.Bits (shiftR, (.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BSU
 import Data.Int (Int32, Int64)
-import Data.Maybe (fromJust, fromMaybe)
+import Data.Maybe (fromJust, fromMaybe, isNothing)
 import qualified Data.Text as T
 import qualified Data.Text.Array as TA
 import Data.Text.Encoding (decodeUtf8Lenient)
