@@ -28,11 +28,6 @@ common warnings
         -Wunused-local-binds
         -Wunused-packages
 
-flag stress-tests
-    description:        Build and run the opt-in 10 GiB Parquet roundtrip stress test.
-    default:            False
-    manual:             True
-
 library
     import:             warnings
     exposed-modules:
@@ -108,7 +103,6 @@ executable dataframe-parquet-10gb-stress
                         time >= 1.12 && < 2,
                         vector >= 0.13 && < 0.15
     default-language:   Haskell2010
-    -- ghc-options:        -O2 -threaded -rtsopts -with-rtsopts=-N
 
 benchmark dataframe-parquet-writer-10gb
     import:             warnings
@@ -128,4 +122,3 @@ benchmark dataframe-parquet-writer-10gb
                         time >= 1.12 && < 2,
                         vector >= 0.13 && < 0.15
     default-language:   Haskell2010
-    ghc-options:        -O2 -threaded -rtsopts -with-rtsopts=-N

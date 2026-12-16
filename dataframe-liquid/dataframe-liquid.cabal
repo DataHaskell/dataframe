@@ -1,0 +1,74 @@
+cabal-version:      3.4
+name:               dataframe-liquid
+version:            0.1.0.0
+synopsis:           Refined typed dataframes: runtime boundary checks + Liquid Haskell.
+description:
+    Prototype. 'DataFrame.Liquid.Refine' validates a typed dataframe
+    against per-column refinements at the boundary ('freezeRefined').
+    The accounts example shows how Liquid Haskell then verifies, at
+    compile time, that every calculation on refined columns preserves
+    the refinements.
+
+    The library builds on every supported GHC. Liquid Haskell
+    verification is opt-in via the @verify@ flag and requires GHC 9.12.2
+    and the @z3@ SMT solver; see @cabal.project.liquid@.
+license:            MIT
+license-file:       LICENSE
+author:             Michael Chavinda
+maintainer:         mschavinda@gmail.com
+category:           Data
+build-type:         Simple
+extra-doc-files:    README.md
+extra-source-files: data/*.csv
+tested-with:        GHC ==9.12.2
+
+flag verify
+    description: Run the Liquid Haskell plugin over the example (needs GHC 9.12.2 + z3).
+    default:     False
+    manual:      True
+
+flag overdraft
+    description: Include example code that Liquid Haskell must reject.
+    default:     False
+    manual:      True
+
+flag overdraft-raw
+    description: Include raw TExpr arithmetic that Liquid Haskell must reject.
+    default:     False
+    manual:      True
+
+common shared
+    default-language: Haskell2010
+    ghc-options:      -Wall
+
+common liquid
+    if flag(verify)
+        build-depends: liquidhaskell >= 0.9.12 && < 0.10
+        ghc-options:   -fplugin=LiquidHaskell -fplugin-opt=LiquidHaskell:--no-annotations
+
+-- Runtime boundary checks. No Liquid Haskell dependency.
+library
+    import:          shared
+    hs-source-dirs:  src
+    exposed-modules: DataFrame.Liquid.Refine
+    build-depends:   base >= 4.17 && < 5,
+                     text >= 2.0 && < 3,
+                     vector >= 0.13 && < 0.15,
+                     dataframe-core >= 2.8 && < 2.9
+
+-- The example: one self-contained, didactic file.
+executable liquid-accounts
+    import:          shared, liquid
+    hs-source-dirs:  app
+    main-is:         Main.hs
+    build-depends:   base,
+                     text,
+                     dataframe-core,
+                     dataframe-operations >= 2.8 && < 2.9,
+                     dataframe-csv >= 2.3 && < 2.4,
+                     dataframe-liquid
+    -- Switch on code that Liquid Haskell must reject (see Step 6 of Main.hs).
+    if flag(overdraft)
+        cpp-options: -DOVERDRAFT
+    if flag(overdraft-raw)
+        cpp-options: -DOVERDRAFT_RAW

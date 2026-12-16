@@ -45,6 +45,7 @@ ALL_PKGS=(
   dataframe-persistent
   dataframe
   dataframe-arrow
+  dataframe-liquid
 )
 
 # cabal target + .cabal file path for a package name.

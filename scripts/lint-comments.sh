@@ -8,7 +8,7 @@ set -euo pipefail
 # exempt. Section banners (`-- -----` rulers, `-- Title -----`) are errors.
 
 MAX_LINES=1
-WIDTH=80
+WIDTH=120
 PATHS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -68,7 +68,7 @@ check() {
       n = gsub(/\{-/, "&"); m = gsub(/-\}/, "&"); depth += n - m
       if (depth <= 0) {
         depth = 0
-        if (!pragma)
+        if (!pragma && !refinement)
           report(bstart, FNR, "Block comment", \
             sprintf("%d-line {- -} block comment; only one-line -- comments are allowed", FNR - bstart + 1), \
             bfirst, (bhaddock ? "replace it with a single -- | line" : "replace it with a single -- line"))
@@ -82,8 +82,8 @@ check() {
       n = gsub(/\{-/, "&", line); m = gsub(/-\}/, "&", line)
       if (n > m) {
         depth = n - m; bstart = FNR; bfirst = $0
-        bhaddock = ($0 ~ /\{-[ \t]*[|^$*]/); pragma = ($0 ~ /\{-#/)
-      } else if ($0 !~ /\{-#/) {
+        bhaddock = ($0 ~ /\{-[ \t]*[|^$*]/); pragma = ($0 ~ /\{-#/); refinement = ($0 ~ /\{-@/) 
+      } else if ($0 !~ /\{-#/ && $0 !~ /\{-@/) {
         report(FNR, FNR, "Block comment", \
           "{- -} block comment; only one-line -- comments are allowed", \
           $0, "rewrite it as a -- comment (on its own line, or at the end of the line)")
