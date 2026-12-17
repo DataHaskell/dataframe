@@ -1,12 +1,19 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TypeApplications #-}
 
 module IO.JSON where
 
+import Data.Bifunctor (first)
 import qualified Data.ByteString.Lazy.Char8 as LBSC
-import DataFrame.IO.JSON (readJSONEither)
+import Data.List (isInfixOf)
+import qualified Data.Vector as V
+import DataFrame.IO.JSON (readJSON, readJSONEither)
 import qualified DataFrame.Internal.Column as DI
 import qualified DataFrame.Internal.DataFrame as DI
+import qualified DataFrame.JSON as J
 import qualified DataFrame.Operations.Core as D
+import System.IO.Error (tryIOError)
+import System.IO.Temp (withSystemTempDirectory)
 import Test.HUnit (
     Test (TestCase, TestLabel),
     assertBool,
@@ -99,9 +106,90 @@ jsonInvalidJSON =
             Right _ -> assertFailure "Expected Left for invalid JSON"
         )
 
+jsonLines :: Test
+jsonLines = TestCase $ withSystemTempDirectory "json" $ \dir -> do
+    let path = dir ++ "/rows.jsonl"
+    LBSC.writeFile path "{\"a\":1}\r\n\n{\"a\":2,\"b\":true}"
+    df <- readJSON path
+    assertEqual "JSON Lines dimensions" (2, 2) (D.nRows df, D.nColumns df)
+
+    LBSC.writeFile path " [\n{\"a\":1}\n]"
+    array <- readJSON path
+    assertEqual "Array with a .jsonl extension" 1 (D.nRows array)
+
+    LBSC.writeFile path "{\"a\":1}\n\n{"
+    result <- tryIOError (readJSON path)
+    case result of
+        Left err -> assertBool (show err) ("line 3" `isInfixOf` show err)
+        Right _ -> assertFailure "Accepted malformed JSON Lines"
+
+jsonSparse :: Test
+jsonSparse = TestCase $
+    case readJSONEither "[{}, {\"x\":null}, {\"x\":2,\"y\":null}, {\"x\":3.5}]" of
+        Left err -> assertFailure err
+        Right df -> do
+            let xs = first show . DI.toVector @(Maybe Double) @V.Vector <$> DI.getColumn "x" df
+                ys = first show . DI.toVector @(Maybe J.Value) @V.Vector <$> DI.getColumn "y" df
+            assertEqual
+                "Absent and null cells stay aligned"
+                (Just (Right (V.fromList [Nothing, Nothing, Just 2, Just 3.5])))
+                xs
+            assertEqual "All-null field survives" (Just (Right (V.replicate 4 Nothing))) ys
+
+jsonNested :: Test
+jsonNested = TestCase $ do
+    let input = "[{\"a\":{\"b\":[null,{\"c\":true}]},\"a.b\":0},{\"a\":{}},{},{\"a\":false}]"
+    case readJSONEither input of
+        Left err -> assertFailure err
+        Right df -> do
+            assertEqual "Literal dotted key is separate" 2 (D.nColumns df)
+            case DI.toVector @(Maybe J.Value) @V.Vector <$> DI.getColumn "a" df of
+                Just (Right xs) ->
+                    assertEqual
+                        "Nested and mixed values survive"
+                        [Just "{\"b\":[null,{\"c\":true}]}", Just "{}", Nothing, Just "false"]
+                        (map (fmap J.encode) (V.toList xs))
+                _ -> assertFailure "Missing mixed column"
+
+jsonArrays :: Test
+jsonArrays = TestCase $
+    case readJSONEither "[{\"a\":[]},{\"a\":null},{},{\"a\":[{},[null]]}]" of
+        Left err -> assertFailure err
+        Right df -> case DI.toVector @(Maybe J.Array) @V.Vector <$> DI.getColumn "a" df of
+            Just (Right xs) ->
+                assertEqual
+                    "Empty arrays differ from missing cells"
+                    [Just "[]", Nothing, Nothing, Just "[{},[null]]"]
+                    (map (fmap (J.encode . J.Array)) (V.toList xs))
+            _ -> assertFailure "Missing array column"
+
+jsonLargeInteger :: Test
+jsonLargeInteger = TestCase $
+    case readJSONEither "[{\"id\":1},{\"id\":9007199254740993}]" of
+        Left err -> assertFailure err
+        Right df -> case DI.toVector @J.Value @V.Vector <$> DI.getColumn "id" df of
+            Just (Right xs) -> assertEqual "No rounding" "9007199254740993" (J.encode (V.last xs))
+            _ -> assertFailure "Lost exact integer column"
+
+jsonEmptyObjects :: Test
+jsonEmptyObjects = TestCase $
+    case readJSONEither "[{},{}]" of
+        Left err -> assertFailure err
+        Right df ->
+            assertEqual
+                "Empty objects preserve row count"
+                (2, 0)
+                (D.nRows df, D.nColumns df)
+
 tests :: [Test]
 tests =
     [ TestLabel "jsonHappyPath" jsonHappyPath
+    , TestLabel "jsonSparse" jsonSparse
+    , TestLabel "jsonArrays" jsonArrays
+    , TestLabel "jsonNested" jsonNested
+    , TestLabel "jsonLargeInteger" jsonLargeInteger
+    , TestLabel "jsonEmptyObjects" jsonEmptyObjects
+    , TestLabel "jsonLines" jsonLines
     , TestLabel "jsonBoolColumn" jsonBoolColumn
     , TestLabel "jsonMissingKeyBecomesOptional" jsonMissingKeyBecomesOptional
     , TestLabel "jsonMixedTypeColumn" jsonMixedTypeColumn
