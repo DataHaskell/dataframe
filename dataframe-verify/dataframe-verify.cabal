@@ -1,0 +1,73 @@
+cabal-version:      3.4
+name:               dataframe-verify
+version:            0.1.0.0
+synopsis:           Compile-time refinement verification for TypedDataFrame via GHC plugin + Z3.
+description:
+    Prototype GHC Core plugin and @[schema| ... |]@ quasiquoter for
+    'TypedDataFrame'. Schemas declare per-column and cross-column invariants
+    once: 'freeze' checks them at ingestion time, and the GHC plugin
+    symbolically executes 'TypedDataFrame' pipelines ('filter', 'derive',
+    'replaceColumn', 'ifThenElse', 'select', 'exclude', etc.) and discharges
+    the proof obligations with Z3—preserving unboxed storage and full query
+    planning.
+license:            MIT
+license-file:       LICENSE
+author:             Michael Chavinda
+maintainer:         mschavinda@gmail.com
+category:           Data
+build-type:         Simple
+extra-doc-files:    README.md
+extra-source-files: data/*.csv
+
+flag broken
+    description: Build the negative example (deliberate bugs that Z3 must reject).
+    default:     False
+    manual:      True
+
+common shared
+    default-language: Haskell2010
+    ghc-options:      -Wall
+
+library
+    import:          shared
+    hs-source-dirs:  src
+    exposed-modules: DataFrame.Verify
+                     DataFrame.Verify.AST
+                     DataFrame.Verify.Schema
+                     DataFrame.Verify.SMT
+                     DataFrame.Verify.Plugin
+    build-depends:   base >= 4.17 && < 5,
+                     bytestring >= 0.11 && < 0.14,
+                     containers >= 0.6 && < 0.10,
+                     dataframe-core >= 2.8 && < 2.9,
+                     dataframe-operations >= 2.8 && < 2.9,
+                     ghc >= 9.6 && < 9.15,
+                     process >= 1.6 && < 1.7,
+                     template-haskell >= 2.19 && < 2.24,
+                     text >= 2.0 && < 3,
+                     vector >= 0.13 && < 0.15
+
+executable verify-examples
+    import:          shared
+    hs-source-dirs:  examples
+    main-is:         Main.hs
+    ghc-options:     -fplugin=DataFrame.Verify
+    build-depends:   base,
+                     dataframe-core,
+                     dataframe-operations,
+                     dataframe-csv >= 2.3 && < 2.4,
+                     dataframe-verify,
+                     text
+
+library broken-examples
+    import:          shared
+    hs-source-dirs:  negative
+    exposed-modules: BrokenPipelines
+    ghc-options:     -fplugin=DataFrame.Verify
+    build-depends:   base,
+                     dataframe-core,
+                     dataframe-operations,
+                     dataframe-verify,
+                     text
+    if !flag(broken)
+        buildable: False

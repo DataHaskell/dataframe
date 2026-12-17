@@ -1,0 +1,5 @@
+applicant_id,age,years_employed,annual_income,monthly_debt,loan_amount
+APP-9001,35,10,96000.0,2400.0,280000.0
+APP-9002,24,3,48000.0,1200.0,120000.0
+APP-9003,20,1,30000.0,1500.0,90000.0
+APP-9004,48,20,120000.0,5500.0,400000.0

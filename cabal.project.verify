@@ -1,0 +1,14 @@
+-- Build and run the Z3 verification plugin prototype:
+--
+--   cabal run --project-file=cabal.project.verify verify-examples
+--
+-- Check that deliberate domain bugs fail to compile with Z3 counterexamples:
+--
+--   cabal build --project-file=cabal.project.verify -f broken dataframe-verify:lib:broken-examples
+
+packages:
+    dataframe-core
+    dataframe-parsing
+    dataframe-operations
+    dataframe-csv
+    dataframe-verify
