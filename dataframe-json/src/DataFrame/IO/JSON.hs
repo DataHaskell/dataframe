@@ -17,6 +17,7 @@ import Data.Text (Text)
 import qualified Data.Vector as V
 import DataFrame.JSON
 
+import Control.Monad
 import qualified DataFrame.Internal.Column as D
 import qualified DataFrame.Internal.DataFrame as D
 import DataFrame.Internal.Row (fromAny)
@@ -83,7 +84,7 @@ buildColumn rows name =
         Just (Just (Array _)) -> convert (fromAny @Array)
         _ -> generic
   where
-    values = V.map (M.lookup name Control.Monad.>=> nonNull) rows
+    values = V.map (M.lookup name >=> nonNull) rows
     nonNull Null = Nothing
     nonNull value = Just value
     generic = D.fromVector values
