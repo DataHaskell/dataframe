@@ -1,9 +1,9 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE NumericUnderscores #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | Contract-oriented Arrange-Act-Assert tests for DataFrame.IO.Arrow.
 module Main (main) where
 
 import Control.Concurrent (
@@ -16,10 +16,18 @@ import Control.Concurrent (
  )
 import Control.Exception (ErrorCall (..), throwIO, try)
 import Control.Monad (forM_, replicateM, when)
+import qualified Data.Bits as Bits
+import qualified Data.ByteString as BS
 import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.Int (Int64)
+import qualified Data.Map.Strict as M
 import qualified Data.Text as T
+import Data.Time.Calendar (Day, fromGregorian)
+import Data.Time.Clock (DiffTime, UTCTime (UTCTime), picosecondsToDiffTime)
+import Data.Time.LocalTime (TimeOfDay (TimeOfDay))
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
+import Data.Word (Word16, Word32, Word64, Word8)
 import DataFrame.Core ((=:))
 import qualified DataFrame.Core as DF
 import DataFrame.IO.Arrow
@@ -27,6 +35,7 @@ import DataFrame.IO.Arrow.Internal
 import qualified DataFrame.Internal.Column as DI
 import qualified DataFrame.Internal.Data.PackedText as PT
 import qualified DataFrame.Internal.DataFrame as DFI
+import qualified DataFrame.Internal.Row as Row
 import Fixture
 import Foreign (
     FunPtr,
@@ -379,10 +388,13 @@ malformedInputContracts =
         , ("negative parent offset", (mockBatch 2 [okCol]){mbParentOff = -1})
         , ("array.n_children too small", (mockBatch 2 [okCol]){mbArrayNCols = Just 0})
         , ("null child format", mockBatch 2 [(malformedCol "c" "l"){cmFormat = Nothing}])
-        , ("dictionary child", mockBatch 2 [(malformedCol "c" "i"){cmHasDict = True}])
         ,
-            ( "unsupported bool format on col 2"
-            , mockBatch 2 [okCol, malformedCol "flag" "b"]
+            ( "dictionary child with null dict format"
+            , mockBatch 2 [(malformedCol "c" "i"){cmHasDict = True}]
+            )
+        ,
+            ( "unsupported unknown format on col 2"
+            , mockBatch 2 [okCol, malformedCol "flag" "xyz"]
             )
         , ("negative child length", mockBatch 2 [(malformedCol "c" "l"){cmLength = -1}])
         , ("negative child offset", mockBatch 2 [(malformedCol "c" "l"){cmOffset = -2}])
@@ -699,7 +711,7 @@ concatContracts =
                                | k <- [0 .. len - 1]
                                ]
                         ]
-                sizes = [50000, 60003, 45005, 55001, 40007]
+                sizes = [50_000, 60_003, 45_005, 55_001, 40_007]
                 starts = init (scanl (+) 0 sizes)
                 total = sum sizes
                 chunks = zipWith mkChunk starts sizes
@@ -791,6 +803,479 @@ propMixedNullabilityEquivalence =
                             && (concatBatches batches == ref)
                             && (mconcat batches == ref)
 
+-- * 7. Full Arrow C Data Interface Format Coverage
+
+leBytes32 :: Int32 -> [Word8]
+leBytes32 x =
+    let w = fromIntegral x :: Word32
+     in [fromIntegral (w `Bits.shiftR` (8 * k) Bits..&. 0xFF) | k <- [0 .. 3]]
+
+leBytes64 :: Int64 -> [Word8]
+leBytes64 x =
+    let w = fromIntegral x :: Word64
+     in [fromIntegral (w `Bits.shiftR` (8 * k) Bits..&. 0xFF) | k <- [0 .. 7]]
+
+leBytesInt :: Int -> Integer -> [Word8]
+leBytesInt nBytes val =
+    [ fromIntegral ((val `Bits.shiftR` (8 * k)) Bits..&. 0xFF)
+    | k <- [0 .. nBytes - 1]
+    ]
+
+allFormatsContracts :: [Test]
+allFormatsContracts =
+    [ leakFreeTest "imports null, bool, signed/unsigned ints, and float16" $ do
+        let valid = [True, False, True, True]
+            f16s = [0x3C00, 0xC100, 0x0000, 0x0001] :: [Word16]
+            spec =
+                mockBatch
+                    4
+                    [ ColNull "n" 4
+                    , ColBool "b" [True, False, True, False] (Just valid)
+                    , ColInt8 "i8" [-128, 0, 42, 127] Nothing
+                    , ColInt16 "i16" [-32_000, 0, 1234, 32_000] Nothing
+                    , ColWord8 "u8" [0, 1, 200, 255] (Just valid)
+                    , ColWord16 "u16" [0, 100, 50_000, 65_535] Nothing
+                    , ColWord32 "u32" [0, 1000, 3_000_000_000, maxBound] Nothing
+                    , ColWord64 "u64" [0, 42, maxBound - 1, maxBound] Nothing
+                    , ColFloat16 "f16" f16s Nothing
+                    ]
+        withMockBatch spec $ \rc s a -> do
+            df <- fromArrowBatch s a
+            assertReleasedOnce rc
+            assertEqual
+                "null col"
+                (DF.fromColumns ["n" =: ([Nothing, Nothing, Nothing, Nothing] :: [Maybe ()])])
+                (DF.fromColumns [("n", DFI.unsafeGetColumn "n" df)])
+            let expected =
+                    DF.fromColumns
+                        [ "b" =: ([Just True, Nothing, Just True, Just False] :: [Maybe Bool])
+                        , "i8" =: ([-128, 0, 42, 127] :: [Int])
+                        , "i16" =: ([-32_000, 0, 1234, 32_000] :: [Int])
+                        , "u8" =: ([Just 0, Nothing, Just 200, Just 255] :: [Maybe Word8])
+                        , "u16" =: ([0, 100, 50_000, 65_535] :: [Word16])
+                        , "u32" =: ([0, 1000, 3_000_000_000, maxBound] :: [Word32])
+                        , "u64" =: ([0, 42, maxBound - 1, maxBound] :: [Word64])
+                        , "f16" =: ([1.0, -2.5, 0.0, 2.0 ** (-24)] :: [Double])
+                        ]
+            forM_ ["b", "i8", "i16", "u8", "u16", "u32", "u64", "f16"] $ \cname ->
+                assertEqual
+                    ("column " ++ T.unpack cname)
+                    (DFI.unsafeGetColumn cname expected)
+                    (DFI.unsafeGetColumn cname df)
+    , leakFreeTest
+        "imports decimal32, decimal64, decimal128, decimal256, and negative scale"
+        $ do
+            let d32Bytes = concatMap leBytes32 [12_345, -500]
+                d64Bytes = concatMap leBytes64 [123_456_789, -420_000]
+                d128Bytes = concatMap (leBytesInt 16) [12_345, -67_890]
+                d256Bytes = concatMap (leBytesInt 32) [1_000_500, -2500]
+                dNegScaleBytes = concatMap (leBytesInt 16) [12, -3]
+                spec =
+                    mockBatch
+                        2
+                        [ ColRawPrim "d32" "d:9,2,32" 2 d32Bytes Nothing
+                        , ColRawPrim "d64" "d:18,4,64" 2 d64Bytes Nothing
+                        , ColRawPrim "d128" "d:38,2" 2 d128Bytes Nothing
+                        , ColRawPrim "d256" "d:76,3,256" 2 d256Bytes Nothing
+                        , ColRawPrim "dneg" "d:10,-2" 2 dNegScaleBytes Nothing
+                        ]
+            withMockBatch spec $ \rc s a -> do
+                df <- fromArrowBatch s a
+                assertReleasedOnce rc
+                let expected =
+                        DF.fromColumns
+                            [ "d32" =: ([123.45, -5.0] :: [Double])
+                            , "d64" =: ([12_345.678_9, -42.0] :: [Double])
+                            , "d128" =: ([123.45, -678.90] :: [Double])
+                            , "d256" =: ([1000.5, -2.5] :: [Double])
+                            , "dneg" =: ([1200.0, -300.0] :: [Double])
+                            ]
+                assertEqual "decimal columns" expected df
+    , leakFreeTest
+        "imports utf8 view, binary, large binary, binary view, and fixed binary"
+        $ do
+            let valid = [True, False, True, True]
+                strs = ["short", "ignored_null", "this string is longer than twelve bytes!", ""]
+                bins = [BS.pack [1, 2, 3], BS.empty, BS.pack [0 .. 19], BS.pack [255]]
+                fixed =
+                    [ BS.pack [1, 2, 3, 4]
+                    , BS.pack [0, 0, 0, 0]
+                    , BS.pack [5, 6, 7, 8]
+                    , BS.pack [9, 10, 11, 12]
+                    ]
+                spec =
+                    mockBatch
+                        4
+                        [ ColUtf8View "vu" strs (Just valid)
+                        , ColBinary "z" bins (Just valid)
+                        , ColLBinary "Z" bins Nothing
+                        , ColBinaryView "vz" bins (Just valid)
+                        , ColFixedBinary "w4" 4 fixed (Just valid)
+                        ]
+            withMockBatch spec $ \rc s a -> do
+                df <- fromArrowBatch s a
+                assertReleasedOnce rc
+                let expected =
+                        DF.fromColumns
+                            [ "vu"
+                                =: ( [ Just "short"
+                                     , Nothing
+                                     , Just "this string is longer than twelve bytes!"
+                                     , Just ""
+                                     ] ::
+                                        [Maybe T.Text]
+                                   )
+                            , "z"
+                                =: ( [ Just (BS.pack [1, 2, 3])
+                                     , Nothing
+                                     , Just (BS.pack [0 .. 19])
+                                     , Just (BS.pack [255])
+                                     ] ::
+                                        [Maybe BS.ByteString]
+                                   )
+                            , "Z" =: bins
+                            , "vz"
+                                =: ( [ Just (BS.pack [1, 2, 3])
+                                     , Nothing
+                                     , Just (BS.pack [0 .. 19])
+                                     , Just (BS.pack [255])
+                                     ] ::
+                                        [Maybe BS.ByteString]
+                                   )
+                            , "w4"
+                                =: ( [ Just (BS.pack [1, 2, 3, 4])
+                                     , Nothing
+                                     , Just (BS.pack [5, 6, 7, 8])
+                                     , Just (BS.pack [9, 10, 11, 12])
+                                     ] ::
+                                        [Maybe BS.ByteString]
+                                   )
+                            ]
+                assertEqual "string/binary variants" expected df
+    , leakFreeTest
+        "imports dates, times, timestamps (including tsu:), durations, and intervals"
+        $ do
+            let valid = [True, False, True]
+                -- Days: 1970-01-01 (0), null, 1969-12-31 (-1)
+                d32Bytes = concatMap leBytes32 [0, 0, -1]
+                d64Bytes = concatMap leBytes64 [0, 0, 86_400_000]
+                -- Times: 01:02:03
+                ttsBytes = concatMap leBytes32 [3723, 0, 0]
+                ttmBytes = concatMap leBytes32 [3_723_500, 0, 0]
+                ttuBytes = concatMap leBytes64 [3_723_000_500, 0, 0]
+                ttnBytes = concatMap leBytes64 [3_723_000_000_500, 0, 0]
+                -- Timestamps: 1970-01-01T00:00:01Z, null, 1969-12-31T23:59:59Z
+                tssBytes = concatMap leBytes64 [1, 0, -1]
+                tsmBytes = concatMap leBytes64 [1_500, 0, -500]
+                tsuBytes = concatMap leBytes64 [1_000_500, 0, -1_000_000]
+                tsnBytes = concatMap leBytes64 [1_000_000_500, 0, -1_000_000_000]
+                -- Durations: 5s, null, -2s
+                tDsBytes = concatMap leBytes64 [5, 0, -2]
+                tDnBytes = concatMap leBytes64 [5_000_000_000, 0, -2_000_000_000]
+                -- Intervals
+                tiMBytes = concatMap leBytes32 [12, 0, -3]
+                tiDBytes =
+                    concatMap
+                        (\(d, ms) -> leBytes32 d ++ leBytes32 ms)
+                        [(1, 500), (0, 0), (-2, 100)]
+                tinBytes =
+                    concatMap
+                        (\(m, d, ns) -> leBytes32 m ++ leBytes32 d ++ leBytes64 ns)
+                        [(1, 2, 300), (0, 0, 0), (-1, -2, -300)]
+                spec =
+                    mockBatch
+                        3
+                        [ ColRawPrim "tdD" "tdD" 3 d32Bytes (Just valid)
+                        , ColRawPrim "tdm" "tdm" 3 d64Bytes (Just valid)
+                        , ColRawPrim "tts" "tts" 3 ttsBytes (Just valid)
+                        , ColRawPrim "ttm" "ttm" 3 ttmBytes (Just valid)
+                        , ColRawPrim "ttu" "ttu" 3 ttuBytes (Just valid)
+                        , ColRawPrim "ttn" "ttn" 3 ttnBytes (Just valid)
+                        , ColRawPrim "tss" "tss:" 3 tssBytes (Just valid)
+                        , ColRawPrim "tsm" "tsm:UTC" 3 tsmBytes (Just valid)
+                        , ColRawPrim "time" "tsu:" 3 tsuBytes (Just valid)
+                        , ColRawPrim "tsn" "tsn:America/New_York" 3 tsnBytes (Just valid)
+                        , ColRawPrim "tDs" "tDs" 3 tDsBytes (Just valid)
+                        , ColRawPrim "tDn" "tDn" 3 tDnBytes (Just valid)
+                        , ColRawPrim "tiM" "tiM" 3 tiMBytes (Just valid)
+                        , ColRawPrim "tiD" "tiD" 3 tiDBytes (Just valid)
+                        , ColRawPrim "tin" "tin" 3 tinBytes (Just valid)
+                        ]
+            withMockBatch spec $ \rc s a -> do
+                df <- fromArrowBatch s a
+                assertReleasedOnce rc
+                let d1970 = fromGregorian 1970 1 1
+                    d1969 = fromGregorian 1969 12 31
+                    d1970_2 = fromGregorian 1970 1 2
+                    expected =
+                        DF.fromColumns
+                            [ "tdD" =: ([Just d1970, Nothing, Just d1969] :: [Maybe Day])
+                            , "tdm" =: ([Just d1970, Nothing, Just d1970_2] :: [Maybe Day])
+                            , "tts"
+                                =: ([Just (TimeOfDay 1 2 3), Nothing, Just (TimeOfDay 0 0 0)] :: [Maybe TimeOfDay])
+                            , "ttm"
+                                =: ([Just (TimeOfDay 1 2 3.5), Nothing, Just (TimeOfDay 0 0 0)] :: [Maybe TimeOfDay])
+                            , "ttu"
+                                =: ( [Just (TimeOfDay 1 2 3.000_5), Nothing, Just (TimeOfDay 0 0 0)] ::
+                                        [Maybe TimeOfDay]
+                                   )
+                            , "ttn"
+                                =: ( [Just (TimeOfDay 1 2 3.000_000_5), Nothing, Just (TimeOfDay 0 0 0)] ::
+                                        [Maybe TimeOfDay]
+                                   )
+                            , "tss"
+                                =: ( [ Just (UTCTime d1970 (picosecondsToDiffTime 1_000_000_000_000))
+                                     , Nothing
+                                     , Just (UTCTime d1969 (picosecondsToDiffTime 86_399_000_000_000_000))
+                                     ] ::
+                                        [Maybe UTCTime]
+                                   )
+                            , "tsm"
+                                =: ( [ Just (UTCTime d1970 (picosecondsToDiffTime 1_500_000_000_000))
+                                     , Nothing
+                                     , Just (UTCTime d1969 (picosecondsToDiffTime 86_399_500_000_000_000))
+                                     ] ::
+                                        [Maybe UTCTime]
+                                   )
+                            , "time"
+                                =: ( [ Just (UTCTime d1970 (picosecondsToDiffTime 1_000_500_000_000))
+                                     , Nothing
+                                     , Just (UTCTime d1969 (picosecondsToDiffTime 86_399_000_000_000_000))
+                                     ] ::
+                                        [Maybe UTCTime]
+                                   )
+                            , "tsn"
+                                =: ( [ Just (UTCTime d1970 (picosecondsToDiffTime 1_000_000_500_000))
+                                     , Nothing
+                                     , Just (UTCTime d1969 (picosecondsToDiffTime 86_399_000_000_000_000))
+                                     ] ::
+                                        [Maybe UTCTime]
+                                   )
+                            , "tDs"
+                                =: ( [ Just (picosecondsToDiffTime 5_000_000_000_000)
+                                     , Nothing
+                                     , Just (picosecondsToDiffTime (-2_000_000_000_000))
+                                     ] ::
+                                        [Maybe DiffTime]
+                                   )
+                            , "tDn"
+                                =: ( [ Just (picosecondsToDiffTime 5_000_000_000_000)
+                                     , Nothing
+                                     , Just (picosecondsToDiffTime (-2_000_000_000_000))
+                                     ] ::
+                                        [Maybe DiffTime]
+                                   )
+                            , "tiM" =: ([Just (12 :: Int32), Nothing, Just (-3)] :: [Maybe Int32])
+                            , "tiD"
+                                =: ( [Just (1 :: Int32, 500 :: Int32), Nothing, Just (-2, 100)] ::
+                                        [Maybe (Int32, Int32)]
+                                   )
+                            , "tin"
+                                =: ( [ Just (1 :: Int32, 2 :: Int32, 300 :: Int64)
+                                     , Nothing
+                                     , Just (-1, -2, -300)
+                                     ] ::
+                                        [Maybe (Int32, Int32, Int64)]
+                                   )
+                            ]
+                assertEqual "temporal columns" expected df
+    , leakFreeTest
+        "imports dictionary, list variants, map, struct, unions, and run-end encoded"
+        $ do
+            let dictCol =
+                    ColDict
+                        "cat"
+                        [0, 2, 1, 0]
+                        (Just [True, False, True, True])
+                        (ColUtf8 "dict" ["gold", "btc", "eth"] (Just [True, True, False]))
+                listCol =
+                    ColList
+                        "lst"
+                        [0, 2, 2, 4, 4]
+                        (Just [True, False, True, True])
+                        (ColInt32 "item" [10, 20, 30, 40] (Just [True, False, True, True]))
+                largeListCol =
+                    ColLargeList
+                        "llst"
+                        [0, 1, 2, 3, 4]
+                        Nothing
+                        (ColInt64 "item" [1, 2, 3, 4] Nothing)
+                fixedListCol =
+                    ColFixedList
+                        "flst"
+                        2
+                        4
+                        Nothing
+                        (ColInt32 "item" [1, 2, 3, 4, 5, 6, 7, 8] Nothing)
+                listViewCol =
+                    ColListView
+                        "vlst"
+                        [2, 0, 1, 0]
+                        [2, 1, 2, 0]
+                        Nothing
+                        (ColInt32 "item" [10, 20, 30, 40] Nothing)
+                mapCol =
+                    ColMap
+                        "mp"
+                        [0, 2, 2, 3, 3]
+                        (Just [True, False, True, True])
+                        (ColUtf8 "k" ["a", "b", "c"] Nothing)
+                        (ColInt32 "v" [1, 2, 3] (Just [True, False, True]))
+                structCol =
+                    ColStruct
+                        "st"
+                        4
+                        (Just [True, False, True, True])
+                        [ ColInt32 "x" [1, 2, 3, 4] Nothing
+                        , ColUtf8 "y" ["p", "q", "r", "s"] (Just [True, True, False, True])
+                        ]
+                denseUnionCol =
+                    ColDenseUnion
+                        "du"
+                        [10, 20]
+                        [10, 20, 10, 20]
+                        [0, 0, 1, 1]
+                        [ ColInt32 "a" [100, 200] Nothing
+                        , ColUtf8 "b" ["hi", "bye"] Nothing
+                        ]
+                sparseUnionCol =
+                    ColSparseUnion
+                        "su"
+                        [10, 20]
+                        [20, 10, 20, 10]
+                        [ ColInt32 "a" [0, 7, 0, 9] Nothing
+                        , ColUtf8 "b" ["x", "", "y", ""] Nothing
+                        ]
+                reeCol =
+                    ColRunEnd
+                        "ree"
+                        4
+                        [2, 4]
+                        (ColUtf8 "vals" ["alpha", "beta"] Nothing)
+                spec =
+                    mockBatch
+                        4
+                        [ dictCol
+                        , listCol
+                        , largeListCol
+                        , fixedListCol
+                        , listViewCol
+                        , mapCol
+                        , structCol
+                        , denseUnionCol
+                        , sparseUnionCol
+                        , reeCol
+                        ]
+            withMockBatch spec $ \rc s a -> do
+                df <- fromArrowBatch s a
+                assertReleasedOnce rc
+                let expected =
+                        DF.fromColumns
+                            [ "cat" =: ([Just "gold", Nothing, Just "btc", Just "gold"] :: [Maybe T.Text])
+                            , "lst"
+                                =: ( [ Just [Just (10 :: Int), Nothing]
+                                     , Nothing
+                                     , Just [Just 30, Just 40]
+                                     , Just []
+                                     ] ::
+                                        [Maybe [Maybe Int]]
+                                   )
+                            , "llst" =: ([[Just (1 :: Int)], [Just 2], [Just 3], [Just 4]] :: [[Maybe Int]])
+                            , "flst"
+                                =: ( [ [Just (1 :: Int), Just 2]
+                                     , [Just 3, Just 4]
+                                     , [Just 5, Just 6]
+                                     , [Just 7, Just 8]
+                                     ] ::
+                                        [[Maybe Int]]
+                                   )
+                            , "vlst"
+                                =: ( [ [Just (30 :: Int), Just 40]
+                                     , [Just 10]
+                                     , [Just 20, Just 30]
+                                     , []
+                                     ] ::
+                                        [[Maybe Int]]
+                                   )
+                            , "mp"
+                                =: ( [ Just [("a" :: T.Text, Just (1 :: Int)), ("b", Nothing)]
+                                     , Nothing
+                                     , Just [("c", Just 3)]
+                                     , Just []
+                                     ] ::
+                                        [Maybe [(T.Text, Maybe Int)]]
+                                   )
+                            , "st"
+                                =: ( [ Just
+                                        (M.fromList [("x", Row.toAny (1 :: Int)), ("y", Row.toAny ("p" :: T.Text))])
+                                     , Nothing
+                                     , Just (M.fromList [("x", Row.toAny (3 :: Int)), ("y", Row.Null)])
+                                     , Just
+                                        (M.fromList [("x", Row.toAny (4 :: Int)), ("y", Row.toAny ("s" :: T.Text))])
+                                     ] ::
+                                        [Maybe (M.Map T.Text Row.Any)]
+                                   )
+                            , "du"
+                                =: ( [ Row.toAny (100 :: Int)
+                                     , Row.toAny ("hi" :: T.Text)
+                                     , Row.toAny (200 :: Int)
+                                     , Row.toAny ("bye" :: T.Text)
+                                     ] ::
+                                        [Row.Any]
+                                   )
+                            , "su"
+                                =: ( [ Row.toAny ("x" :: T.Text)
+                                     , Row.toAny (7 :: Int)
+                                     , Row.toAny ("y" :: T.Text)
+                                     , Row.toAny (9 :: Int)
+                                     ] ::
+                                        [Row.Any]
+                                   )
+                            , "ree" =: (["alpha", "alpha", "beta", "beta"] :: [T.Text])
+                            ]
+                assertEqual "nested and encoded columns" expected df
+    , leakFreeTest
+        "round-trips Bool, Word*, ByteString, Day, TimeOfDay, UTCTime, DiffTime via fromArrowFold"
+        $ do
+            let d1 = fromGregorian 2024 6 15
+                d2 = fromGregorian 1965 3 20
+                t1 = UTCTime d1 (picosecondsToDiffTime 45_123_456_000_000_000)
+                t2 = UTCTime d2 (picosecondsToDiffTime 12_000_000_000_000)
+                b1 =
+                    DF.fromColumns
+                        [ "bool" =: ([True, False] :: [Bool])
+                        , "nbool" =: ([Just True, Nothing] :: [Maybe Bool])
+                        , "w8" =: ([0, 255] :: [Word8])
+                        , "w16" =: ([10, 60_000] :: [Word16])
+                        , "w32" =: ([1, 3_000_000_000] :: [Word32])
+                        , "w64" =: ([0, maxBound] :: [Word64])
+                        , "bin" =: ([BS.pack [1, 2], BS.pack [3, 4, 5]] :: [BS.ByteString])
+                        , "day" =: ([Just d1, Nothing] :: [Maybe Day])
+                        , "tod" =: ([TimeOfDay 9 30 15.125, TimeOfDay 23 59 59] :: [TimeOfDay])
+                        , "ts" =: ([Just t1, Just t2] :: [Maybe UTCTime])
+                        , "dur"
+                            =: ( [picosecondsToDiffTime 1_000_000_000, picosecondsToDiffTime (-5_000_000_000)] ::
+                                    [DiffTime]
+                               )
+                        ]
+                b2 =
+                    DF.fromColumns
+                        [ "bool" =: ([False] :: [Bool])
+                        , "nbool" =: ([Just False] :: [Maybe Bool])
+                        , "w8" =: ([42] :: [Word8])
+                        , "w16" =: ([42] :: [Word16])
+                        , "w32" =: ([42] :: [Word32])
+                        , "w64" =: ([42] :: [Word64])
+                        , "bin" =: ([BS.empty] :: [BS.ByteString])
+                        , "day" =: ([Just d2] :: [Maybe Day])
+                        , "tod" =: ([TimeOfDay 0 0 0] :: [TimeOfDay])
+                        , "ts" =: ([Nothing] :: [Maybe UTCTime])
+                        , "dur" =: ([picosecondsToDiffTime 0] :: [DiffTime])
+                        ]
+            actual <- fromArrowFold (feedBatches [b1, b2])
+            assertEqual "multi-batch round-trip" (b1 <> b2) actual
+    ]
+
 main :: IO ()
 main = do
     let allTests =
@@ -801,6 +1286,7 @@ main = do
                     ++ slicingContracts
                     ++ streamAndFoldContracts
                     ++ concatContracts
+                    ++ allFormatsContracts
     counts <- runTestTT allTests
     when (errors counts > 0 || failures counts > 0) exitFailure
     r1 <- quickCheckWithResult stdArgs{maxSuccess = 150} propBatchConcatEquivalence
