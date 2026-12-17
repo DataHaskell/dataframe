@@ -8,18 +8,24 @@
 
 module DataFrame.IO.Parquet.Metadata (
     magic,
+    parseFileMetadata,
     nativeTypeKeyPrefix,
     NativeTypeHint (..),
     leafOf,
+    columnMatches,
     nativeTypeKeyValues,
     nativeTypeHints,
     lookupNativeHint,
     restoreNativeType,
 ) where
 
+import Control.Monad (when)
+import Data.Bits (shiftL, (.|.))
 import qualified Data.ByteString as BS
 import Data.Either (fromRight)
+import Data.Functor ((<&>))
 import Data.Int (Int32, Int64)
+import qualified Data.List as L
 import qualified Data.Map as Map
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
@@ -28,10 +34,12 @@ import DataFrame.IO.Parquet.Thrift (
     KeyValue (..),
     unField,
  )
+import DataFrame.IO.Utils.RandomAccess (RandomAccess (readSuffix))
 import DataFrame.Internal.Column (Column, Columnable, columnTypeString)
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.DataFrame (DataFrame, getColumn)
 import DataFrame.Schema (Schema (..), SchemaType, makeSchema, schemaType)
+import qualified Pinch
 
 -- | Four-byte Parquet header and footer magic marker.
 magic :: BS.ByteString
@@ -51,6 +59,12 @@ data NativeTypeHint
 -- | The last dot-separated segment of a column path.
 leafOf :: T.Text -> T.Text
 leafOf = last . T.splitOn "."
+
+-- | Match a requested column name against a full path or unique leaf name.
+columnMatches :: [T.Text] -> T.Text -> T.Text -> Bool
+columnMatches allNames requested name =
+    name == requested
+        || (leafOf name == requested && requested `notElem` allNames)
 
 -- | The type stamp for every column of @df@, as footer key-value pairs.
 nativeTypeKeyValues :: [T.Text] -> DataFrame -> [(T.Text, T.Text)]
@@ -121,3 +135,24 @@ restoreNativeType hints name col = case lookupNativeHint hints name of
   where
     narrow :: (Columnable a) => (Int64 -> a) -> Column
     narrow f = fromRight col (DI.mapColumn f col)
+
+-- | Parse the file-level Thrift metadata from the Parquet footer.
+parseFileMetadata :: (RandomAccess m) => m FileMetadata
+parseFileMetadata = do
+    footerBytes <- readSuffix 8
+    let fileMagic = BS.drop 4 footerBytes
+    when (fileMagic /= magic) $
+        error
+            ( "Not a valid Parquet file: expected magic bytes \"PAR1\", got "
+                ++ show fileMagic
+            )
+    let size = getMetadataSize footerBytes
+    rawMetadata <- readSuffix (size + 8) <&> BS.take size
+    case Pinch.decode Pinch.compactProtocol rawMetadata of
+        Left e -> error $ "Failed to parse Parquet metadata: " ++ show e
+        Right metadata -> return metadata
+  where
+    getMetadataSize footer =
+        let sizes :: [Int]
+            sizes = map (fromIntegral . BS.index footer) [0 .. 3]
+         in L.foldl' (.|.) 0 $ zipWith shiftL sizes [0, 8 .. 24]

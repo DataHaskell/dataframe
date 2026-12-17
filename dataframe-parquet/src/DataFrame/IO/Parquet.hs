@@ -70,10 +70,8 @@ import Control.Exception (throw)
 import Control.Monad
 import Control.Monad.IO.Class (MonadIO (..))
 import Control.Monad.ST (stToIO)
-import Data.Bits (Bits (shiftL), (.|.))
 import qualified Data.ByteString as BS
 import Data.Either (fromRight)
-import Data.Functor ((<&>))
 import Data.IORef (atomicModifyIORef', newIORef)
 import Data.Int (Int32, Int64)
 import qualified Data.List as L
@@ -96,9 +94,10 @@ import DataFrame.IO.Parquet.Dictionary (
     word64At,
  )
 import DataFrame.IO.Parquet.Metadata (
+    columnMatches,
     leafOf,
-    magic,
     nativeTypeHints,
+    parseFileMetadata,
     restoreNativeType,
  )
 import DataFrame.IO.Parquet.Page (
@@ -120,8 +119,14 @@ import DataFrame.IO.Parquet.Page (
  )
 import DataFrame.IO.Parquet.Reader.Options (
     ParquetReadOptions (..),
+    applyPredicate,
+    applyReadOptions,
+    applyRowRange,
+    applySafeRead,
+    applySelectedColumns,
     defaultParquetReadOptions,
  )
+import DataFrame.IO.Parquet.Reader.Pruning (rowGroupMayMatch)
 import DataFrame.IO.Parquet.Seeking (
     FileBufferedOrSeekable (..),
     ForceNonSeekable,
@@ -134,7 +139,6 @@ import DataFrame.IO.Parquet.Thrift (
     FileMetadata (..),
     LogicalType (..),
     RowGroup (..),
-    Statistics (..),
     ThriftType (..),
     TimestampType (..),
     unField,
@@ -173,16 +177,8 @@ import DataFrame.Internal.Column.Builder (
     newTextBuilder,
  )
 import DataFrame.Internal.DataFrame (DataFrame (..))
-import DataFrame.Internal.Expression (
-    BinOpId (..),
-    BinaryOp (binaryId),
-    Expr (..),
-    builtinOf,
-    getColumns,
- )
-import qualified DataFrame.Operations.Subset as DS
+import DataFrame.Internal.Expression (getColumns)
 import GHC.Float (castWord32ToFloat, castWord64ToDouble)
-import qualified Pinch
 import System.Directory (doesDirectoryExist)
 import System.FilePath ((</>))
 import System.FilePath.Glob (glob)
@@ -376,74 +372,6 @@ plainDouble :: BS.ByteString -> Int -> Double
 plainDouble bs o = castWord64ToDouble (word64At bs o)
 {-# INLINE plainDouble #-}
 
--- | Whether a row group can hold a row satisfying the predicate.
-rowGroupMayMatch :: FileMetadata -> RowGroup -> Expr Bool -> Bool
-rowGroupMayMatch metadata rg = go
-  where
-    allNames = getColumnNames (drop 1 (unField metadata.schema))
-    chunks = unField (rg_columns rg)
-    go :: Expr Bool -> Bool
-    go (Binary op l r)
-        | Just tag <- builtinOf (binaryId op)
-        , tag `elem` [BAnd, BNullAnd] = case (l, r) of
-            (l' :: Expr lt, r' :: Expr rt)
-                | Just Refl <- testEquality (typeRep @lt) (typeRep @Bool)
-                , Just Refl <- testEquality (typeRep @rt) (typeRep @Bool) ->
-                    go l' && go r'
-            _ -> True
-        | otherwise = case (l, r) of
-            (Col name :: Expr lt, Lit (v :: rt))
-                | Just Refl <- testEquality (typeRep @lt) (typeRep @Int)
-                , Just Refl <- testEquality (typeRep @rt) (typeRep @Int) ->
-                    maybe True (\t -> decide name t v) (builtinOf (binaryId op))
-            (Lit (v :: lt), Col name :: Expr rt)
-                | Just Refl <- testEquality (typeRep @lt) (typeRep @Int)
-                , Just Refl <- testEquality (typeRep @rt) (typeRep @Int) ->
-                    maybe True (\t -> decide name (flipped t) v) (builtinOf (binaryId op))
-            _ -> True
-    go _ = True
-    flipped :: BinOpId -> BinOpId
-    flipped n = case n of
-        BLt -> BGt
-        BGt -> BLt
-        BLeq -> BGeq
-        BGeq -> BLeq
-        other -> other
-    -- @column <cmp> v@ can hold for some row in [lo, hi].
-    decide :: T.Text -> BinOpId -> Int -> Bool
-    decide name cmp v = case columnRange name of
-        Nothing -> True
-        Just (lo, hi) -> case cmp of
-            BEq -> lo <= v && v <= hi
-            BNeq -> not (lo == v && hi == v)
-            BLt -> lo < v
-            BLeq -> lo <= v
-            BGt -> hi > v
-            BGeq -> hi >= v
-            _ -> True
-    columnRange :: T.Text -> Maybe (Int, Int)
-    columnRange name = do
-        i <- L.findIndex (columnMatches allNames name) allNames
-        cc <- chunks `atMay` i
-        meta <- unField (cc_meta_data cc)
-        stats <- unField (cmd_statistics meta)
-        let decodeInt bs = case unField (cmd_type meta) of
-                INT32 _
-                    | BS.length bs == 4 ->
-                        Just (fromIntegral (fromIntegral (word32At bs 0) :: Int32))
-                INT64 _ | BS.length bs == 8 -> Just (fromIntegral (word64At bs 0))
-                _ -> Nothing
-        lo <-
-            decodeInt
-                =<< (unField (stats_min_value stats) `orElse` unField (stats_min stats))
-        hi <-
-            decodeInt
-                =<< (unField (stats_max_value stats) `orElse` unField (stats_max stats))
-        pure (lo, hi)
-    orElse (Just x) _ = Just x
-    orElse Nothing y = y
-    atMay xs i = if i >= 0 && i < length xs then Just (xs !! i) else Nothing
-
 -- | File offset and byte length of a column chunk (dictionary page included).
 chunkRange :: ColumnChunk -> (Integer, Int)
 chunkRange columnChunk =
@@ -511,11 +439,6 @@ fileRowCount metadata =
             sum $ map (fromIntegral . unField . rg_num_rows) (unField metadata.row_groups) ::
                 Int
      in if topLevelRows > 0 then topLevelRows else rgRows
-
-columnMatches :: [T.Text] -> T.Text -> T.Text -> Bool
-columnMatches allNames requested name =
-    name == requested
-        || (leafOf name == requested && requested `notElem` allNames)
 
 -- | Validate the requested columns against the schema and pick what to decode.
 planColumns :: ParquetReadOptions -> FileMetadata -> ColumnPlan
@@ -605,27 +528,6 @@ assembleDataFrame opts totalRows metadata plan rawCols =
                 dimensions
                 Map.empty
      in applyReadOptions opts df
-
--- | Parse the file-level Thrift metadata from the Parquet footer.
-parseFileMetadata :: (RandomAccess m) => m FileMetadata
-parseFileMetadata = do
-    footerBytes <- readSuffix 8
-    let fileMagic = BS.drop 4 footerBytes
-    when (fileMagic /= magic) $
-        error
-            ( "Not a valid Parquet file: expected magic bytes \"PAR1\", got "
-                ++ show fileMagic
-            )
-    let size = getMetadataSize footerBytes
-    rawMetadata <- readSuffix (size + 8) <&> BS.take size
-    case Pinch.decode Pinch.compactProtocol rawMetadata of
-        Left e -> error $ "Failed to parse Parquet metadata: " ++ show e
-        Right metadata -> return metadata
-  where
-    getMetadataSize footer =
-        let sizes :: [Int]
-            sizes = map (fromIntegral . BS.index footer) [0 .. 3]
-         in L.foldl' (.|.) 0 $ zipWith shiftL sizes [0, 8 .. 24]
 
 -- | Read the file metadata from a Parquet file at the given path.
 readMetadataFromPath :: FilePath -> IO FileMetadata
@@ -847,30 +749,6 @@ getRepeatedColumn description chunks =
         m Column
     unboxedGo decoder =
         foldRepeatedUnboxed maxRep maxDef (foldColumnPagesM description decoder chunks)
-
-applyRowRange :: ParquetReadOptions -> DataFrame -> DataFrame
-applyRowRange opts df =
-    maybe df (`DS.range` df) (rowRange opts)
-
-applySelectedColumns :: ParquetReadOptions -> DataFrame -> DataFrame
-applySelectedColumns opts df =
-    maybe df (`DS.select` df) (selectedColumns opts)
-
-applyPredicate :: ParquetReadOptions -> DataFrame -> DataFrame
-applyPredicate opts df =
-    maybe df (`DS.filter` df) (predicate opts)
-
-applySafeRead :: ParquetReadOptions -> DataFrame -> DataFrame
-applySafeRead opts df
-    | safeColumns opts = df{columns = Vector.map DI.ensureOptional (columns df)}
-    | otherwise = df
-
-applyReadOptions :: ParquetReadOptions -> DataFrame -> DataFrame
-applyReadOptions opts =
-    applySafeRead opts
-        . applyRowRange opts
-        . applySelectedColumns opts
-        . applyPredicate opts
 
 -- | Apply a column's logical type annotation to its decoded values.
 applyDescLogicalType :: ColumnDescription -> DI.Column -> DI.Column

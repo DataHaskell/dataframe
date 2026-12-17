@@ -44,7 +44,11 @@ library
                         DataFrame.IO.Parquet.Levels
                         DataFrame.IO.Parquet.Metadata
                         DataFrame.IO.Parquet.Page
+                        DataFrame.IO.Parquet.Reader
                         DataFrame.IO.Parquet.Reader.Options
+                        DataFrame.IO.Parquet.Reader.Plan
+                        DataFrame.IO.Parquet.Reader.Pruning
+                        DataFrame.IO.Parquet.Reader.Types
                         DataFrame.IO.Parquet.Schema
                         DataFrame.IO.Parquet.Seeking
                         DataFrame.IO.Parquet.Thrift
