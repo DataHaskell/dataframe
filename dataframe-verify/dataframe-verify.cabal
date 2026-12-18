@@ -11,7 +11,6 @@ description:
     the proof obligations with Z3—preserving unboxed storage and full query
     planning.
 license:            MIT
-license-file:       LICENSE
 author:             Michael Chavinda
 maintainer:         mschavinda@gmail.com
 category:           Data
@@ -32,7 +31,6 @@ library
     import:          shared
     hs-source-dirs:  src
     exposed-modules: DataFrame.Verify
-                     DataFrame.Verify.AST
                      DataFrame.Verify.Schema
                      DataFrame.Verify.SMT
                      DataFrame.Verify.Plugin

@@ -1,4 +1,4 @@
--- | Compile-time refinement verification for TypedDataFrame via GHC + Z3.
+-- | Compile-time refinement verification for 'TypedDataFrame' via GHC + Z3.
 module DataFrame.Verify (
     -- * GHC Plugin
     plugin,
@@ -7,6 +7,7 @@ module DataFrame.Verify (
     schema,
 
     -- * Runtime boundary validation
+    Rule,
     HasRefinements (..),
     VerifyError (..),
     Violation (..),
@@ -17,15 +18,12 @@ module DataFrame.Verify (
     validateWith,
     forget,
     renderVerifyError,
-
-    -- * AST
-    SchemaSpec (..),
 ) where
 
-import DataFrame.Verify.AST (SchemaSpec (..))
 import DataFrame.Verify.Plugin (plugin)
 import DataFrame.Verify.Schema (
     HasRefinements (..),
+    Rule,
     VerifyError (..),
     Violation (..),
     forget,

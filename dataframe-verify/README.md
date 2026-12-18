@@ -6,16 +6,18 @@ storage, and full query planning.
 
 ## How it works
 
-1. **Declare constraints once** with `[schema| ... |]`: generates the ordinary
-   GHC schema type synonym, a `HasRefinements` runtime validator for `freeze`,
-   and a GHC `ANN` pragma for the plugin.
-2. **Validate once at ingestion** with `freeze @MySchema raw`: checks column
-   types, `NaN`/`Inf` finiteness on `Double` columns, and every per-column and
-   cross-column predicate.
+1. **Declare constraints once** with `[schema| ... |]` (or write a
+   `HasRefinements` instance directly with ordinary `TExpr cols Bool` rules):
+   generates the ordinary GHC schema type synonym and a `[Rule MySchema]` list
+   of `TExpr`s. Columns may have any Haskell type in scope (open type universe).
+2. **Validate once at ingestion** with `freeze @MySchema raw`: runs
+   `dataframe-core`'s own vectorized `interpret` on every rule (plus `NaN`/`Inf`
+   finiteness checks on `Double` columns)—no duplicate expression evaluator.
 3. **Verify every downstream pipeline at compile time** with
-   `-fplugin=DataFrame.Verify`: symbolically executes `filter`, `derive`,
-   `replaceColumn`, `ifThenElse`, `select`, `exclude`, `rename`, `sortBy`, etc.
-   in GHC Core and discharges invariants + division-by-zero checks via Z3.
+   `-fplugin=DataFrame.Verify`: reads the `TExpr` rules directly from GHC Core
+   (no custom AST or `ANN` serialization), symbolically executes `filter`,
+   `derive`, `replaceColumn`, `ifThenElse`, `select`, `exclude`, `rename`,
+   `sortBy`, etc., and discharges invariants + division-by-zero checks via Z3.
 
 ## Running
 

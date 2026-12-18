@@ -1,27 +1,23 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | GHC Core-to-Core plugin that verifies 'TypedDataFrame' pipelines with Z3.
+-- | GHC Core-to-Core plugin that verifies 'TypedDataFrame' pipelines using Z3.
 module DataFrame.Verify.Plugin (
     plugin,
 ) where
 
 import Control.Monad (forM, unless, when)
 import qualified Data.ByteString.Char8 as BS
+import Data.Char (isAlphaNum)
 import qualified Data.Map.Strict as M
-import Data.Maybe (catMaybes, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
 import Data.Ratio ((%))
-import qualified Data.Set as S
 
 import GHC.Core.TyCo.Rep (Type (..), scaledThing)
 import GHC.Plugins
-import GHC.Types.Literal (Literal (..))
-import GHC.Unit.Module.Deps (dep_direct_mods)
-import GHC.Unit.Types (Definite (..), GenUnit (..), GenWithIsBoot (..))
 
-import DataFrame.Verify.AST
 import DataFrame.Verify.SMT
 
--- * Plugin registration
+-- Plugin registration
 
 plugin :: Plugin
 plugin =
@@ -32,34 +28,39 @@ plugin =
 
 install :: [CommandLineOption] -> [CoreToDo] -> CoreM [CoreToDo]
 install opts todos =
-    -- Insert at the very front so we inspect un-inlined Core.
     pure
         (CoreDoPluginPass "DataFrame.Verify" (verifyModule ("debug" `elem` opts)) : todos)
 
--- * Symbolic execution state
+-- Schema representation extracted directly from GHC Core
+
+data LoadedSchema = LoadedSchema
+    { lsName :: String
+    , lsCols :: [(String, SmtSort)]
+    , lsRules :: [(String, CoreExpr)]
+    -- ^ (origin column or "where", CoreExpr of type TExpr cols Bool)
+    }
+
+-- Symbolic execution state (SSA)
 
 data SymState = SymState
     { stVars :: [SmtVar]
     , stColMap :: M.Map String (String, SmtSort)
-    -- ^ Column name -> (current SSA var name, SMT sort)
     , stAsserts :: [String]
-    -- ^ Accumulated SMT-LIB2 boolean assertions (axioms, filters, SSA defs)
     , stDivObligs :: [(String, String)]
-    -- ^ (human description, SMT-LIB2 obligation "denom /= 0")
     , stFresh :: Int
-    -- ^ Counter for fresh SSA indices
     , stDerived :: M.Map String String
-    -- ^ Column name -> pretty-printed defining expression (for diagnostics)
     }
     deriving (Show)
 
-initStateFromSchema :: SchemaSpec -> SymState
-initStateFromSchema spec =
-    let vars = [SmtVar (csName c ++ "_0") (colTypeToSort (csType c)) | c <- ssCols spec]
-        colMap =
-            M.fromList
-                [(csName c, (csName c ++ "_0", colTypeToSort (csType c))) | c <- ssCols spec]
-        asserts = [renderPredSMT colMap p | (_orig, p) <- allSchemaPreds spec]
+initStateFromSchema :: M.Map Var CoreExpr -> LoadedSchema -> SymState
+initStateFromSchema topExprs spec =
+    let vars = [SmtVar (c ++ "_0") s | (c, s) <- lsCols spec]
+        colMap = M.fromList [(c, (c ++ "_0", s)) | (c, s) <- lsCols spec]
+        asserts =
+            [ smt
+            | (_, ruleExpr) <- lsRules spec
+            , Just (_, smt, _, _) <- [coreToSmt M.empty topExprs colMap ruleExpr]
+            ]
      in SymState
             { stVars = vars
             , stColMap = colMap
@@ -99,7 +100,7 @@ addFilter smtPred st = st{stAsserts = stAsserts st ++ [smtPred]}
 addDivObligs :: [(String, String)] -> SymState -> SymState
 addDivObligs obs st = st{stDivObligs = stDivObligs st ++ obs}
 
--- * Verification failure representation
+-- Verification failure representation
 
 data VerifyFailure = VerifyFailure
     { vfFunc :: String
@@ -111,71 +112,208 @@ data VerifyFailure = VerifyFailure
     , vfNote :: Maybe String
     }
 
--- * Module-level pass
+-- Module-level pass
 
 verifyModule :: Bool -> ModGuts -> CoreM ModGuts
 verifyModule debug guts = do
-    schemas <- collectSchemas guts
+    let allBinds = flattenBinds (mg_binds guts)
+        topExprs = M.fromList allBinds
+        schemas = collectSchemas allBinds
     when debug $
         putMsg (text ("DataFrame.Verify: loaded schemas = " ++ show (M.keys schemas)))
     if M.null schemas
         then pure guts
         else do
-            let allBinds = flattenBinds (mg_binds guts)
-                -- Map of top-level Exprs so helper TExprs can be resolved
-                topExprs = M.fromList allBinds
             failures <- concat <$> mapM (verifyBind debug schemas topExprs) allBinds
             unless (null failures) $ do
                 let doc = renderFailures failures
                 liftIO $ throwGhcExceptionIO (PprProgramError "DataFrame.Verify" doc)
             pure guts
 
-collectSchemas :: ModGuts -> CoreM (M.Map String SchemaSpec)
-collectSchemas guts = do
-    hscEnv <- getHscEnv
-    annEnv <- liftIO $ prepareAnnotations hscEnv (Just guts)
-    let thisMod = mg_module guts
-        impMods =
-            [ mkModule (RealUnit (Definite uid)) (gwib_mod gwib)
-            | (uid, gwib) <- S.toList (dep_direct_mods (mg_deps guts))
-            ]
-        allMods = thisMod : impMods
-        specs =
-            concatMap
-                (\m -> findAnns deserializeWithData annEnv (ModuleTarget m) :: [SchemaSpec])
-                allMods
-    pure $ M.fromList [(ssName s, s) | s <- specs]
+-- | Discover refined schemas from top-level @[Rule MySchema]@ bindings.
+collectSchemas :: [(Var, CoreExpr)] -> M.Map String LoadedSchema
+collectSchemas binds =
+    M.fromList
+        [ (lsName s, s)
+        | (bndr, rhs) <- binds
+        , Just (sName, cols) <- [matchRulesListType (idType bndr)]
+        , let rules = extractRuleList rhs
+              s = LoadedSchema sName cols rules
+        ]
 
--- * Verifying a single top-level binding
+matchRulesListType :: Type -> Maybe (String, [(String, SmtSort)])
+matchRulesListType ty = case splitTyConApp_maybe (dropForAlls ty) of
+    Just (listTc, [elemTy])
+        | listTc == listTyCon -> matchRuleElemType elemTy
+    _ -> Nothing
+
+matchRuleElemType :: Type -> Maybe (String, [(String, SmtSort)])
+matchRuleElemType ty = case ty of
+    -- Direct synonym: Rule ClinicalTrial
+    TyConApp synTc [schemaArg]
+        | occNameString (getOccName synTc) == "Rule" -> extractSchemaSyn schemaArg
+    _ -> case splitTyConApp_maybe ty of
+        -- Expanded tuple: (Text, TExpr ClinicalTrial Bool)
+        Just (_, [_, texprTy]) -> case splitTyConApp_maybe texprTy of
+            Just (tc, [schemaArg, _])
+                | occNameString (getOccName tc) == "TExpr" -> extractSchemaSyn schemaArg
+            _ -> Nothing
+        _ -> Nothing
+
+extractSchemaSyn :: Type -> Maybe (String, [(String, SmtSort)])
+extractSchemaSyn ty = case ty of
+    TyConApp synTc []
+        | isTypeSynonymTyCon synTc ->
+            let sName = occNameString (getOccName synTc)
+                cols = extractSchemaCols (expandTypeSynonyms ty)
+             in Just (sName, cols)
+    _ -> Nothing
+
+-- | Walk a promoted schema list @'[ '("col", Ty), ... ]@ into @(col, SmtSort)@.
+extractSchemaCols :: Type -> [(String, SmtSort)]
+extractSchemaCols ty = case splitTyConApp_maybe ty of
+    Just (tc, [_, pairTy, restTy])
+        | occNameString (getOccName tc) == ":" ->
+            case extractColPair pairTy of
+                Just p -> p : extractSchemaCols restTy
+                Nothing -> extractSchemaCols restTy
+    _ -> []
+
+extractColPair :: Type -> Maybe (String, SmtSort)
+extractColPair ty = case splitTyConApp_maybe ty of
+    Just (_, [_, _, symTy, colTy]) -> do
+        fs <- isStrLitTy symTy
+        Just (unpackFS fs, ghcTypeToSort colTy)
+    _ -> Nothing
+
+-- | Extract @[(origin, texpr)]@ from a Core list of @(Text, TExpr cols Bool)@.
+extractRuleList :: CoreExpr -> [(String, CoreExpr)]
+extractRuleList = go M.empty
+  where
+    go env expr = case peel expr of
+        Let (NonRec v rhs) body -> go (M.insert v rhs env) body
+        Let (Rec pairs) body -> go (foldr (uncurry M.insert) env pairs) body
+        Var v | Just rhs <- M.lookup v env -> go env rhs
+        e -> case collectArgsPeeling e of
+            (Var con, allArgs)
+                | occNameString (getOccName con) == ":" ->
+                    let valArgs =
+                            [ a
+                            | a <- allArgs
+                            , not (isTypeArg a)
+                            , not (isCoArg a)
+                            , not (isPredTy (exprType a))
+                            ]
+                     in case valArgs of
+                            [pairExpr, restExpr] ->
+                                maybe id (:) (extractRulePair env pairExpr) (go env restExpr)
+                            _ -> []
+                | occNameString (getOccName con) == "build" ->
+                    let valArgs =
+                            [ a
+                            | a <- allArgs
+                            , not (isTypeArg a)
+                            , not (isCoArg a)
+                            , not (isPredTy (exprType a))
+                            ]
+                     in case valArgs of
+                            [builderLam] ->
+                                let (bs, body) = collectBinders (peel builderLam)
+                                    valBs = [b | b <- bs, not (isTyVar b)]
+                                 in case valBs of
+                                        (cVar : _) -> goBuild env cVar body
+                                        _ -> []
+                            _ -> []
+            _ -> []
+
+    goBuild env cVar expr = case peel expr of
+        Let (NonRec v rhs) body -> goBuild (M.insert v rhs env) cVar body
+        Let (Rec pairs) body -> goBuild (foldr (uncurry M.insert) env pairs) cVar body
+        e -> case collectArgsPeeling e of
+            (Var f, allArgs)
+                | f == cVar ->
+                    let valArgs =
+                            [ a
+                            | a <- allArgs
+                            , not (isTypeArg a)
+                            , not (isCoArg a)
+                            , not (isPredTy (exprType a))
+                            ]
+                     in case valArgs of
+                            [pairExpr, restExpr] ->
+                                maybe id (:) (extractRulePair env pairExpr) (goBuild env cVar restExpr)
+                            _ -> []
+            _ -> []
+
+extractRulePair :: M.Map Var CoreExpr -> CoreExpr -> Maybe (String, CoreExpr)
+extractRulePair env expr = case peel expr of
+    Var v | Just rhs <- M.lookup v env -> extractRulePair env rhs
+    Let (NonRec v rhs) body -> extractRulePair (M.insert v rhs env) body
+    e -> case collectArgsPeeling e of
+        (Var con, allArgs)
+            | occNameString (getOccName con) == "(,)" ->
+                let valArgs =
+                        [ a
+                        | a <- allArgs
+                        , not (isTypeArg a)
+                        , not (isCoArg a)
+                        , not (isPredTy (exprType a))
+                        ]
+                 in case valArgs of
+                        [originExpr, predExpr] ->
+                            Just (fromMaybe "rule" (extractStringLit env originExpr), wrapEnv env predExpr)
+                        _ -> Nothing
+        _ -> Nothing
+
+wrapEnv :: M.Map Var CoreExpr -> CoreExpr -> CoreExpr
+wrapEnv env body = foldr (\(v, r) acc -> Let (NonRec v r) acc) body (M.toList env)
+
+extractStringLit :: M.Map Var CoreExpr -> CoreExpr -> Maybe String
+extractStringLit env e = case peel e of
+    Lit (LitString bs) -> Just (BS.unpack bs)
+    Var v | Just rhs <- M.lookup v env -> extractStringLit env rhs
+    app -> case collectArgsPeeling app of
+        (Var f, allArgs)
+            | occNameString (getOccName f) `elem` ["pack", "unpackCString#", "fromString"] ->
+                let valArgs =
+                        [ a
+                        | a <- allArgs
+                        , not (isTypeArg a)
+                        , not (isCoArg a)
+                        , not (isPredTy (exprType a))
+                        ]
+                 in case valArgs of
+                        [a] -> extractStringLit env a
+                        _ -> Nothing
+        _ -> Nothing
+
+-- Verifying a single top-level binding
 
 verifyBind ::
     Bool ->
-    M.Map String SchemaSpec ->
+    M.Map String LoadedSchema ->
     M.Map Var CoreExpr ->
     (Var, CoreExpr) ->
     CoreM [VerifyFailure]
 verifyBind debug schemas topExprs (bndr, rhs) = do
     let fnName = occNameString (getOccName bndr)
         fnTy = idType bndr
-        (argTys, retTy) = splitFunTys (dropForAlls fnTy)
-        -- Only verify bindings returning a known refined schema.
+        (_, retTy) = splitFunTys (dropForAlls fnTy)
         mRetSchema = lookupSchemaType schemas retTy
     when debug $
         putMsg
-            (text ("  bind " ++ fnName ++ " -> retSchema=" ++ show (fmap ssName mRetSchema)))
+            (text ("  bind " ++ fnName ++ " -> retSchema=" ++ show (fmap lsName mRetSchema)))
     case mRetSchema of
         Nothing -> pure []
         Just retSpec -> do
             let (lams, body) = collectBinders rhs
-                -- Initialize symbolic state for schema-typed parameters
                 initDfEnv =
                     M.fromList
-                        [ (v, initStateFromSchema sp)
+                        [ (v, initStateFromSchema topExprs sp)
                         | v <- lams
                         , not (isTyVar v)
                         , Just sp <- [lookupSchemaType schemas (idType v)]
                         ]
-                _ = argTys
             (mSt, callFailures) <- execDF schemas topExprs initDfEnv M.empty fnName body
             when debug $
                 putMsg
@@ -189,13 +327,13 @@ verifyBind debug schemas topExprs (bndr, rhs) = do
             case mSt of
                 Nothing -> pure callFailures
                 Just finalSt -> do
-                    retFailures <- checkStateAgainstSchema fnName retSpec finalSt
+                    retFailures <- checkStateAgainstSchema topExprs fnName retSpec finalSt
                     pure (callFailures ++ retFailures)
 
--- * Recognizing TypedDataFrame <Schema> in GHC Types
+-- Recognizing TypedDataFrame <Schema> and column types
 
-lookupSchemaType :: M.Map String SchemaSpec -> Type -> Maybe SchemaSpec
-lookupSchemaType schemas ty = case stripType ty of
+lookupSchemaType :: M.Map String LoadedSchema -> Type -> Maybe LoadedSchema
+lookupSchemaType schemas ty = case snd (splitForAllTyCoVars ty) of
     TyConApp tc [arg]
         | occNameString (getOccName tc) == "TypedDataFrame" ->
             case arg of
@@ -204,11 +342,7 @@ lookupSchemaType schemas ty = case stripType ty of
                         M.lookup (occNameString (getOccName synTc)) schemas
                 _ -> Nothing
     _ -> Nothing
-  where
-    stripType t = case splitForAllTyCoVars t of
-        (_, inner) -> inner
 
--- | Extract the column's SMT sort from a @TExpr cols a@ Core expression.
 exprResultSort :: CoreExpr -> SmtSort
 exprResultSort e = case splitTyConApp_maybe (exprType e) of
     Just (tc, [_, aTy]) | occNameString (getOccName tc) == "TExpr" -> ghcTypeToSort aTy
@@ -220,16 +354,25 @@ ghcTypeToSort ty = case splitTyConApp_maybe ty of
         "Double" -> SReal
         "Float" -> SReal
         "Int" -> SInt
+        "Int8" -> SInt
+        "Int16" -> SInt
+        "Int32" -> SInt
+        "Int64" -> SInt
         "Integer" -> SInt
+        "Word" -> SInt
+        "Word8" -> SInt
+        "Word16" -> SInt
+        "Word32" -> SInt
+        "Word64" -> SInt
         "Text" -> SString
         "Bool" -> SBool
-        _ -> SInt
-    Nothing -> SInt
+        other -> SOpaque ("Sort_" ++ filter isAlphaNum other)
+    Nothing -> SOpaque "Sort_Opaque"
 
--- * Symbolic execution of TypedDataFrame pipelines in Core
+-- Symbolic execution of TypedDataFrame pipelines in Core
 
 execDF ::
-    M.Map String SchemaSpec ->
+    M.Map String LoadedSchema ->
     M.Map Var CoreExpr ->
     M.Map Var SymState ->
     M.Map Var CoreExpr ->
@@ -248,7 +391,6 @@ execDF schemas topExprs dfEnv exprEnv fnName expr = case peel expr of
         let exprEnv' = foldr (\(v, r) m -> M.insert v r m) exprEnv pairs
         execDF schemas topExprs dfEnv exprEnv' fnName body
     Case scrut _ _ alts -> do
-        -- Handle e.g. `case freeze @Schema raw of Right df -> ...`
         (mScrutSt, fs1) <- execDF schemas topExprs dfEnv exprEnv fnName scrut
         case alts of
             [Alt _ [v] rhs] -> do
@@ -270,41 +412,29 @@ execDF schemas topExprs dfEnv exprEnv fnName expr = case peel expr of
             Var f ->
                 let fName = occNameString (getOccName f)
                  in case (fName, valArgs) of
-                        -- x & g  ==>  g x
                         ("&", [x, g]) ->
                             execDF schemas topExprs dfEnv exprEnv fnName (App g x)
-                        -- g $ x  ==>  g x
                         ("$", [g, x]) ->
                             execDF schemas topExprs dfEnv exprEnv fnName (App g x)
-                        -- filter predExpr df
                         ("filter", [predExpr, dfExpr]) -> do
                             (mSt, fs) <- execDF schemas topExprs dfEnv exprEnv fnName dfExpr
                             case mSt of
                                 Nothing -> pure (Nothing, fs)
                                 Just st ->
-                                    case translatePred exprEnv topExprs (stColMap st) predExpr of
-                                        Just (p, divObs) -> do
-                                            let smtP = renderPredSMT (stColMap st) p
-                                                st' = addDivObligs divObs (addFilter smtP st)
-                                            pure (Just st', fs)
+                                    case coreToSmt exprEnv topExprs (stColMap st) predExpr of
+                                        Just (_, smtP, _, divObs) ->
+                                            pure (Just (addDivObligs divObs (addFilter smtP st)), fs)
                                         Nothing -> pure (Just st, fs)
-                        -- replaceColumn @"col" valExpr df
                         ("replaceColumn", [valExpr, dfExpr]) ->
                             execColWrite schemas topExprs dfEnv exprEnv fnName tyArgs valExpr dfExpr
-                        -- derive @"col" valExpr df
                         ("derive", [valExpr, dfExpr]) ->
                             execColWrite schemas topExprs dfEnv exprEnv fnName tyArgs valExpr dfExpr
-                        -- Row-preserving operations (keep all invariants!)
                         (op, [_, dfExpr])
                             | op `elem` ["sortBy", "take", "takeLast", "drop", "dropLast", "range", "topBy"] ->
                                 execDF schemas topExprs dfEnv exprEnv fnName dfExpr
-                        ("distinct", [dfExpr]) ->
-                            execDF schemas topExprs dfEnv exprEnv fnName dfExpr
-                        ("select", [dfExpr]) ->
-                            execDF schemas topExprs dfEnv exprEnv fnName dfExpr
-                        ("exclude", [dfExpr]) ->
-                            execDF schemas topExprs dfEnv exprEnv fnName dfExpr
-                        -- rename @"old" @"new" df
+                        (op, [dfExpr])
+                            | op `elem` ["distinct", "select", "exclude"] ->
+                                execDF schemas topExprs dfEnv exprEnv fnName dfExpr
                         ("rename", [dfExpr]) -> do
                             (mSt, fs) <- execDF schemas topExprs dfEnv exprEnv fnName dfExpr
                             let symNames = mapMaybe isStrLitTy tyArgs
@@ -317,17 +447,14 @@ execDF schemas topExprs dfEnv exprEnv fnName expr = case peel expr of
                                             Nothing -> stColMap st
                                      in pure (Just st{stColMap = colMap'}, fs)
                                 _ -> pure (mSt, fs)
-                        -- freeze / validate establish the target schema
                         (op, _)
                             | op `elem` ["freeze", "validate", "freezeWith", "validateWith"] ->
                                 case lookupSchemaType schemas (exprType appExpr) of
-                                    Just sp -> pure (Just (initStateFromSchema sp), [])
+                                    Just sp -> pure (Just (initStateFromSchema topExprs sp), [])
                                     Nothing -> pure (Nothing, [])
-                        -- forget drops accumulated path conditions
                         ("forget", [dfExpr]) -> do
                             (mSt, fs) <- execDF schemas topExprs dfEnv exprEnv fnName dfExpr
                             pure (fmap (\st -> st{stAsserts = [], stDivObligs = []}) mSt, fs)
-                        -- Modular call to f :: TypedDataFrame S1 -> S2
                         (_, [dfArg]) -> do
                             (mArgSt, fs1) <- execDF schemas topExprs dfEnv exprEnv fnName dfArg
                             let (fArgTys, fRetTy) = splitFunTys (dropForAlls (idType f))
@@ -338,17 +465,15 @@ execDF schemas topExprs dfEnv exprEnv fnName expr = case peel expr of
                                 mOut = lookupSchemaType schemas fRetTy
                             callFs <- case (mArgSt, mExpectedIn) of
                                 (Just argSt, Just inSpec) ->
-                                    checkStateAgainstSchema (fnName ++ " -> " ++ fName) inSpec argSt
+                                    checkStateAgainstSchema topExprs (fnName ++ " -> " ++ fName) inSpec argSt
                                 _ -> pure []
-                            let outSt = case mOut of
-                                    Just outSpec -> Just (initStateFromSchema outSpec)
-                                    Nothing -> Nothing
+                            let outSt = fmap (initStateFromSchema topExprs) mOut
                             pure (outSt, fs1 ++ callFs)
                         _ -> pure (Nothing, [])
             _ -> pure (Nothing, [])
 
 execColWrite ::
-    M.Map String SchemaSpec ->
+    M.Map String LoadedSchema ->
     M.Map Var CoreExpr ->
     M.Map Var SymState ->
     M.Map Var CoreExpr ->
@@ -365,20 +490,18 @@ execColWrite schemas topExprs dfEnv exprEnv fnName tyArgs valExpr dfExpr = do
     case (mSt, mColName) of
         (Just st, Just colName) ->
             let sort = exprResultSort valExpr
-             in case translateAExpr exprEnv topExprs (stColMap st) valExpr of
-                    Just (aexpr, divObs) ->
-                        let (eSort, smtTerm) = renderAExprSMT (stColMap st) aexpr
-                            finalSort = if sort == SReal || eSort == SReal then SReal else sort
+             in case coreToSmt exprEnv topExprs (stColMap st) valExpr of
+                    Just (eSort, smtTerm, prettyStr, divObs) ->
+                        let finalSort = if sort == SReal || eSort == SReal then SReal else sort
                             smtFinal =
                                 if finalSort == SReal && eSort == SInt
                                     then "(to_real " ++ smtTerm ++ ")"
                                     else smtTerm
                             st' =
                                 addDivObligs divObs $
-                                    addColDef colName finalSort smtFinal (prettyAExpr aexpr) st
+                                    addColDef colName finalSort smtFinal prettyStr st
                          in pure (Just st', fs)
                     Nothing ->
-                        -- Opaque expression (e.g. UDF): drop column facts
                         pure (Just (addOpaqueCol colName sort st), fs)
         _ -> pure (mSt, fs)
 
@@ -387,7 +510,6 @@ peel (Tick _ e) = peel e
 peel (Cast e _) = peel e
 peel e = e
 
--- | Like 'collectArgs', peeling 'Tick' and 'Cast' along the application spine.
 collectArgsPeeling :: CoreExpr -> (CoreExpr, [CoreExpr])
 collectArgsPeeling = go []
   where
@@ -396,26 +518,27 @@ collectArgsPeeling = go []
     go args (App f a) = go (a : args) f
     go args e = (e, args)
 
--- * Translating Core TExpr ASTs into DataFrame.Verify.AST
+-- Core TExpr -> SMT-LIB2 translator returning (sort, term, pretty, divObligs).
 
-translatePred ::
+coreToSmt ::
     M.Map Var CoreExpr ->
     M.Map Var CoreExpr ->
     M.Map String (String, SmtSort) ->
     CoreExpr ->
-    Maybe (Pred, [(String, String)])
-translatePred exprEnv topExprs colMap = go
+    Maybe (SmtSort, String, String, [(String, String)])
+coreToSmt exprEnv topExprs colMap = go
   where
     go e = case peel e of
+        Lit l -> literalToSmt l
         Var v
             | Just rhs <- M.lookup v exprEnv -> go (snd (collectBinders rhs))
             | Just rhs <- M.lookup v topExprs -> go (snd (collectBinders rhs))
-            | occNameString (getOccName v) == "True" -> Just (PBool True, [])
-            | occNameString (getOccName v) == "False" -> Just (PBool False, [])
+            | occNameString (getOccName v) == "True" -> Just (SBool, "true", "True", [])
+            | occNameString (getOccName v) == "False" -> Just (SBool, "false", "False", [])
         Let (NonRec v rhs) body ->
-            translatePred (M.insert v rhs exprEnv) topExprs colMap body
+            coreToSmt (M.insert v rhs exprEnv) topExprs colMap body
         Let (Rec pairs) body ->
-            translatePred (foldr (uncurry M.insert) exprEnv pairs) topExprs colMap body
+            coreToSmt (foldr (uncurry M.insert) exprEnv pairs) topExprs colMap body
         app ->
             let (hd, allArgs) = collectArgsPeeling app
                 tyArgs = [t | Type t <- allArgs]
@@ -434,262 +557,251 @@ translatePred exprEnv topExprs colMap = go
                                     | Just rhs <- M.lookup f exprEnv -> go (snd (collectBinders rhs))
                                     | Just rhs <- M.lookup f topExprs -> go (snd (collectBinders rhs))
                                 ("col", []) -> case mapMaybe isStrLitTy tyArgs of
-                                    (s : _) -> Just (PCol (unpackFS s), [])
+                                    (s : _) ->
+                                        let cName = unpackFS s
+                                         in case M.lookup cName colMap of
+                                                Just (vName, sort) -> Just (sort, vName, cName, [])
+                                                Nothing -> Just (SInt, cName, cName, [])
                                     _ -> Nothing
-                                ("lit", [a]) -> go a
+                                (wrap, [a])
+                                    | wrap
+                                        `elem` [ "lit"
+                                               , "I#"
+                                               , "D#"
+                                               , "F#"
+                                               , "IS"
+                                               , "fromInteger"
+                                               , "fromIntegral"
+                                               , "fromRational"
+                                               , "integerFromInt#"
+                                               , "unpackCString#"
+                                               , "pack"
+                                               , "fromString"
+                                               ] ->
+                                        go a
+                                (op, [nExpr, dExpr])
+                                    | op `elem` ["%", ":%"] -> do
+                                        n <- extractInt nExpr
+                                        d <- extractInt dExpr
+                                        if d /= 0
+                                            then
+                                                let r = n % d
+                                                 in Just (SReal, renderRational r, show (fromRational r :: Double), [])
+                                            else Nothing
                                 ("not", [a]) -> do
-                                    (p, obs) <- go a
-                                    Just (PNot p, obs)
+                                    (_, ta, pa, oa) <- go a
+                                    Just (SBool, "(not " ++ ta ++ ")", "not (" ++ pa ++ ")", oa)
+                                ("negate", [a]) -> do
+                                    (sa, ta, pa, oa) <- go a
+                                    Just (sa, "(- " ++ ta ++ ")", "-" ++ pa, oa)
+                                ("abs", [a]) -> do
+                                    (sa, ta, pa, oa) <- go a
+                                    let smt = case sa of
+                                            SReal -> "(ite (< " ++ ta ++ " 0.0) (- " ++ ta ++ ") " ++ ta ++ ")"
+                                            _ -> "(abs " ++ ta ++ ")"
+                                    Just (sa, smt, "abs(" ++ pa ++ ")", oa)
+                                ("length", [a]) -> do
+                                    (_, ta, pa, oa) <- go a
+                                    Just (SInt, "(str.len " ++ ta ++ ")", "length(" ++ pa ++ ")", oa)
+                                ("relu", [a]) -> do
+                                    (sa, ta, pa, oa) <- go a
+                                    let z = if sa == SReal then "0.0" else "0"
+                                    Just
+                                        ( sa
+                                        , "(ite (> " ++ ta ++ " " ++ z ++ ") " ++ ta ++ " " ++ z ++ ")"
+                                        , "relu(" ++ pa ++ ")"
+                                        , oa
+                                        )
+                                ("ifThenElse", [cExpr, tExpr, eExpr]) -> do
+                                    (_, tc, pc, oc) <- go cExpr
+                                    (st, tt, pt, ot) <- go tExpr
+                                    (se, te, pe, oe) <- go eExpr
+                                    let (sort, tt', te') = unifyArith (st, tt) (se, te)
+                                        ot' = [(desc, "(=> " ++ tc ++ " " ++ ob ++ ")") | (desc, ob) <- ot]
+                                        oe' = [(desc, "(=> (not " ++ tc ++ ") " ++ ob ++ ")") | (desc, ob) <- oe]
+                                    Just
+                                        ( sort
+                                        , "(ite " ++ tc ++ " " ++ tt' ++ " " ++ te' ++ ")"
+                                        , "if " ++ pc ++ " then " ++ pt ++ " else " ++ pe
+                                        , oc ++ ot' ++ oe'
+                                        )
+                                ("min", [a, b]) -> do
+                                    (sa, ta, pa, oa) <- go a
+                                    (sb, tb, pb, ob) <- go b
+                                    let (sort, ta', tb') = unifyArith (sa, ta) (sb, tb)
+                                    Just
+                                        ( sort
+                                        , "(ite (<= " ++ ta' ++ " " ++ tb' ++ ") " ++ ta' ++ " " ++ tb' ++ ")"
+                                        , "min(" ++ pa ++ ", " ++ pb ++ ")"
+                                        , oa ++ ob
+                                        )
+                                ("max", [a, b]) -> do
+                                    (sa, ta, pa, oa) <- go a
+                                    (sb, tb, pb, ob) <- go b
+                                    let (sort, ta', tb') = unifyArith (sa, ta) (sb, tb)
+                                    Just
+                                        ( sort
+                                        , "(ite (>= " ++ ta' ++ " " ++ tb' ++ ") " ++ ta' ++ " " ++ tb' ++ ")"
+                                        , "max(" ++ pa ++ ", " ++ pb ++ ")"
+                                        , oa ++ ob
+                                        )
                                 (op, [a, b])
                                     | op `elem` [".&&.", ".&&", "and", "&&"] -> do
-                                        (p1, o1) <- go a
-                                        (p2, o2) <- go b
-                                        Just (PAnd p1 p2, o1 ++ o2)
+                                        (_, ta, pa, oa) <- go a
+                                        (_, tb, pb, ob) <- go b
+                                        Just (SBool, "(and " ++ ta ++ " " ++ tb ++ ")", pa ++ " && " ++ pb, oa ++ ob)
                                     | op `elem` [".||.", ".||", "or", "||"] -> do
-                                        (p1, o1) <- go a
-                                        (p2, o2) <- go b
-                                        Just (POr p1 p2, o1 ++ o2)
-                                    | Just cmp <- matchCmp op -> do
-                                        (e1, o1) <- translateAExpr exprEnv topExprs colMap a
-                                        (e2, o2) <- translateAExpr exprEnv topExprs colMap b
-                                        Just (PCmp cmp e1 e2, o1 ++ o2)
-                                ("$", [g, x]) -> go (App g x)
-                                ("&", [x, g]) -> go (App g x)
-                                _ -> Nothing
-                    _ -> Nothing
-
-    matchCmp op
-        | op `elem` [".==.", ".==", "eq", "=="] = Just CEq
-        | op `elem` ["./=.", "./=", "/="] = Just CNe
-        | op `elem` [".<.", ".<", "lt", "<"] = Just CLt
-        | op `elem` [".<=.", ".<=", "leq", "<="] = Just CLe
-        | op `elem` [".>.", ".>", "gt", ">"] = Just CGt
-        | op `elem` [".>=.", ".>=", "geq", ">="] = Just CGe
-        | otherwise = Nothing
-
-translateAExpr ::
-    M.Map Var CoreExpr ->
-    M.Map Var CoreExpr ->
-    M.Map String (String, SmtSort) ->
-    CoreExpr ->
-    Maybe (AExpr, [(String, String)])
-translateAExpr exprEnv topExprs colMap = go
-  where
-    go e = case peel e of
-        Lit l -> literalToAExpr l
-        Var v
-            | Just rhs <- M.lookup v exprEnv -> go (snd (collectBinders rhs))
-            | Just rhs <- M.lookup v topExprs -> go (snd (collectBinders rhs))
-        Let (NonRec v rhs) body ->
-            translateAExpr (M.insert v rhs exprEnv) topExprs colMap body
-        Let (Rec pairs) body ->
-            translateAExpr (foldr (uncurry M.insert) exprEnv pairs) topExprs colMap body
-        app ->
-            let (hd, allArgs) = collectArgsPeeling app
-                tyArgs = [t | Type t <- allArgs]
-                valArgs =
-                    [ a
-                    | a <- allArgs
-                    , not (isTypeArg a)
-                    , not (isCoArg a)
-                    , not (isPredTy (exprType a))
-                    ]
-             in case peel hd of
-                    Var f ->
-                        let fn = occNameString (getOccName f)
-                         in case (fn, valArgs) of
-                                (_, [])
-                                    | Just rhs <- M.lookup f exprEnv -> go (snd (collectBinders rhs))
-                                    | Just rhs <- M.lookup f topExprs -> go (snd (collectBinders rhs))
-                                ("col", []) -> case mapMaybe isStrLitTy tyArgs of
-                                    (s : _) -> Just (ACol (unpackFS s), [])
-                                    _ -> Nothing
-                                ("lit", [a]) -> go a
-                                ("I#", [a]) -> go a
-                                ("D#", [a]) -> go a
-                                ("F#", [a]) -> go a
-                                ("IS", [a]) -> go a
-                                ("fromInteger", [a]) -> go a
-                                ("fromIntegral", [a]) -> go a
-                                ("fromRational", [a]) -> go a
-                                ("integerFromInt#", [a]) -> go a
-                                ("unpackCString#", [a]) -> go a
-                                ("pack", [a]) -> go a
-                                ("fromString", [a]) -> go a
-                                (op, [nExpr, dExpr]) | op `elem` ["%", ":%"] -> do
-                                    (AInt n, _) <- go nExpr
-                                    (AInt d, _) <- go dExpr
-                                    if d /= 0 then Just (AReal (n % d), []) else Nothing
-                                ("negate", [a]) -> do
-                                    (e1, o1) <- go a
-                                    Just (ANeg e1, o1)
-                                ("abs", [a]) -> do
-                                    (e1, o1) <- go a
-                                    Just (AAbs e1, o1)
-                                ("length", [a]) -> do
-                                    (e1, o1) <- go a
-                                    Just (ALen e1, o1)
-                                ("relu", [a]) -> do
-                                    (e1, o1) <- go a
-                                    Just (AIte (PCmp CGt e1 (AInt 0)) e1 (AInt 0), o1)
-                                ("ifThenElse", [cExpr, tExpr, eExpr]) -> do
-                                    (c, oc) <- translatePred exprEnv topExprs colMap cExpr
-                                    (t, ot) <- go tExpr
-                                    (f', of') <- go eExpr
-                                    -- Guard branch division obligations
-                                    let cSmt = renderPredSMT colMap c
-                                        ot' = [(desc, "(=> " ++ cSmt ++ " " ++ ob ++ ")") | (desc, ob) <- ot]
-                                        of'' = [(desc, "(=> (not " ++ cSmt ++ ") " ++ ob ++ ")") | (desc, ob) <- of']
-                                    Just (AIte c t f', oc ++ ot' ++ of'')
-                                ("min", [a, b]) -> do
-                                    (e1, o1) <- go a
-                                    (e2, o2) <- go b
-                                    Just (AIte (PCmp CLe e1 e2) e1 e2, o1 ++ o2)
-                                ("max", [a, b]) -> do
-                                    (e1, o1) <- go a
-                                    (e2, o2) <- go b
-                                    Just (AIte (PCmp CGe e1 e2) e1 e2, o1 ++ o2)
-                                (op, [a, b])
-                                    | op `elem` ["+", ".+.", ".+"] -> bin BAdd a b
-                                    | op `elem` ["-", ".-.", ".-"] -> bin BSub a b
-                                    | op `elem` ["*", ".*.", ".*"] -> bin BMul a b
+                                        (_, ta, pa, oa) <- go a
+                                        (_, tb, pb, ob) <- go b
+                                        Just
+                                            ( SBool
+                                            , "(or " ++ ta ++ " " ++ tb ++ ")"
+                                            , "(" ++ pa ++ " || " ++ pb ++ ")"
+                                            , oa ++ ob
+                                            )
+                                    | Just (smtOp, sym) <- matchCmp op -> do
+                                        (sa, ta, pa, oa) <- go a
+                                        (sb, tb, pb, ob) <- go b
+                                        let (_, ta', tb') = unifyArith (sa, ta) (sb, tb)
+                                            smt =
+                                                if smtOp == "/="
+                                                    then "(not (= " ++ ta' ++ " " ++ tb' ++ "))"
+                                                    else "(" ++ smtOp ++ " " ++ ta' ++ " " ++ tb' ++ ")"
+                                        Just (SBool, smt, pa ++ " " ++ sym ++ " " ++ pb, oa ++ ob)
+                                    | op `elem` ["+", ".+.", ".+"] -> binArith "+" a b
+                                    | op `elem` ["-", ".-.", ".-"] -> binArith "-" a b
+                                    | op `elem` ["*", ".*.", ".*"] -> binArith "*" a b
                                     | op `elem` ["/", "./.", "./"] -> do
-                                        (e1, o1) <- go a
-                                        (e2, o2) <- go b
-                                        let (sb, tb) = renderAExprSMT colMap e2
+                                        (sa, ta, pa, oa) <- go a
+                                        (sb, tb, pb, ob) <- go b
+                                        let ta' = toRealTerm sa ta
+                                            tb' = toRealTerm sb tb
                                             zero = if sb == SReal then "0.0" else "0"
                                             divOb =
-                                                ( "division by zero: " ++ prettyAExpr e2 ++ " /= 0"
+                                                ( "division by zero: " ++ pb ++ " /= 0"
                                                 , "(not (= " ++ tb ++ " " ++ zero ++ "))"
                                                 )
-                                        Just (ABin BDiv e1 e2, o1 ++ o2 ++ [divOb])
+                                        Just
+                                            ( SReal
+                                            , "(/ " ++ ta' ++ " " ++ tb' ++ ")"
+                                            , "(" ++ pa ++ " / " ++ pb ++ ")"
+                                            , oa ++ ob ++ [divOb]
+                                            )
                                 ("$", [g, x]) -> go (App g x)
                                 ("&", [x, g]) -> go (App g x)
                                 _ -> Nothing
                     _ -> Nothing
 
-    bin op a b = do
-        (e1, o1) <- go a
-        (e2, o2) <- go b
-        Just (ABin op e1 e2, o1 ++ o2)
+    binArith op a b = do
+        (sa, ta, pa, oa) <- go a
+        (sb, tb, pb, ob) <- go b
+        let (sort, ta', tb') = unifyArith (sa, ta) (sb, tb)
+        Just
+            ( sort
+            , "(" ++ op ++ " " ++ ta' ++ " " ++ tb' ++ ")"
+            , "(" ++ pa ++ " " ++ op ++ " " ++ pb ++ ")"
+            , oa ++ ob
+            )
 
-literalToAExpr :: Literal -> Maybe (AExpr, [(String, String)])
-literalToAExpr (LitNumber _ n) = Just (AInt n, [])
-literalToAExpr (LitFloat r) = Just (AReal r, [])
-literalToAExpr (LitDouble r) = Just (AReal r, [])
-literalToAExpr (LitString bs) = Just (AStr (BS.unpack bs), [])
-literalToAExpr _ = Nothing
+    matchCmp op
+        | op `elem` [".==.", ".==", "eq", "=="] = Just ("=", "==")
+        | op `elem` ["./=.", "./=", "/="] = Just ("/=", "/=")
+        | op `elem` [".<.", ".<", "lt", "<"] = Just ("<", "<")
+        | op `elem` [".<=.", ".<=", "leq", "<="] = Just ("<=", "<=")
+        | op `elem` [".>.", ".>", "gt", ">"] = Just (">", ">")
+        | op `elem` [".>=.", ".>=", "geq", ">="] = Just (">=", ">=")
+        | otherwise = Nothing
 
--- * Discharging proof obligations with Z3
+    extractInt ex = case peel ex of
+        Lit (LitNumber _ n) -> Just n
+        app -> case collectArgsPeeling app of
+            (Var f, allArgs)
+                | occNameString (getOccName f)
+                    `elem` ["I#", "IS", "fromInteger", "integerFromInt#"] ->
+                    case [ a
+                         | a <- allArgs
+                         , not (isTypeArg a)
+                         , not (isCoArg a)
+                         , not (isPredTy (exprType a))
+                         ] of
+                        [a] -> extractInt a
+                        _ -> Nothing
+            _ -> Nothing
+
+literalToSmt :: Literal -> Maybe (SmtSort, String, String, [(String, String)])
+literalToSmt (LitNumber _ n) =
+    let smt = if n < 0 then "(- " ++ show (abs n) ++ ")" else show n
+     in Just (SInt, smt, show n, [])
+literalToSmt (LitFloat r) = Just (SReal, renderRational r, show (fromRational r :: Double), [])
+literalToSmt (LitDouble r) = Just (SReal, renderRational r, show (fromRational r :: Double), [])
+literalToSmt (LitString bs) =
+    let s = BS.unpack bs
+     in Just (SString, "\"" ++ escapeStr s ++ "\"", show s, [])
+literalToSmt _ = Nothing
+
+-- Discharging proof obligations with Z3
 
 checkStateAgainstSchema ::
+    M.Map Var CoreExpr ->
     String ->
-    SchemaSpec ->
+    LoadedSchema ->
     SymState ->
     CoreM [VerifyFailure]
-checkStateAgainstSchema fnName targetSpec st = do
-    -- 1. Check all division-by-zero obligations accumulated along the pipeline
+checkStateAgainstSchema topExprs fnName targetSpec st = do
     divFailures <- forM (stDivObligs st) $ \(desc, obSmt) -> do
-        let q =
-                SmtQuery
-                    { sqVars = stVars st
-                    , sqColMap = stColMap st
-                    , sqAssertions = stAsserts st
-                    , sqObligation = obSmt
-                    }
-        res <- liftIO (checkObligation q)
-        pure $ case res of
-            Proven -> Nothing
-            Counterexample model ->
-                Just
-                    VerifyFailure
-                        { vfFunc = fnName
-                        , vfSchema = ssName targetSpec
-                        , vfColumn = "<division>"
-                        , vfRequired = desc
-                        , vfDerived = Nothing
-                        , vfModel = relevantModel st model
-                        , vfNote = Just "Denominator could be 0 on a valid input row."
-                        }
-            SolverUnknown msg ->
-                Just
-                    VerifyFailure
-                        { vfFunc = fnName
-                        , vfSchema = ssName targetSpec
-                        , vfColumn = "<division>"
-                        , vfRequired = desc
-                        , vfDerived = Nothing
-                        , vfModel = []
-                        , vfNote = Just ("Z3 returned unknown: " ++ msg)
-                        }
-            SolverError msg ->
-                Just
-                    VerifyFailure
-                        { vfFunc = fnName
-                        , vfSchema = ssName targetSpec
-                        , vfColumn = "<division>"
-                        , vfRequired = desc
-                        , vfDerived = Nothing
-                        , vfModel = []
-                        , vfNote = Just ("Z3 error: " ++ msg)
-                        }
+        res <- liftIO (checkObligation (SmtQuery (stVars st) (stAsserts st) obSmt))
+        pure $
+            toFailure
+                fnName
+                (lsName targetSpec)
+                "<division>"
+                desc
+                Nothing
+                (Just "Denominator could be 0 on a valid input row.")
+                st
+                res
 
-    -- 2. Check every declared invariant of targetSpec
-    invFailures <- forM (allSchemaPreds targetSpec) $ \(origin, p) -> do
-        let obSmt = renderPredSMT (stColMap st) p
-            q =
-                SmtQuery
-                    { sqVars = stVars st
-                    , sqColMap = stColMap st
-                    , sqAssertions = stAsserts st
-                    , sqObligation = obSmt
-                    }
-        res <- liftIO (checkObligation q)
-        pure $ case res of
-            Proven -> Nothing
-            Counterexample model ->
-                Just
-                    VerifyFailure
-                        { vfFunc = fnName
-                        , vfSchema = ssName targetSpec
-                        , vfColumn = origin
-                        , vfRequired = prettyPred p
-                        , vfDerived = M.lookup origin (stDerived st)
-                        , vfModel = relevantModel st model
-                        , vfNote = Nothing
-                        }
-            SolverUnknown msg ->
-                Just
-                    VerifyFailure
-                        { vfFunc = fnName
-                        , vfSchema = ssName targetSpec
-                        , vfColumn = origin
-                        , vfRequired = prettyPred p
-                        , vfDerived = M.lookup origin (stDerived st)
-                        , vfModel = []
-                        , vfNote = Just ("Z3 returned unknown: " ++ msg)
-                        }
-            SolverError msg ->
-                Just
-                    VerifyFailure
-                        { vfFunc = fnName
-                        , vfSchema = ssName targetSpec
-                        , vfColumn = origin
-                        , vfRequired = prettyPred p
-                        , vfDerived = M.lookup origin (stDerived st)
-                        , vfModel = []
-                        , vfNote = Just ("Z3 error: " ++ msg)
-                        }
+    invFailures <- forM (lsRules targetSpec) $ \(origin, ruleExpr) ->
+        case coreToSmt M.empty topExprs (stColMap st) ruleExpr of
+            Nothing -> pure Nothing
+            Just (_, obSmt, prettyRule, _) -> do
+                res <- liftIO (checkObligation (SmtQuery (stVars st) (stAsserts st) obSmt))
+                pure $
+                    toFailure
+                        fnName
+                        (lsName targetSpec)
+                        origin
+                        prettyRule
+                        (M.lookup origin (stDerived st))
+                        Nothing
+                        st
+                        res
 
     pure (catMaybes (divFailures ++ invFailures))
 
--- | Filter Z3 model to declared SSA variables in declaration order.
+toFailure ::
+    String ->
+    String ->
+    String ->
+    String ->
+    Maybe String ->
+    Maybe String ->
+    SymState ->
+    SmtResult ->
+    Maybe VerifyFailure
+toFailure _ _ _ _ _ _ _ Proven = Nothing
+toFailure fn sch col req drv note st (Counterexample model) =
+    Just (VerifyFailure fn sch col req drv (relevantModel st model) note)
+toFailure fn sch col req drv _ _ (SolverUnknown errMsg) =
+    Just
+        (VerifyFailure fn sch col req drv [] (Just ("Z3 returned unknown: " ++ errMsg)))
+toFailure fn sch col req drv _ _ (SolverError errMsg) =
+    Just (VerifyFailure fn sch col req drv [] (Just ("Z3 error: " ++ errMsg)))
+
 relevantModel :: SymState -> [(String, String)] -> [(String, String)]
 relevantModel st model =
     let m = M.fromList model
      in [(svName v, val) | v <- stVars st, Just val <- [M.lookup (svName v) m]]
-
--- * Error formatting
 
 renderFailures :: [VerifyFailure] -> SDoc
 renderFailures fs =

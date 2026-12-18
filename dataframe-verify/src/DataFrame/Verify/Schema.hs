@@ -1,18 +1,21 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TemplateHaskellQuotes #-}
 {-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeOperators #-}
 
--- | @[schema| ... |]@ quasiquoter and runtime boundary validation.
+-- | @[schema| ... |]@ quasiquoter and vectorized runtime boundary validation.
 module DataFrame.Verify.Schema (
     -- * Quasiquoter
     schema,
 
     -- * Runtime boundary validation
+    Rule,
     HasRefinements (..),
     VerifyError (..),
     Violation (..),
@@ -23,42 +26,44 @@ module DataFrame.Verify.Schema (
     validateWith,
     forget,
     renderVerifyError,
-
-    -- * Parser (exposed for testing)
-    parseSchemaBlock,
 ) where
 
 import Control.Exception (Exception, throwIO)
 import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace, toLower)
 import Data.Kind (Type)
 import Data.List (dropWhileEnd)
-import qualified Data.Map.Strict as M
 import Data.Ratio ((%))
 import qualified Data.Text as T
-import qualified Data.Vector as V
+import Data.Type.Equality (testEquality, type (:~:) (Refl))
+import qualified Data.Vector.Unboxed as VU
 import GHC.TypeLits (Symbol)
 import qualified Language.Haskell.TH as TH
 import Language.Haskell.TH.Quote (QuasiQuoter (..))
-import Language.Haskell.TH.Syntax (lift)
+import Type.Reflection (typeRep)
 
+import qualified DataFrame.Internal.Column as C
 import qualified DataFrame.Internal.DataFrame as D
+import DataFrame.Internal.Interpreter (interpret)
+import qualified DataFrame.Typed.Core as TC
+import qualified DataFrame.Typed.Expr as TE
+import qualified DataFrame.Typed.Expr.Extra as TEX
 import DataFrame.Typed.Freeze (freezeWithError, thaw)
-import DataFrame.Typed.Record (requireColumn)
 import DataFrame.Typed.Schema (KnownSchema)
-import DataFrame.Typed.Types (TypedDataFrame)
+import DataFrame.Typed.Types (TExpr (..), TypedDataFrame)
 
-import DataFrame.Verify.AST
+-- Runtime boundary validation (reusing dataframe-core's interpret)
 
--- * Runtime boundary validation
+-- | A named invariant over schema @cols@: @(originColumnOrWhere, expr)@.
+type Rule cols = (T.Text, TExpr cols Bool)
 
 class (KnownSchema cols) => HasRefinements (cols :: [(Symbol, Type)]) where
-    schemaSpec :: SchemaSpec
+    refinementRules :: [Rule cols]
 
 data Violation = Violation
-    { violRule :: T.Text
+    { violOrigin :: T.Text
+    , violRule :: T.Text
     , violCount :: Int
     , violRows :: [Int]
-    , violSamples :: [T.Text]
     }
     deriving (Eq, Show)
 
@@ -69,13 +74,13 @@ data VerifyError
 
 instance Exception VerifyError
 
--- | Validate an untyped dataframe against schema @cols@ and its refinements.
+-- | Validate an untyped dataframe against @cols@ and all its refinements.
 freeze ::
     forall cols.
     (HasRefinements cols) =>
     D.DataFrame ->
     Either VerifyError (TypedDataFrame cols)
-freeze = freezeWith @cols (schemaSpec @cols)
+freeze = freezeWith @cols (refinementRules @cols)
 
 -- | Like 'freeze', throwing 'VerifyError' on failure.
 freezeOrThrow ::
@@ -85,16 +90,16 @@ freezeOrThrow ::
     IO (TypedDataFrame cols)
 freezeOrThrow = either throwIO pure . freeze @cols
 
--- | Validate using an explicit 'SchemaSpec'.
+-- | Validate using an explicit list of 'Rule's.
 freezeWith ::
     forall cols.
     (KnownSchema cols) =>
-    SchemaSpec ->
+    [Rule cols] ->
     D.DataFrame ->
     Either VerifyError (TypedDataFrame cols)
-freezeWith spec raw = do
+freezeWith rules raw = do
     typed <- either (Left . SchemaMismatch) Right (freezeWithError @cols raw)
-    validateWith spec typed
+    validateWith rules typed
 
 -- | Re-validate an already-typed dataframe against @cols@'s refinements.
 validate ::
@@ -102,20 +107,59 @@ validate ::
     (HasRefinements cols) =>
     TypedDataFrame cols ->
     Either VerifyError (TypedDataFrame cols)
-validate = validateWith (schemaSpec @cols)
+validate = validateWith (refinementRules @cols)
 
--- | Validate a typed dataframe against an explicit 'SchemaSpec'.
+-- | Validate a typed dataframe using @dataframe-core@'s vectorized 'interpret'.
 validateWith ::
-    SchemaSpec ->
+    [Rule cols] ->
     TypedDataFrame cols ->
     Either VerifyError (TypedDataFrame cols)
-validateWith spec typed =
-    case checkSchemaRuntime spec (thaw typed) of
-        Left err -> Left (SchemaMismatch err)
-        Right [] -> Right typed
-        Right vs -> Left (RefinementViolations vs)
+validateWith rules typed =
+    let df = thaw typed
+        -- Ensure Double columns are finite so the SMT Real model is sound.
+        finiteViols :: [Violation]
+        finiteViols = concatMap checkFinite (D.columnNames df)
+        checkFinite name = case D.getColumn name df of
+            Just (C.UnboxedColumn _ (vec :: VU.Vector c)) ->
+                case testEquality (typeRep @c) (typeRep @Double) of
+                    Just Refl ->
+                        let bad = VU.findIndices (\x -> isNaN x || isInfinite x) vec
+                         in [ Violation
+                                { violOrigin = name
+                                , violRule = name <> " is finite (not NaN/Inf)"
+                                , violCount = VU.length bad
+                                , violRows = VU.toList (VU.take 5 bad)
+                                }
+                            | not (VU.null bad)
+                            ]
+                    Nothing -> []
+            _ -> []
+        ruleViols = concatMap (checkRule df) rules
+     in case finiteViols ++ ruleViols of
+            [] -> Right typed
+            vs -> Left (RefinementViolations vs)
 
--- | Runtime identity; signals the plugin to drop accumulated path conditions.
+checkRule :: D.DataFrame -> Rule cols -> [Violation]
+checkRule df (origin, expr@(TExpr rawExpr)) =
+    case interpret df rawExpr of
+        Left err ->
+            [Violation origin (T.pack (show err)) 0 []]
+        Right (C.TColumn col) ->
+            case C.toVector @Bool @VU.Vector col of
+                Left err ->
+                    [Violation origin (T.pack (show err)) 0 []]
+                Right flags ->
+                    let bad = VU.findIndices not flags
+                     in [ Violation
+                            { violOrigin = origin
+                            , violRule = T.pack (TC.prettyPrint expr)
+                            , violCount = VU.length bad
+                            , violRows = VU.toList (VU.take 5 bad)
+                            }
+                        | not (VU.null bad)
+                        ]
+
+-- | Identity at runtime; tells the plugin to drop accumulated path conditions.
 forget :: TypedDataFrame cols -> TypedDataFrame cols
 forget = id
 {-# NOINLINE forget #-}
@@ -128,185 +172,19 @@ renderVerifyError (RefinementViolations vs) =
             : map renderOne vs
   where
     renderOne v =
-        "  ["
+        "  "
+            <> violOrigin v
+            <> "  ["
             <> violRule v
             <> "]  "
             <> tshow (violCount v)
-            <> " row(s), e.g. "
-            <> T.intercalate
-                ", "
-                [ "row " <> tshow i <> " (" <> s <> ")"
-                | (i, s) <- zip (violRows v) (violSamples v)
-                ]
+            <> " row(s), e.g. rows "
+            <> tshow (violRows v)
 
 tshow :: (Show a) => a -> T.Text
 tshow = T.pack . show
 
--- * Runtime predicate evaluator
-
-data ColVec
-    = VInt (V.Vector Int)
-    | VInteger (V.Vector Integer)
-    | VDouble (V.Vector Double)
-    | VText (V.Vector T.Text)
-    | VBool (V.Vector Bool)
-
-data Val
-    = ValInt Integer
-    | ValReal Double
-    | ValStr T.Text
-    | ValBool Bool
-
-checkSchemaRuntime :: SchemaSpec -> D.DataFrame -> Either T.Text [Violation]
-checkSchemaRuntime spec df = do
-    cols <- M.fromList <$> mapM loadCol (ssCols spec)
-    let nRows = case M.elems cols of
-            [] -> 0
-            (v : _) -> vecLen v
-        -- Always check Double columns for NaN / Inf so SMT Real model is sound
-        finiteChecks =
-            [ Violation
-                { violRule = T.pack (csName c ++ " is finite (not NaN/Inf)")
-                , violCount = length bad
-                , violRows = take 5 bad
-                , violSamples = map (sampleRow cols [csName c]) (take 5 bad)
-                }
-            | c <- ssCols spec
-            , csType c == TyDouble
-            , Just (VDouble vec) <- [M.lookup (csName c) cols]
-            , let bad = [i | i <- [0 .. nRows - 1], let x = vec V.! i, isNaN x || isInfinite x]
-            , not (null bad)
-            ]
-        predChecks =
-            [ Violation
-                { violRule = T.pack (prettyPred p)
-                , violCount = length bad
-                , violRows = take 5 bad
-                , violSamples = map (sampleRow cols (predCols p)) (take 5 bad)
-                }
-            | (_origin, p) <- allSchemaPreds spec
-            , let bad = [i | i <- [0 .. nRows - 1], not (evalPred cols i p)]
-            , not (null bad)
-            ]
-    Right (finiteChecks ++ predChecks)
-  where
-    loadCol c = do
-        let name = T.pack (csName c)
-        vec <- case csType c of
-            TyInt -> VInt <$> requireColumn @Int name df
-            TyInteger -> VInteger <$> requireColumn @Integer name df
-            TyDouble -> VDouble <$> requireColumn @Double name df
-            TyText -> VText <$> requireColumn @T.Text name df
-            TyBool -> VBool <$> requireColumn @Bool name df
-        pure (csName c, vec)
-
-    vecLen (VInt v) = V.length v
-    vecLen (VInteger v) = V.length v
-    vecLen (VDouble v) = V.length v
-    vecLen (VText v) = V.length v
-    vecLen (VBool v) = V.length v
-
-sampleRow :: M.Map String ColVec -> [String] -> Int -> T.Text
-sampleRow cols names idx =
-    T.intercalate
-        ", "
-        [T.pack n <> "=" <> showAt (cols M.! n) idx | n <- names, M.member n cols]
-  where
-    showAt (VInt v) i = tshow (v V.! i)
-    showAt (VInteger v) i = tshow (v V.! i)
-    showAt (VDouble v) i = tshow (v V.! i)
-    showAt (VText v) i = tshow (v V.! i)
-    showAt (VBool v) i = tshow (v V.! i)
-
-predCols :: Pred -> [String]
-predCols = go []
-  where
-    add x xs = if x `elem` xs then xs else xs ++ [x]
-    go acc (PBool _) = acc
-    go acc (PCol s) = add s acc
-    go acc (PNot p) = go acc p
-    go acc (PAnd a b) = go (go acc a) b
-    go acc (POr a b) = go (go acc a) b
-    go acc (PImp a b) = go (go acc a) b
-    go acc (PCmp _ a b) = goA (goA acc a) b
-    goA acc (ACol s) = add s acc
-    goA acc (AInt _) = acc
-    goA acc (AReal _) = acc
-    goA acc (AStr _) = acc
-    goA acc (ALen e) = goA acc e
-    goA acc (AAbs e) = goA acc e
-    goA acc (ANeg e) = goA acc e
-    goA acc (ABin _ a b) = goA (goA acc a) b
-    goA acc (AIte c t e) = goA (goA (go acc c) t) e
-
-evalPred :: M.Map String ColVec -> Int -> Pred -> Bool
-evalPred cols i = go
-  where
-    go (PBool b) = b
-    go (PCol s) = case cols M.! s of
-        VBool v -> v V.! i
-        _ -> False
-    go (PNot p) = not (go p)
-    go (PAnd a b) = go a && go b
-    go (POr a b) = go a || go b
-    go (PImp a b) = not (go a) || go b
-    go (PCmp op a b) = cmpVal op (evalAExpr cols i a) (evalAExpr cols i b)
-
-evalAExpr :: M.Map String ColVec -> Int -> AExpr -> Val
-evalAExpr cols i = go
-  where
-    go (ACol s) = case cols M.! s of
-        VInt v -> ValInt (fromIntegral (v V.! i))
-        VInteger v -> ValInt (v V.! i)
-        VDouble v -> ValReal (v V.! i)
-        VText v -> ValStr (v V.! i)
-        VBool v -> ValBool (v V.! i)
-    go (AInt n) = ValInt n
-    go (AReal r) = ValReal (fromRational r)
-    go (AStr s) = ValStr (T.pack s)
-    go (ALen e) = case go e of
-        ValStr t -> ValInt (fromIntegral (T.length t))
-        _ -> ValInt 0
-    go (AAbs e) = case go e of
-        ValInt n -> ValInt (abs n)
-        ValReal x -> ValReal (abs x)
-        v -> v
-    go (ANeg e) = case go e of
-        ValInt n -> ValInt (negate n)
-        ValReal x -> ValReal (negate x)
-        v -> v
-    go (ABin op a b) = binVal op (go a) (go b)
-    go (AIte c t e) = if evalPred cols i c then go t else go e
-
-toDouble :: Val -> Double
-toDouble (ValReal x) = x
-toDouble (ValInt n) = fromIntegral n
-toDouble _ = 0
-
-binVal :: BinOp -> Val -> Val -> Val
-binVal BAdd (ValInt a) (ValInt b) = ValInt (a + b)
-binVal BSub (ValInt a) (ValInt b) = ValInt (a - b)
-binVal BMul (ValInt a) (ValInt b) = ValInt (a * b)
-binVal BDiv a b = ValReal (toDouble a / toDouble b)
-binVal BAdd a b = ValReal (toDouble a + toDouble b)
-binVal BSub a b = ValReal (toDouble a - toDouble b)
-binVal BMul a b = ValReal (toDouble a * toDouble b)
-
-cmpVal :: CmpOp -> Val -> Val -> Bool
-cmpVal op (ValInt a) (ValInt b) = applyCmp op a b
-cmpVal op (ValStr a) (ValStr b) = applyCmp op a b
-cmpVal op (ValBool a) (ValBool b) = applyCmp op a b
-cmpVal op a b = applyCmp op (toDouble a) (toDouble b)
-
-applyCmp :: (Ord a) => CmpOp -> a -> a -> Bool
-applyCmp CEq = (==)
-applyCmp CNe = (/=)
-applyCmp CLt = (<)
-applyCmp CLe = (<=)
-applyCmp CGt = (>)
-applyCmp CGe = (>=)
-
--- * [schema| ... |] QuasiQuoter
+-- [schema| ... |] QuasiQuoter (compiles directly to type + TExpr rules)
 
 schema :: QuasiQuoter
 schema =
@@ -320,105 +198,106 @@ schema =
 quoteSchemaDec :: String -> TH.Q [TH.Dec]
 quoteSchemaDec raw = case parseSchemaBlock raw of
     Left err -> fail ("Invalid [schema| ... |] block: " ++ err)
-    Right spec -> do
-        let name = TH.mkName (ssName spec)
-            specValName = TH.mkName (lowerFirst (ssName spec) ++ "Spec")
-            schemaListTy = foldr consCol TH.PromotedNilT (ssCols spec)
+    Right (sName, cols, whereStrs) -> do
+        let name = TH.mkName sName
+            rulesName = TH.mkName (lowerFirst sName ++ "Rules")
+        colPairs <- mapM (\(cName, tyStr, _) -> (,) cName <$> parseTHType tyStr) cols
+        let schemaListTy = foldr consCol TH.PromotedNilT colPairs
             typeDec = TH.TySynD name [] schemaListTy
-        specExp <- lift spec
-        let annDec = TH.PragmaD (TH.AnnP TH.ModuleAnnotation specExp)
-            specSig = TH.SigD specValName (TH.ConT ''SchemaSpec)
-            specVal = TH.ValD (TH.VarP specValName) (TH.NormalB specExp) []
+            rawRules =
+                [(cName, pStr) | (cName, _, Just pStr) <- cols]
+                    ++ [("where", wStr) | wStr <- whereStrs]
+        ruleExps <- mapM compileRule rawRules
+        let rulesListExp = TH.ListE ruleExps
+            rulesSig =
+                TH.SigD rulesName (TH.AppT TH.ListT (TH.AppT (TH.ConT ''Rule) (TH.ConT name)))
+            rulesVal = TH.ValD (TH.VarP rulesName) (TH.NormalB rulesListExp) []
+            rulesInl = TH.PragmaD (TH.InlineP rulesName TH.Inlinable TH.FunLike TH.AllPhases)
             instDec =
                 TH.InstanceD
                     Nothing
                     []
                     (TH.AppT (TH.ConT ''HasRefinements) (TH.ConT name))
-                    [TH.ValD (TH.VarP 'schemaSpec) (TH.NormalB (TH.VarE specValName)) []]
-        pure [typeDec, annDec, specSig, specVal, instDec]
+                    [TH.ValD (TH.VarP 'refinementRules) (TH.NormalB (TH.VarE rulesName)) []]
+        pure [typeDec, rulesSig, rulesVal, rulesInl, instDec]
   where
-    consCol c rest =
+    consCol (cName, ty) rest =
         let pairTy =
                 TH.AppT
-                    (TH.AppT (TH.PromotedTupleT 2) (TH.LitT (TH.StrTyLit (csName c))))
-                    (colTypeToTH (csType c))
+                    (TH.AppT (TH.PromotedTupleT 2) (TH.LitT (TH.StrTyLit cName)))
+                    ty
          in TH.AppT (TH.AppT TH.PromotedConsT pairTy) rest
 
-    colTypeToTH TyInt = TH.ConT ''Int
-    colTypeToTH TyInteger = TH.ConT ''Integer
-    colTypeToTH TyDouble = TH.ConT ''Double
-    colTypeToTH TyText = TH.ConT ''T.Text
-    colTypeToTH TyBool = TH.ConT ''Bool
+    compileRule (origin, pStr) = case compilePredToTH pStr of
+        Left err -> fail ("Invalid predicate '" ++ pStr ++ "': " ++ err)
+        Right pExp ->
+            pure $
+                TH.TupE
+                    [ Just (TH.AppE (TH.VarE 'T.pack) (TH.LitE (TH.StringL origin)))
+                    , Just pExp
+                    ]
 
     lowerFirst [] = "schema"
     lowerFirst (c : cs) = toLower c : cs
 
--- * Simple, dependency-free parser for [schema| ... |]
+-- | Parse an open Haskell type expression (e.g. @Double@, @Maybe Int@, @Day@).
+parseTHType :: String -> TH.Q TH.Type
+parseTHType s = case words s of
+    [] -> fail "empty column type"
+    [t] -> resolveTypeCon t
+    (t : args) -> do
+        hd <- resolveTypeCon t
+        argTys <- mapM (resolveTypeCon . stripParens) args
+        pure (foldl TH.AppT hd argTys)
+  where
+    stripParens = dropWhileEnd (== ')') . dropWhile (== '(')
+    resolveTypeCon "Text" = pure (TH.ConT ''T.Text)
+    resolveTypeCon name = pure (TH.ConT (TH.mkName name))
 
-parseSchemaBlock :: String -> Either String SchemaSpec
+-- Schema block & predicate-to-TH-TExpr parser
+
+parseSchemaBlock ::
+    String -> Either String (String, [(String, String, Maybe String)], [String])
 parseSchemaBlock input = do
     let ls = filter (not . null) (map stripComment (lines input))
     case ls of
         [] -> Left "empty schema block"
         (hdr : rest) -> do
-            name <- parseHeader hdr
-            (cols, wheres) <- parseBody rest
+            name <- case words hdr of
+                [n, "where"] -> Right n
+                [n] -> Right n
+                _ -> Left ("expected '<SchemaName> where', got: " ++ hdr)
+            (cols, wheres) <- goCols [] rest
             if null cols
                 then Left "schema must declare at least one column"
-                else Right (SchemaSpec name cols wheres)
+                else Right (name, cols, wheres)
   where
     stripComment = trim . takeWhileNotComment
     takeWhileNotComment [] = []
     takeWhileNotComment ('-' : '-' : _) = []
     takeWhileNotComment (c : cs) = c : takeWhileNotComment cs
 
-    parseHeader s = case words s of
-        [n, "where"] -> Right n
-        [n] -> Right n
-        _ -> Left ("expected '<SchemaName> where', got: " ++ s)
+    goCols acc [] = Right (reverse acc, [])
+    goCols acc (l : ls)
+        | l == "where" = Right (reverse acc, ls)
+        | otherwise = do
+            c <- parseColLine l
+            goCols (c : acc) ls
 
-    parseBody = goCols []
-      where
-        goCols acc [] = Right (reverse acc, [])
-        goCols acc (l : ls)
-            | l == "where" = do
-                ws <- mapM parsePredLine ls
-                Right (reverse acc, ws)
-            | otherwise = do
-                c <- parseColLine l
-                goCols (c : acc) ls
-
-    parseColLine l =
-        case break (== ':') l of
-            (lhs, ':' : rhs) -> do
-                let cName = trim lhs
-                    rhs' = trim rhs
-                (tyTok, maybeWhere) <- splitTypeAndWhere rhs'
-                ty <- parseColType tyTok
-                preds <- case maybeWhere of
-                    Nothing -> Right []
-                    Just pStr -> (: []) <$> parsePredLine pStr
-                Right (ColSpec cName ty preds)
-            _ -> Left ("expected 'col : Type [where pred]', got: " ++ l)
-
-    splitTypeAndWhere s = case words s of
-        [] -> Left "missing column type"
-        (t : rest) -> case rest of
-            [] -> Right (t, Nothing)
-            ("where" : pWords) -> Right (t, Just (unwords pWords))
-            _ -> Left ("unexpected tokens after type '" ++ t ++ "': " ++ unwords rest)
-
-    parseColType "Int" = Right TyInt
-    parseColType "Integer" = Right TyInteger
-    parseColType "Double" = Right TyDouble
-    parseColType "Text" = Right TyText
-    parseColType "Bool" = Right TyBool
-    parseColType other = Left ("unsupported column type: " ++ other)
+    parseColLine l = case break (== ':') l of
+        (lhs, ':' : rhs) ->
+            let cName = trim lhs
+                ws = words (trim rhs)
+                (tyWords, rest) = break (== "where") ws
+             in case (tyWords, rest) of
+                    ([], _) -> Left ("missing type for column '" ++ cName ++ "'")
+                    (_, []) -> Right (cName, unwords tyWords, Nothing)
+                    (_, "where" : pWords) -> Right (cName, unwords tyWords, Just (unwords pWords))
+                    _ -> Left ("unexpected syntax in column line: " ++ l)
+        _ -> Left ("expected 'col : Type [where pred]', got: " ++ l)
 
 trim :: String -> String
 trim = dropWhileEnd isSpace . dropWhile isSpace
-
--- * Expression / Predicate lexer & recursive-descent parser
 
 data Tok
     = TIdent String
@@ -472,51 +351,49 @@ lexOp (c : rest)
     | otherwise = Left ("unexpected character: " ++ [c])
 lexOp [] = Right []
 
-parsePredLine :: String -> Either String Pred
-parsePredLine s = do
+-- | Compile a predicate string directly into a TH @TExpr cols Bool@ expression.
+compilePredToTH :: String -> Either String TH.Exp
+compilePredToTH s = do
     toks <- tokenize s
-    (p, rest) <- pImp toks
+    (e, rest) <- pImp toks
     case rest of
-        [] -> Right p
-        _ ->
-            Left
-                ("unexpected trailing tokens in '" ++ s ++ "': " ++ unwords (map show rest))
+        [] -> Right e
+        _ -> Left ("unexpected trailing tokens: " ++ unwords (map show rest))
 
-pImp :: [Tok] -> Either String (Pred, [Tok])
+pImp :: [Tok] -> Either String (TH.Exp, [Tok])
 pImp toks = do
     (lhs, rest) <- pOr toks
     case rest of
         (TOp "==>" : rest') -> do
             (rhs, rest'') <- pImp rest'
-            Right (PImp lhs rhs, rest'')
+            Right (app2 '(TE..||.) (TH.AppE (TH.VarE 'TE.not) lhs) rhs, rest'')
         _ -> Right (lhs, rest)
 
-pOr :: [Tok] -> Either String (Pred, [Tok])
+pOr :: [Tok] -> Either String (TH.Exp, [Tok])
 pOr toks = do
     (lhs, rest) <- pAnd toks
     case rest of
         (TOp "||" : rest') -> do
             (rhs, rest'') <- pOr rest'
-            Right (POr lhs rhs, rest'')
+            Right (app2 '(TE..||.) lhs rhs, rest'')
         _ -> Right (lhs, rest)
 
-pAnd :: [Tok] -> Either String (Pred, [Tok])
+pAnd :: [Tok] -> Either String (TH.Exp, [Tok])
 pAnd toks = do
     (lhs, rest) <- pNot toks
     case rest of
         (TOp "&&" : rest') -> do
             (rhs, rest'') <- pAnd rest'
-            Right (PAnd lhs rhs, rest'')
+            Right (app2 '(TE..&&.) lhs rhs, rest'')
         _ -> Right (lhs, rest)
 
-pNot :: [Tok] -> Either String (Pred, [Tok])
+pNot :: [Tok] -> Either String (TH.Exp, [Tok])
 pNot (TIdent "not" : rest) = do
     (p, rest') <- pNot rest
-    Right (PNot p, rest')
-pNot (TIdent "True" : rest) = Right (PBool True, rest)
-pNot (TIdent "False" : rest) = Right (PBool False, rest)
+    Right (TH.AppE (TH.VarE 'TE.not) p, rest')
+pNot (TIdent "True" : rest) = Right (TH.AppE (TH.VarE 'TE.lit) (TH.ConE 'True), rest)
+pNot (TIdent "False" : rest) = Right (TH.AppE (TH.VarE 'TE.lit) (TH.ConE 'False), rest)
 pNot (TLParen : rest) =
-    -- Parentheses wrap either a predicate (a || b) or an expr (a + b) > 0
     case pImp rest of
         Right (p, TRParen : rest')
             | not (startsWithArithOrCmp rest') -> Right (p, rest')
@@ -527,57 +404,55 @@ startsWithArithOrCmp :: [Tok] -> Bool
 startsWithArithOrCmp (TOp op : _) = op `elem` ["+", "-", "*", "/", "==", "/=", "<", "<=", ">", ">="]
 startsWithArithOrCmp _ = False
 
-pCmp :: [Tok] -> Either String (Pred, [Tok])
+pCmp :: [Tok] -> Either String (TH.Exp, [Tok])
 pCmp toks = do
     (lhs, rest) <- pAdd toks
     case rest of
-        (TOp op : rest') | Just cmp <- toCmp op -> do
+        (TOp op : rest') | Just cmpName <- toCmp op -> do
             (rhs, rest'') <- pAdd rest'
-            Right (PCmp cmp lhs rhs, rest'')
-        _ -> case lhs of
-            ACol name -> Right (PCol name, rest)
-            _ -> Left ("expected comparison operator after " ++ prettyAExpr lhs)
+            Right (app2 cmpName lhs rhs, rest'')
+        _ -> Right (lhs, rest)
   where
-    toCmp "==" = Just CEq
-    toCmp "/=" = Just CNe
-    toCmp "<" = Just CLt
-    toCmp "<=" = Just CLe
-    toCmp ">" = Just CGt
-    toCmp ">=" = Just CGe
+    toCmp "==" = Just '(TE..==.)
+    toCmp "/=" = Just '(TE../=.)
+    toCmp "<" = Just '(TE..<.)
+    toCmp "<=" = Just '(TE..<=.)
+    toCmp ">" = Just '(TE..>.)
+    toCmp ">=" = Just '(TE..>=.)
     toCmp _ = Nothing
 
-pAdd :: [Tok] -> Either String (AExpr, [Tok])
+pAdd :: [Tok] -> Either String (TH.Exp, [Tok])
 pAdd toks = pMul toks >>= go
   where
     go (lhs, TOp "+" : rest) = do
         (rhs, rest') <- pMul rest
-        go (ABin BAdd lhs rhs, rest')
+        go (app2 '(+) lhs rhs, rest')
     go (lhs, TOp "-" : rest) = do
         (rhs, rest') <- pMul rest
-        go (ABin BSub lhs rhs, rest')
+        go (app2 '(-) lhs rhs, rest')
     go x = Right x
 
-pMul :: [Tok] -> Either String (AExpr, [Tok])
+pMul :: [Tok] -> Either String (TH.Exp, [Tok])
 pMul toks = pUnary toks >>= go
   where
     go (lhs, TOp "*" : rest) = do
         (rhs, rest') <- pUnary rest
-        go (ABin BMul lhs rhs, rest')
+        go (app2 '(*) lhs rhs, rest')
     go (lhs, TOp "/" : rest) = do
         (rhs, rest') <- pUnary rest
-        go (ABin BDiv lhs rhs, rest')
+        go (app2 '(/) lhs rhs, rest')
     go x = Right x
 
-pUnary :: [Tok] -> Either String (AExpr, [Tok])
+pUnary :: [Tok] -> Either String (TH.Exp, [Tok])
 pUnary (TOp "-" : rest) = do
     (e, rest') <- pUnary rest
-    Right (ANeg e, rest')
+    Right (TH.AppE (TH.VarE 'negate) e, rest')
 pUnary (TIdent "length" : rest) = do
     (e, rest') <- pAtom rest
-    Right (ALen e, rest')
+    Right (TH.AppE (TH.VarE 'TEX.length) e, rest')
 pUnary (TIdent "abs" : rest) = do
     (e, rest') <- pAtom rest
-    Right (AAbs e, rest')
+    Right (TH.AppE (TH.VarE 'abs) e, rest')
 pUnary (TIdent "if" : rest) = do
     (c, rest1) <- pImp rest
     case rest1 of
@@ -586,19 +461,27 @@ pUnary (TIdent "if" : rest) = do
             case rest3 of
                 (TIdent "else" : rest4) -> do
                     (e, rest5) <- pAdd rest4
-                    Right (AIte c t e, rest5)
-                _ -> Left "expected 'else' in if-then-else"
-        _ -> Left "expected 'then' in if-then-else"
+                    Right (TH.AppE (TH.AppE (TH.AppE (TH.VarE 'TE.ifThenElse) c) t) e, rest5)
+                _ -> Left "expected 'else'"
+        _ -> Left "expected 'then'"
 pUnary toks = pAtom toks
 
-pAtom :: [Tok] -> Either String (AExpr, [Tok])
-pAtom (TIntLit n : rest) = Right (AInt n, rest)
-pAtom (TRealLit r : rest) = Right (AReal r, rest)
-pAtom (TStrLit s : rest) = Right (AStr s, rest)
-pAtom (TIdent s : rest) = Right (ACol s, rest)
+pAtom :: [Tok] -> Either String (TH.Exp, [Tok])
+pAtom (TIntLit n : rest) = Right (TH.LitE (TH.IntegerL n), rest)
+pAtom (TRealLit r : rest) = Right (TH.LitE (TH.RationalL r), rest)
+pAtom (TStrLit s : rest) =
+    Right
+        ( TH.AppE (TH.VarE 'TE.lit) (TH.AppE (TH.VarE 'T.pack) (TH.LitE (TH.StringL s)))
+        , rest
+        )
+pAtom (TIdent s : rest) =
+    Right (TH.AppTypeE (TH.VarE 'TE.col) (TH.LitT (TH.StrTyLit s)), rest)
 pAtom (TLParen : rest) = do
     (e, rest') <- pAdd rest
     case rest' of
         (TRParen : rest'') -> Right (e, rest'')
         _ -> Left "missing closing ')'"
-pAtom toks = Left ("unexpected token in expression: " ++ show (take 3 toks))
+pAtom toks = Left ("unexpected token: " ++ show (take 3 toks))
+
+app2 :: TH.Name -> TH.Exp -> TH.Exp -> TH.Exp
+app2 op a = TH.AppE (TH.AppE (TH.VarE op) a)
