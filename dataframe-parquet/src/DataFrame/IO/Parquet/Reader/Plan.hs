@@ -79,7 +79,7 @@ buildReadPlan opts metadata =
             ReadPlan
                 { totalRows = keptTotalRows
                 , postOptions = postOpts
-                , columns = VB.fromList plannedCols
+                , columnPlans = VB.fromList plannedCols
                 }
   where
     schemaElems = unField metadata.schema

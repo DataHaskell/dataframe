@@ -124,8 +124,10 @@ rowGroupMayMatch metadata rg = go
                     | BS.length bs == 8 ->
                         Just (fromIntegral (word64At bs 0))
                 _ -> Nothing
-        lo <- decodeInt =<< (unField stats.stats_min_value `orElse` unField stats.stats_min)
-        hi <- decodeInt =<< (unField stats.stats_max_value `orElse` unField stats.stats_max)
+        lo <-
+            decodeInt =<< (unField stats.stats_min_value `orElse` unField stats.stats_min)
+        hi <-
+            decodeInt =<< (unField stats.stats_max_value `orElse` unField stats.stats_max)
         pure (lo, hi)
 
     orElse (Just x) _ = Just x

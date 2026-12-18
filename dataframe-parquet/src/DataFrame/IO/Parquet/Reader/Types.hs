@@ -25,7 +25,7 @@ import DataFrame.IO.Utils.RandomAccess (Range)
 data ReadPlan = ReadPlan
     { totalRows :: !Int
     , postOptions :: !ParquetReadOptions
-    , columns :: !(VB.Vector ColumnPlan)
+    , columnPlans :: !(VB.Vector ColumnPlan)
     }
 
 -- | Per-column decode plan, resolved target layout, and scheduled page slices.

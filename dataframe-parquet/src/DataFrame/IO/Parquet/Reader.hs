@@ -17,6 +17,7 @@ import DataFrame.IO.Parquet.Reader.Options (
     applyReadOptions,
  )
 import DataFrame.IO.Parquet.Reader.Plan (buildReadPlan)
+import DataFrame.IO.Parquet.Reader.Scheduler (WorkItem (..), runWorkQueue)
 import DataFrame.IO.Parquet.Reader.Types (
     ColumnPlan (..),
     PageSlice (..),
@@ -32,15 +33,8 @@ import Foreign.Ptr (Ptr)
 -- | Opaque per-worker reusable C decompression and dictionary scratchpad.
 data WorkerScratch
 
--- | Opaque upfront-allocated mutable buffer for one planned column.
-data ColumnBuffer
-
--- | One unit of parallel decode work scheduled by descending weight.
-data WorkItem = WorkItem
-    { weight :: !Int
-    , columnIndex :: !Int
-    , run :: !(Ptr WorkerScratch -> IO ())
-    }
+-- | Pre-allocated mutable backing memory decoded into and frozen into a Column.
+data ColumnStorage
 
 -- | Map a Parquet file read-only, parse its footer, and decode its columns.
 readParquetFile :: ParquetReadOptions -> FilePath -> IO DataFrame
@@ -61,75 +55,84 @@ decodeParquet opts metadata bytes = do
                 if opts.parallel
                     then splitLargeChunksAtPages bytes basePlan
                     else pure basePlan
-            buffers <- allocateBuffers plan
-            cols <- runDecodePlan opts.parallel bytes plan buffers
-            pure (applyReadOptions plan.postOptions (assembleDataFrame plan cols))
+            storages <- allocateColumnStorage plan
+            frozenColumns <- runDecodePlan opts.parallel bytes plan storages
+            pure (applyReadOptions plan.postOptions (assembleDataFrame plan frozenColumns))
 
 -- | Build an empty 'DataFrame' whose columns match every planned output type.
 emptyDataFrame :: ReadPlan -> DataFrame
 emptyDataFrame plan =
-    assembleDataFrame plan (VB.map emptyCol plan.columns)
+    assembleDataFrame plan (VB.map emptyCol plan.columnPlans)
   where
     emptyCol :: ColumnPlan -> Column
-    emptyCol col =
-        emptyColumnForDescription col.widenIntegers col.nativeHint col.description
+    emptyCol colPlan =
+        emptyColumnForDescription
+            colPlan.widenIntegers
+            colPlan.nativeHint
+            colPlan.description
 
 -- | Wrap decoded column vectors into a 'DataFrame' without copying.
 assembleDataFrame :: ReadPlan -> VB.Vector Column -> DataFrame
-assembleDataFrame plan cols =
+assembleDataFrame plan frozenColumns =
     DataFrame
-        { columns = cols
+        { columns = frozenColumns
         , columnIndices =
             Map.fromList
-                [(col.columnName, col.columnIndex) | col <- VB.toList plan.columns]
-        , dataframeDimensions = (plan.totalRows, VB.length cols)
+                [ (colPlan.columnName, colPlan.columnIndex)
+                | colPlan <- VB.toList plan.columnPlans
+                ]
+        , dataframeDimensions = (plan.totalRows, VB.length frozenColumns)
         , derivingExpressions = Map.empty
         }
 
--- | Schedule all planned page slices and freeze each column as it completes.
+-- | Decode all planned slices directly into storage, then freeze each column.
 runDecodePlan ::
     Bool ->
     VS.Vector Word8 ->
     ReadPlan ->
-    VB.Vector ColumnBuffer ->
+    VB.Vector ColumnStorage ->
     IO (VB.Vector Column)
-runDecodePlan useParallel bytes plan buffers = do
-    outCols <- VBM.new (VB.length plan.columns)
-    let items =
+runDecodePlan useParallel bytes plan storages = do
+    let paired = VB.toList (VB.zip plan.columnPlans storages)
+        decodeItems =
             [ WorkItem
                 { weight = slice.uncompressedBytes
-                , columnIndex = col.columnIndex
-                , run = \scratch ->
-                    decodeColumnSlice
-                        bytes
-                        scratch
-                        col
-                        (buffers VB.! col.columnIndex)
-                        sliceIdx
+                , run = \scratch -> decodeSliceInto bytes scratch colPlan storage sliceIdx
                 }
-            | col <- VB.toList plan.columns
-            , (sliceIdx, slice) <- zip [0 ..] (VB.toList col.slices)
+            | (colPlan, storage) <- paired
+            , (sliceIdx, slice) <- zip [0 ..] (VB.toList colPlan.slices)
             ]
-        onColumnDone colIdx = do
-            let col = plan.columns VB.! colIdx
-                buf = buffers VB.! colIdx
-            frozen <- freezeColumnBuffer useParallel plan.totalRows col buf
-            VBM.write outCols colIdx frozen
-    runWorkQueue useParallel (VB.length plan.columns) items onColumnDone
-    VB.unsafeFreeze outCols
+    runWorkQueue useParallel withWorkerScratch decodeItems
+    frozenColumns <- VBM.new (VB.length plan.columnPlans)
+    let freezeItems =
+            [ WorkItem
+                { weight = VB.sum (VB.map (.uncompressedBytes) colPlan.slices)
+                , run = \() -> do
+                    column <- freezeIntoColumn useParallel plan.totalRows colPlan storage
+                    VBM.write frozenColumns colPlan.columnIndex column
+                }
+            | (colPlan, storage) <- paired
+            ]
+    runWorkQueue useParallel ($ ()) freezeItems
+    VB.unsafeFreeze frozenColumns
 
 splitLargeChunksAtPages :: VS.Vector Word8 -> ReadPlan -> IO ReadPlan
 splitLargeChunksAtPages = undefined
 
-allocateBuffers :: ReadPlan -> IO (VB.Vector ColumnBuffer)
-allocateBuffers = undefined
+allocateColumnStorage :: ReadPlan -> IO (VB.Vector ColumnStorage)
+allocateColumnStorage = undefined
 
-decodeColumnSlice ::
-    VS.Vector Word8 -> Ptr WorkerScratch -> ColumnPlan -> ColumnBuffer -> Int -> IO ()
-decodeColumnSlice = undefined
+decodeSliceInto ::
+    VS.Vector Word8 ->
+    Ptr WorkerScratch ->
+    ColumnPlan ->
+    ColumnStorage ->
+    Int ->
+    IO ()
+decodeSliceInto = undefined
 
-freezeColumnBuffer :: Bool -> Int -> ColumnPlan -> ColumnBuffer -> IO Column
-freezeColumnBuffer = undefined
+freezeIntoColumn :: Bool -> Int -> ColumnPlan -> ColumnStorage -> IO Column
+freezeIntoColumn = undefined
 
-runWorkQueue :: Bool -> Int -> [WorkItem] -> (Int -> IO ()) -> IO ()
-runWorkQueue = undefined
+withWorkerScratch :: (Ptr WorkerScratch -> IO ()) -> IO ()
+withWorkerScratch = undefined
