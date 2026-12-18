@@ -11,15 +11,19 @@
 #   2a. Inter-package version-bound consistency across all local .cabal files.
 #   2b. Static reexported-modules verification (catches stale re-exports like
 #       removed modules before sdist/upload).
+#   2c. Static PVP exposed-modules check against Hackage (blocks removing or
+#       renaming exposed modules in a non-major A.B bump).
 #   3.  Clean local build + full test suite.
 #   4/5. `cabal check` + `cabal sdist` for every release-set package.
-#   6a. Post-publish Stackage-style resolution simulation (`--dry-run --enable-tests`)
-#       combining freshly unpacked release-set sdists with ALL other Hackage-
-#       published dataframe-* packages (catches lagging siblings whose Hackage
-#       bounds would break against the new release).
-#   6b. Post-publish sdist build (`cabal build --enable-tests` on unpacked sdists,
-#       unless SKIP_BUILD=1) — catches missing extra-source-files, broken
-#       reexported-modules, and test-suite compilation errors in the actual tarballs.
+#   6a. Fresh `cabal update` + post-publish Stackage-style resolution simulation
+#       (`--dry-run --enable-tests`) combining freshly unpacked release-set
+#       sdists with ALL other Hackage-published dataframe-* packages.
+#   6b. Post-publish build (`cabal build --enable-tests probe-build <release>`)
+#       compiling BOTH the unpacked release sdists AND all other published
+#       Hackage siblings against them (unless SKIP_BUILD=1).
+#   6c. Reverse-compatibility build for non-major (same A.B) bumps: compiles
+#       already-published Hackage versions of siblings that are also in the
+#       release set against the non-major-bumped sdists to catch PVP breaks.
 #
 # Usage:
 #   scripts/release.sh                                   # report pending packages, then stop
@@ -29,8 +33,9 @@
 #   SKIP_BUILD=1 scripts/release.sh <pkgs...>            # skip the slow build+test
 #
 # Env:
-#   PROJECT     cabal project file for local build/test  (default: cabal.project.ci)
-#   SKIP_BUILD  if set, skip local build/test and sdist build (still runs solver + static checks)
+#   PROJECT      cabal project file for local build/test  (default: cabal.project.ci)
+#   SKIP_BUILD   if set, skip local build/test and sdist build (still runs solver + static checks)
+#   SKIP_UPDATE  if set, skip `cabal update` before Step 6
 
 set -euo pipefail
 
@@ -52,9 +57,13 @@ CABALS=( "$ROOT/dataframe.cabal" "$ROOT"/dataframe-*/dataframe-*.cabal )
 # bash 3.2 (macOS) mishandles heredocs nested inside $(...), so the Python
 # helpers are written to files up front and invoked by path.
 cat > "$WORK/inventory.py" <<'PY'
-# For each cabal path arg, print: name<TAB>ver<TAB>path<TAB>ahead<TAB>onhackage<TAB>haslib
+# For each cabal path arg, print:
+#   name<TAB>ver<TAB>path<TAB>ahead<TAB>onhackage<TAB>haslib<TAB>latest_hackage
 from concurrent.futures import ThreadPoolExecutor
 import json, re, sys, urllib.request, urllib.error
+
+def pv(s):
+    return tuple(int(x) for x in s.split("."))
 
 def field(path, key):
     with open(path) as f:
@@ -87,7 +96,8 @@ def check_one(path):
         return None
     vers, exists = published(name)
     publib = 'yes' if has_public_lib(path) else 'no'
-    return f"{name}\t{ver}\t{path}\t{'yes' if ver not in vers else 'no'}\t{'yes' if exists else 'no'}\t{publib}"
+    latest = max(vers, key=pv) if vers else "-"
+    return f"{name}\t{ver}\t{path}\t{'yes' if ver not in vers else 'no'}\t{'yes' if exists else 'no'}\t{publib}\t{latest}"
 
 with ThreadPoolExecutor(max_workers=12) as pool:
     for line in pool.map(check_one, sys.argv[1:]):
@@ -177,15 +187,110 @@ if bad:
 print("  all reexported-modules resolve to exposed modules in dependencies")
 PY
 
+cat > "$WORK/pvp.py" <<'PY'
+# Static PVP check against Hackage:
+# For each package in RELEASE_SET already on Hackage whose major version (A.B)
+# did not increase from its latest Hackage release, fetch the Hackage .cabal
+# and assert no public exposed-modules were removed or renamed.
+# Also writes non-major-bumped package names to argv[2] for Step 6c.
+from concurrent.futures import ThreadPoolExecutor
+import re, sys, urllib.request
+
+def pv(s):
+    return tuple(int(x) for x in s.split("."))
+
+def major(s):
+    t = list(pv(s)) + [0, 0]
+    return (t[0], t[1])
+
+def extract_exposed(text):
+    mods = set()
+    stanzas = re.split(
+        r'(?m)^(?=(?:library|foreign-library|executable|test-suite|benchmark|common|flag)\b)',
+        text,
+    )
+    for st in stanzas:
+        first = st.splitlines()[0].strip() if st.splitlines() else ""
+        if first == "library":
+            m = re.search(r'exposed-modules:(.*?)(?:\n\s+[a-z-]+:|\n\s+if\b|\Z)', st, re.S)
+            if m:
+                for line in m.group(1).splitlines():
+                    code = line.split("--")[0]
+                    mods.update(re.findall(r'[A-Z][A-Za-z0-9_.]*', code))
+    return mods
+
+inv = {}
+for l in open(sys.argv[1]).read().splitlines():
+    if not l.strip(): continue
+    n, v, p, ahead, onh, haslib, latest = l.split("\t")
+    inv[n] = (v, p, ahead, onh, haslib, latest)
+
+rel = []
+for l in sys.stdin.read().splitlines():
+    if not l.strip(): continue
+    n, v, p = l.split("\t")
+    rel.append((n, v, p))
+
+non_major = []
+to_check = []
+for n, v, p in rel:
+    if n not in inv: continue
+    _, _, _, onh, haslib, latest = inv[n]
+    if onh != "yes" or latest == "-" or haslib != "yes":
+        continue
+    if major(v) == major(latest) and pv(v) != pv(latest):
+        non_major.append((n, v, latest))
+        to_check.append((n, v, p, latest))
+
+with open(sys.argv[2], "w") as out:
+    for n, v, latest in non_major:
+        out.write(f"{n}\t{v}\t{latest}\n")
+
+def check_one(item):
+    n, v, p, latest = item
+    url = f"https://hackage.haskell.org/package/{n}-{latest}/{n}.cabal"
+    try:
+        with urllib.request.urlopen(url, timeout=15) as r:
+            old_text = r.read().decode("utf-8", errors="replace")
+    except Exception as e:
+        return f"  {n}: could not fetch Hackage .cabal for {n}-{latest} ({e})"
+    old_mods = extract_exposed(old_text)
+    new_mods = extract_exposed(open(p).read())
+    removed = sorted(old_mods - new_mods)
+    if removed:
+        maj = major(v)
+        next_maj = f"{maj[0]}.{maj[1] + 1}.0.0"
+        return (
+            f"  {n} {latest} -> {v} removed exposed-modules in a non-major bump: "
+            f"{', '.join(removed)}\n"
+            f"    Fix: restore the module(s) or bump major version to {next_maj}"
+        )
+    return None
+
+errors = []
+with ThreadPoolExecutor(max_workers=8) as pool:
+    for err in pool.map(check_one, to_check):
+        if err:
+            errors.append(err)
+
+if errors:
+    print("PVP exposed-modules violations:")
+    print("\n".join(errors))
+    sys.exit(1)
+print(f"  checked {len(to_check)} non-major update(s) against Hackage exposed-modules")
+PY
+
 cat > "$WORK/probedeps.py" <<'PY'
 # Build a Stackage-style dependency list for probe.cabal:
 #   - Every package in RELEASE_SET (with a public library) pinned to == ver.
 #   - Every OTHER Hackage-published dataframe-* package (with a public library,
-#     excluding optional non-Stackage bindings like dataframe-hasktorch)
-#     included unpinned so the solver verifies the whole family coexists.
+#     excluding optional non-Stackage bindings) included unpinned so the solver
+#     and compiler verify the whole family coexists.
+# Usage: probedeps.py <inventory.tsv> [--build]
 import sys
 
 inv_lines = [l for l in open(sys.argv[1]).read().splitlines() if l.strip()]
+build_mode = "--build" in sys.argv[2:]
 rel_lines = [l for l in sys.stdin.read().splitlines() if l.strip()]
 
 rel_vers = {}
@@ -193,13 +298,15 @@ for l in rel_lines:
     n, v, _ = l.split("\t")
     rel_vers[n] = v
 
-# Packages with external non-Hackage/C-only deps excluded from the Stackage probe.
-EXCLUDE_FROM_PROBE = {"dataframe-hasktorch"}
+# Packages with external non-Hackage/C/Rust deps excluded from probe.
+EXCLUDE = {"dataframe-hasktorch"}
+if build_mode:
+    EXCLUDE |= {"dataframe-arrow", "dataframe-fusion"}
 
 deps = []
 for l in inv_lines:
-    n, v, _p, _ahead, onhackage, haslib = l.split("\t")
-    if haslib != "yes" or n in EXCLUDE_FROM_PROBE:
+    n, v, _p, _ahead, onhackage, haslib, _latest = l.split("\t")
+    if haslib != "yes" or n in EXCLUDE:
         continue
     if n in rel_vers:
         deps.append(f"{n} == {rel_vers[n]}")
@@ -207,6 +314,79 @@ for l in inv_lines:
         deps.append(n)
 
 print(", ".join(deps))
+PY
+
+cat > "$WORK/revcompat.py" <<'PY'
+# For Step 6c: find already-published Hackage siblings that are ALSO in
+# RELEASE_SET (so Step 6b used their new local version instead of Hackage)
+# whose latest Hackage .cabal depends on one of the non-major-bumped packages
+# with bounds admitting the new version.
+from concurrent.futures import ThreadPoolExecutor
+import re, sys, urllib.request
+
+def pv(s): return tuple(int(x) for x in s.split("."))
+def caret_upper(v):
+    t = list(v) + [0, 0]; return (t[0], t[1] + 1)
+
+inv = {}
+for l in open(sys.argv[1]).read().splitlines():
+    if not l.strip(): continue
+    n, v, p, ahead, onh, haslib, latest = l.split("\t")
+    inv[n] = (v, p, ahead, onh, haslib, latest)
+
+non_major = {}
+for l in open(sys.argv[2]).read().splitlines():
+    if not l.strip(): continue
+    n, v, latest = l.split("\t")
+    non_major[n] = (v, latest)
+
+rel_pkgs = set()
+for l in sys.stdin.read().splitlines():
+    if not l.strip(): continue
+    n, _v, _p = l.split("\t")
+    rel_pkgs.add(n)
+
+EXCLUDE = {"dataframe-hasktorch", "dataframe-arrow", "dataframe-fusion"}
+candidates = []
+for n in sorted(rel_pkgs):
+    if n in non_major or n in EXCLUDE or n not in inv:
+        continue
+    _, _, _, onh, haslib, latest = inv[n]
+    if onh == "yes" and haslib == "yes" and latest != "-":
+        candidates.append((n, latest))
+
+dep_re = re.compile(
+    r'(dataframe(?:-[a-z0-9-]+)?)(?::[a-z-]+)?\s*(\^>=|>=)\s*([0-9.]+)(?:\s*&&\s*<\s*([0-9.]+))?'
+)
+
+def admits_any_non_major(item):
+    n, latest = item
+    url = f"https://hackage.haskell.org/package/{n}-{latest}/{n}.cabal"
+    try:
+        with urllib.request.urlopen(url, timeout=15) as r:
+            text = r.read().decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    for raw in text.splitlines():
+        code = raw.split("--")[0]
+        for m in dep_re.finditer(code):
+            dep, op, lo, hi = m.groups()
+            if dep not in non_major:
+                continue
+            new_v = pv(non_major[dep][0])
+            lobound = pv(lo)
+            hibound = caret_upper(pv(lo)) if op == "^>=" else (pv(hi) if hi else None)
+            if new_v >= lobound and (hibound is None or new_v < hibound):
+                return f"{n} == {latest}"
+    return None
+
+matched = []
+with ThreadPoolExecutor(max_workers=8) as pool:
+    for res in pool.map(admits_any_non_major, candidates):
+        if res:
+            matched.append(res)
+
+print(", ".join(matched))
 PY
 
 cat > "$WORK/topo.py" <<'PY'
@@ -285,6 +465,11 @@ note "2b. Checking reexported-modules across public libraries"
 python3 "$WORK/reexports.py" "${CABALS[@]}" || die "reexported-modules check failed (see above)"
 ok "reexported-modules valid"
 
+note "2c. Checking PVP exposed-modules against Hackage (non-major bumps)"
+printf '%s\n' "$RELEASE_SET" | python3 "$WORK/pvp.py" "$WORK/inventory.tsv" "$WORK/non_major.tsv" \
+    || die "PVP exposed-modules check failed (see above)"
+ok "PVP exposed-modules check passed"
+
 # ---------------------------------------------------------------------------
 # 3. Clean build + full test suite (proves the new local set compiles & is green).
 # ---------------------------------------------------------------------------
@@ -330,6 +515,12 @@ done <<<"$RELEASE_SET"
 #    published dataframe-* sibling resolves from the live Hackage index.
 #    `--enable-tests` ensures test-suite bounds & compilation are checked too.
 # ---------------------------------------------------------------------------
+if [ -z "${SKIP_UPDATE:-}" ]; then
+    note "6. Updating Hackage index (cabal update)"
+    cabal update >/dev/null 2>&1 || die "cabal update failed"
+    ok "Hackage index up to date"
+fi
+
 note "6a. Post-publish Stackage-style resolution simulation (with --enable-tests)"
 SIM="$WORK/sim"
 mkdir -p "$SIM/pkgs"
@@ -348,6 +539,7 @@ while IFS=$'\t' read -r name ver _; do
 done <<<"$RELEASE_SET"
 
 PROBE_DEPS="$(printf '%s\n' "$RELEASE_SET" | python3 "$WORK/probedeps.py" "$WORK/inventory.tsv")"
+PROBE_BUILD_DEPS="$(printf '%s\n' "$RELEASE_SET" | python3 "$WORK/probedeps.py" "$WORK/inventory.tsv" --build)"
 cat > "$SIM/probe.cabal" <<EOF
 cabal-version: 3.0
 name: probe
@@ -356,6 +548,9 @@ build-type: Simple
 library
   default-language: Haskell2010
   build-depends: base, $PROBE_DEPS
+library probe-build
+  default-language: Haskell2010
+  build-depends: base, $PROBE_BUILD_DEPS
 EOF
 cat > "$SIM/cabal.project" <<EOF
 packages: .
@@ -369,12 +564,54 @@ fi
 ok "post-publish world resolves cleanly (including all published siblings & tests)"
 
 if [ -n "${SKIP_BUILD:-}" ]; then
-    note "6b. Unpacked sdist build + test compile  (SKIPPED via SKIP_BUILD)"
-elif [ "${#SIM_BUILD_PKGS[@]}" -gt 0 ]; then
-    note "6b. Building unpacked release sdists + test suites against post-publish plan"
-    ( cd "$SIM" && cabal build --enable-tests "${SIM_BUILD_PKGS[@]}" 2>&1 ) | tail -10 \
-        || die "unpacked sdist build/test compilation FAILED"
-    ok "all unpacked release sdists + test suites compile cleanly"
+    note "6b. Post-publish sdist + Hackage sibling compile  (SKIPPED via SKIP_BUILD)"
+else
+    note "6b. Compiling unpacked release sdists + all published Hackage siblings"
+    if ! ( cd "$SIM" && cabal build --enable-tests probe:lib:probe-build "${SIM_BUILD_PKGS[@]}" >"$SIM/build.log" 2>&1 ); then
+        tail -60 "$SIM/build.log" >&2
+        die "post-publish build FAILED — unpacked sdists or published Hackage siblings do not compile together"
+    fi
+    ok "all unpacked release sdists + published Hackage siblings compile cleanly"
+
+    # 6c. Reverse-compatibility check for non-major bumps: even if a sibling is
+    # also in RELEASE_SET, its previously published Hackage version still has
+    # bounds admitting a non-major bump and must still compile against it.
+    if [ -s "$WORK/non_major.tsv" ]; then
+        REV_SIBLINGS="$(printf '%s\n' "$RELEASE_SET" | python3 "$WORK/revcompat.py" "$WORK/inventory.tsv" "$WORK/non_major.tsv")"
+        if [ -n "$REV_SIBLINGS" ]; then
+            note "6c. Reverse-compat build: Hackage siblings vs non-major-bumped sdists"
+            REV="$WORK/revcompat"
+            mkdir -p "$REV/pkgs"
+            REV_PKG_LINES=""
+            REV_PIN_DEPS=""
+            while IFS=$'\t' read -r name ver _; do
+                [ -n "$name" ] || continue
+                tar -xzf "$SDIST_DIR/${name}-${ver}.tar.gz" -C "$REV/pkgs"
+                REV_PKG_LINES="${REV_PKG_LINES}    pkgs/${name}-${ver}/
+"
+                REV_PIN_DEPS="${REV_PIN_DEPS}, ${name} == ${ver}"
+            done < "$WORK/non_major.tsv"
+            cat > "$REV/revcompat.cabal" <<EOF
+cabal-version: 3.0
+name: revcompat
+version: 0
+build-type: Simple
+library
+  default-language: Haskell2010
+  build-depends: base${REV_PIN_DEPS}, ${REV_SIBLINGS}
+EOF
+            cat > "$REV/cabal.project" <<EOF
+packages: .
+$REV_PKG_LINES
+EOF
+            echo "    checking Hackage siblings: $REV_SIBLINGS"
+            if ! ( cd "$REV" && cabal build revcompat >"$REV/build.log" 2>&1 ); then
+                tail -60 "$REV/build.log" >&2
+                die "reverse-compat build FAILED — a non-major bump breaks already-published Hackage siblings (bump A.B major version instead)"
+            fi
+            ok "already-published Hackage siblings compile against non-major-bumped sdists"
+        fi
+    fi
 fi
 
 # ---------------------------------------------------------------------------
