@@ -45,6 +45,7 @@ library
                         DataFrame.IO.Parquet.Metadata
                         DataFrame.IO.Parquet.Page
                         DataFrame.IO.Parquet.Reader
+                        DataFrame.IO.Parquet.Reader.Buffer
                         DataFrame.IO.Parquet.Reader.Options
                         DataFrame.IO.Parquet.Reader.Plan
                         DataFrame.IO.Parquet.Reader.Pruning

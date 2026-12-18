@@ -12,6 +12,12 @@ import qualified Data.Vector.Mutable as VBM
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word8)
 import DataFrame.IO.Parquet.Metadata (parseFileMetadata)
+import DataFrame.IO.Parquet.Reader.Buffer (
+    ColumnBuffer,
+    allocateColumnBuffers,
+    decodeSliceInto,
+    freezeIntoColumn,
+ )
 import DataFrame.IO.Parquet.Reader.Options (
     ParquetReadOptions (..),
     applyReadOptions,
@@ -22,6 +28,7 @@ import DataFrame.IO.Parquet.Reader.Types (
     ColumnPlan (..),
     PageSlice (..),
     ReadPlan (..),
+    WorkerScratch,
  )
 import DataFrame.IO.Parquet.Schema (emptyColumnForDescription)
 import DataFrame.IO.Parquet.Thrift (FileMetadata)
@@ -29,12 +36,6 @@ import DataFrame.IO.Utils.RandomAccess (runReaderIO, withMMappedFile)
 import DataFrame.Internal.Column (Column)
 import DataFrame.Internal.DataFrame (DataFrame (..))
 import Foreign.Ptr (Ptr)
-
--- | Opaque per-worker reusable C decompression and dictionary scratchpad.
-data WorkerScratch
-
--- | Pre-allocated mutable backing memory decoded into and frozen into a Column.
-data ColumnStorage
 
 -- | Map a Parquet file read-only, parse its footer, and decode its columns.
 readParquetFile :: ParquetReadOptions -> FilePath -> IO DataFrame
@@ -55,8 +56,8 @@ decodeParquet opts metadata bytes = do
                 if opts.parallel
                     then splitLargeChunksAtPages bytes basePlan
                     else pure basePlan
-            storages <- allocateColumnStorage plan
-            frozenColumns <- runDecodePlan opts.parallel bytes plan storages
+            buffers <- allocateColumnBuffers plan
+            frozenColumns <- runDecodePlan opts.parallel bytes plan buffers
             pure (applyReadOptions plan.postOptions (assembleDataFrame plan frozenColumns))
 
 -- | Build an empty 'DataFrame' whose columns match every planned output type.
@@ -85,21 +86,21 @@ assembleDataFrame plan frozenColumns =
         , derivingExpressions = Map.empty
         }
 
--- | Decode all planned slices directly into storage, then freeze each column.
+-- | Decode all planned slices directly into buffers, then freeze each column.
 runDecodePlan ::
     Bool ->
     VS.Vector Word8 ->
     ReadPlan ->
-    VB.Vector ColumnStorage ->
+    VB.Vector ColumnBuffer ->
     IO (VB.Vector Column)
-runDecodePlan useParallel bytes plan storages = do
-    let paired = VB.toList (VB.zip plan.columnPlans storages)
+runDecodePlan useParallel bytes plan buffers = do
+    let paired = VB.toList (VB.zip plan.columnPlans buffers)
         decodeItems =
             [ WorkItem
                 { weight = slice.uncompressedBytes
-                , run = \scratch -> decodeSliceInto bytes scratch colPlan storage sliceIdx
+                , run = \scratch -> decodeSliceInto bytes scratch colPlan buffer sliceIdx
                 }
-            | (colPlan, storage) <- paired
+            | (colPlan, buffer) <- paired
             , (sliceIdx, slice) <- zip [0 ..] (VB.toList colPlan.slices)
             ]
     runWorkQueue useParallel withWorkerScratch decodeItems
@@ -108,31 +109,16 @@ runDecodePlan useParallel bytes plan storages = do
             [ WorkItem
                 { weight = VB.sum (VB.map (.uncompressedBytes) colPlan.slices)
                 , run = \() -> do
-                    column <- freezeIntoColumn useParallel plan.totalRows colPlan storage
+                    column <- freezeIntoColumn useParallel plan.totalRows colPlan buffer
                     VBM.write frozenColumns colPlan.columnIndex column
                 }
-            | (colPlan, storage) <- paired
+            | (colPlan, buffer) <- paired
             ]
     runWorkQueue useParallel ($ ()) freezeItems
     VB.unsafeFreeze frozenColumns
 
 splitLargeChunksAtPages :: VS.Vector Word8 -> ReadPlan -> IO ReadPlan
 splitLargeChunksAtPages = undefined
-
-allocateColumnStorage :: ReadPlan -> IO (VB.Vector ColumnStorage)
-allocateColumnStorage = undefined
-
-decodeSliceInto ::
-    VS.Vector Word8 ->
-    Ptr WorkerScratch ->
-    ColumnPlan ->
-    ColumnStorage ->
-    Int ->
-    IO ()
-decodeSliceInto = undefined
-
-freezeIntoColumn :: Bool -> Int -> ColumnPlan -> ColumnStorage -> IO Column
-freezeIntoColumn = undefined
 
 withWorkerScratch :: (Ptr WorkerScratch -> IO ()) -> IO ()
 withWorkerScratch = undefined

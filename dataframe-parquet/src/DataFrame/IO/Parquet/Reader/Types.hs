@@ -10,6 +10,7 @@ module DataFrame.IO.Parquet.Reader.Types (
     FixedFreeze (..),
     BytesLayout (..),
     RepeatedLayout (..),
+    WorkerScratch,
 ) where
 
 import Data.Int (Int64)
@@ -41,7 +42,7 @@ data ColumnPlan = ColumnPlan
 
 -- | Target decoding strategy for one leaf column.
 data ColumnLayout
-    = FixedColumn !FixedLayout !FixedFreeze
+    = FixedColumn !FixedLayout !FixedFreeze -- for unboxed values
     | BytesColumn !BytesLayout
     | RepeatedColumn !RepeatedLayout
 
@@ -101,3 +102,6 @@ data RepeatedLayout = RepeatedLayout
     , maxRepetitionLevel :: !Int
     , maxDefinitionLevel :: !Int
     }
+
+-- | Opaque per-worker reusable C decompression and dictionary scratchpad.
+data WorkerScratch
