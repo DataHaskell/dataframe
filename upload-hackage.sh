@@ -16,7 +16,8 @@
 #   ./upload-hackage.sh --pending --publish   # verify + PUBLISH all pending packages (irreversible)
 #   ./upload-hackage.sh --publish             # verify + PUBLISH all (irreversible on Hackage)
 #   ./upload-hackage.sh --only core,csv,arrow # restrict to a subset (still topo-ordered)
-#   ./upload-hackage.sh --skip-check ...      # bypass scripts/release.sh pre-flight gate
+#   ./upload-hackage.sh --allow-partial ...   # allow --only even if downstream siblings are pending
+#   ./upload-hackage.sh --skip-check ...      # bypass scripts/release.sh pre-flight gate (candidates only)
 set -euo pipefail
 
 SDIST="dist-newstyle/sdist"
@@ -62,11 +63,13 @@ PUBLISH=""
 ONLY=""
 PENDING=0
 SKIP_CHECK=0
+ALLOW_PARTIAL=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --publish) PUBLISH="--publish" ;;
     --pending) PENDING=1 ;;
     --skip-check) SKIP_CHECK=1 ;;
+    --allow-partial) ALLOW_PARTIAL=1 ;;
     --only) ONLY="$2"; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
@@ -120,6 +123,78 @@ elif [[ -n "$ONLY" ]]; then
       [[ "$p" == "$w" || "$p" == "dataframe-$w" ]] && PKGS+=("$p")
     done
   done
+  if [[ "$ALLOW_PARTIAL" -eq 0 ]]; then
+    python3 - "${PKGS[*]}" "${ALL_PKGS[@]}" <<'PY'
+import json, re, sys, urllib.request, urllib.error
+
+selected = set(sys.argv[1].split())
+all_pkgs = sys.argv[2:]
+
+def cabal_path(p):
+    return "dataframe.cabal" if p == "dataframe" else f"{p}/{p}.cabal"
+
+def local_ver(p):
+    with open(cabal_path(p)) as f:
+        for line in f:
+            m = re.match(r"^\s*version\s*:\s*(\S+)", line, re.I)
+            if m:
+                return m.group(1)
+    return None
+
+def local_deps(p):
+    text = open(cabal_path(p)).read()
+    deps = set()
+    for raw in text.splitlines():
+        code = raw.split("--")[0]
+        for m in re.finditer(r"\b(dataframe(?:-[a-z0-9-]+)?)\b", code):
+            d = m.group(1)
+            if d != p and d in all_pkgs:
+                deps.add(d)
+    return deps
+
+def on_hackage(p):
+    url = f"https://hackage.haskell.org/package/{p}/preferred"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return set(json.load(r).get("normal-version", []))
+    except urllib.error.HTTPError:
+        return set()
+
+# Compute transitive dependents of selected packages.
+dependents = {p: set() for p in all_pkgs}
+for p in all_pkgs:
+    for d in local_deps(p):
+        dependents[d].add(p)
+
+reach = set()
+stack = list(selected)
+while stack:
+    cur = stack.pop()
+    for dep in dependents.get(cur, ()):
+        if dep not in selected and dep not in reach:
+            reach.add(dep)
+            stack.append(dep)
+
+left_behind = []
+for p in all_pkgs:
+    if p in reach:
+        v = local_ver(p)
+        if v and v not in on_hackage(p):
+            left_behind.append(f"  {p}-{v}")
+
+if left_behind:
+    print("FAIL: --only would leave pending downstream siblings unpublished:", file=sys.stderr)
+    print("\n".join(left_behind), file=sys.stderr)
+    print("Use --pending to release the full coherent set, or pass --allow-partial to override.", file=sys.stderr)
+    sys.exit(1)
+PY
+  fi
+fi
+
+if [[ "$SKIP_CHECK" -eq 1 && -n "$PUBLISH" && "${FORCE_SKIP_CHECK:-0}" != "1" ]]; then
+  echo "FAIL: --skip-check cannot be combined with --publish (set FORCE_SKIP_CHECK=1 to override)." >&2
+  exit 1
 fi
 
 if [[ "$SKIP_CHECK" -eq 0 ]]; then
