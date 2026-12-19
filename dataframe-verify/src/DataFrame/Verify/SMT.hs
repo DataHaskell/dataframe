@@ -4,11 +4,18 @@ module DataFrame.Verify.SMT (
     SmtVar (..),
     SmtResult (..),
     SmtQuery (..),
+    isFloatSort,
     checkObligation,
+    checkSat,
     unifyArith,
     toRealTerm,
+    toFloatTerm,
+    renderIntLit,
     renderRational,
+    renderFloatLit,
     escapeStr,
+    parseModel,
+    formatModelVal,
 ) where
 
 import Data.Char (isSpace)
@@ -18,13 +25,24 @@ import System.Exit (ExitCode (..))
 import System.Process (readProcessWithExitCode)
 
 data SmtSort
-    = SInt
-    | SReal
+    = -- | @Nothing@ for 'Integer', @Just (lo, hi)@ for fixed-width ints.
+      SInt (Maybe (Integer, Integer))
+    | -- | Mathematical real approximation for 'Double'/'Float' (default, fast).
+      SReal
+    | -- | IEEE-754 binary32 (@FloatingPoint 8 24@) for 'Float' (@fp-exact@).
+      SFloat32
+    | -- | IEEE-754 binary64 (@FloatingPoint 11 53@) for 'Double' (@fp-exact@).
+      SFloat64
     | SString
     | SBool
     | -- | Uninterpreted SMT sort for arbitrary Haskell column types.
       SOpaque String
     deriving (Eq, Ord, Show)
+
+isFloatSort :: SmtSort -> Bool
+isFloatSort SFloat32 = True
+isFloatSort SFloat64 = True
+isFloatSort _ = False
 
 data SmtVar = SmtVar
     { svName :: String
@@ -66,6 +84,28 @@ checkObligation q = do
                        ]
     runZ3 script
 
+-- | Check if assertions are unsatisfiable (for dead-filter warnings).
+checkSat :: [SmtVar] -> [String] -> IO SmtResult
+checkSat vars asserts = do
+    let opaqueSorts = nub [s | SmtVar _ (SOpaque s) <- vars]
+        script =
+            unlines $
+                ["(set-logic ALL)"]
+                    ++ ["(declare-sort " ++ s ++ " 0)" | s <- opaqueSorts]
+                    ++ [ "(declare-const " ++ svName v ++ " " ++ renderSort (svSort v) ++ ")"
+                       | v <- vars
+                       ]
+                    ++ ["(assert " ++ a ++ ")" | a <- asserts]
+                    ++ ["(check-sat)"]
+    (ec, out, err) <- readProcessWithExitCode "z3" ["-in", "-T:5"] script
+    case ec of
+        ExitFailure _ | null out -> pure (SolverError err)
+        _ -> case filter (not . null) (map trim (lines out)) of
+            ("unsat" : _) -> pure Proven
+            ("sat" : _) -> pure (Counterexample [])
+            (l : _) -> pure (SolverUnknown l)
+            [] -> pure (SolverError ("empty z3 output: " ++ err))
+
 runZ3 :: String -> IO SmtResult
 runZ3 script = do
     (ec, out, err) <- readProcessWithExitCode "z3" ["-in", "-T:5"] script
@@ -79,21 +119,57 @@ runZ3 script = do
             ExitSuccess -> pure (SolverError ("unexpected z3 output: " ++ out))
 
 renderSort :: SmtSort -> String
-renderSort SInt = "Int"
+renderSort (SInt _) = "Int"
 renderSort SReal = "Real"
+renderSort SFloat32 = "(_ FloatingPoint 8 24)"
+renderSort SFloat64 = "(_ FloatingPoint 11 53)"
 renderSort SString = "String"
 renderSort SBool = "Bool"
 renderSort (SOpaque s) = s
 
+fpTag :: SmtSort -> String
+fpTag SFloat32 = "(_ to_fp 8 24)"
+fpTag _ = "(_ to_fp 11 53)"
+
+renderIntLit :: Integer -> String
+renderIntLit n
+    | n < 0 = "(- " ++ show (abs n) ++ ")"
+    | otherwise = show n
+
 unifyArith ::
     (SmtSort, String) -> (SmtSort, String) -> (SmtSort, String, String)
-unifyArith (SReal, a) (SInt, b) = (SReal, a, "(to_real " ++ b ++ ")")
-unifyArith (SInt, a) (SReal, b) = (SReal, "(to_real " ++ a ++ ")", b)
+unifyArith (SFloat64, a) (sb, b) | sb /= SFloat64 = (SFloat64, a, toFloatTerm SFloat64 sb b)
+unifyArith (sa, a) (SFloat64, b) | sa /= SFloat64 = (SFloat64, toFloatTerm SFloat64 sa a, b)
+unifyArith (SFloat32, a) (sb, b) | sb /= SFloat32 = (SFloat32, a, toFloatTerm SFloat32 sb b)
+unifyArith (sa, a) (SFloat32, b) | sa /= SFloat32 = (SFloat32, toFloatTerm SFloat32 sa a, b)
+unifyArith (SReal, a) (SInt _, b) = (SReal, a, "(to_real " ++ b ++ ")")
+unifyArith (SInt _, a) (SReal, b) = (SReal, "(to_real " ++ a ++ ")", b)
+unifyArith (SInt b1, a) (SInt b2, b) =
+    let bounds = case (b1, b2) of
+            (Just x, _) -> Just x
+            (_, Just y) -> Just y
+            _ -> Nothing
+     in (SInt bounds, a, b)
 unifyArith (s, a) (_, b) = (s, a, b)
 
 toRealTerm :: SmtSort -> String -> String
-toRealTerm SInt t = "(to_real " ++ t ++ ")"
+toRealTerm (SInt _) t = "(to_real " ++ t ++ ")"
+toRealTerm SFloat32 t = "(fp.to_real " ++ t ++ ")"
+toRealTerm SFloat64 t = "(fp.to_real " ++ t ++ ")"
 toRealTerm _ t = t
+
+toFloatTerm :: SmtSort -> SmtSort -> String -> String
+toFloatTerm target src t
+    | target == src = t
+    | otherwise = case src of
+        SInt _ -> "(" ++ fpTag target ++ " RNE (to_real " ++ t ++ "))"
+        SReal -> "(" ++ fpTag target ++ " RNE " ++ t ++ ")"
+        SFloat32 -> "(" ++ fpTag target ++ " RNE " ++ t ++ ")"
+        SFloat64 -> "(" ++ fpTag target ++ " RNE " ++ t ++ ")"
+        _ -> t
+
+renderFloatLit :: SmtSort -> Rational -> String
+renderFloatLit target r = "(" ++ fpTag target ++ " RNE " ++ renderRational r ++ ")"
 
 renderRational :: Rational -> String
 renderRational r
@@ -150,9 +226,9 @@ formatModelVal s = case parseSmtNum (trim s) of
 
 parseSmtNum :: String -> Maybe Double
 parseSmtNum s
-    | "(- " `isPrefixOf` s && last s == ')' =
+    | "(- " `isPrefixOf` s && length s > 4 && last s == ')' =
         negate <$> parseSmtNum (trim (init (drop 3 s)))
-    | "(/ " `isPrefixOf` s && last s == ')' =
+    | "(/ " `isPrefixOf` s && length s > 4 && last s == ')' =
         case splitTopLevel (trim (init (drop 3 s))) of
             [a, b] -> (/) <$> parseSmtNum a <*> parseSmtNum b
             _ -> Nothing

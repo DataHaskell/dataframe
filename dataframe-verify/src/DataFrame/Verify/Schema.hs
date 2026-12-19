@@ -25,7 +25,12 @@ module DataFrame.Verify.Schema (
     validate,
     validateWith,
     forget,
+    assumeVerified,
     renderVerifyError,
+
+    -- * Exposed for testing
+    parseSchemaBlock,
+    compilePredToTH,
 ) where
 
 import Control.Exception (Exception, throwIO)
@@ -42,6 +47,7 @@ import Language.Haskell.TH.Quote (QuasiQuoter (..))
 import Type.Reflection (typeRep)
 
 import qualified DataFrame.Internal.Column as C
+import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
 import qualified DataFrame.Internal.DataFrame as D
 import DataFrame.Internal.Interpreter (interpret)
 import qualified DataFrame.Typed.Core as TC
@@ -120,20 +126,27 @@ validateWith rules typed =
         finiteViols :: [Violation]
         finiteViols = concatMap checkFinite (D.columnNames df)
         checkFinite name = case D.getColumn name df of
-            Just (C.UnboxedColumn _ (vec :: VU.Vector c)) ->
-                case testEquality (typeRep @c) (typeRep @Double) of
-                    Just Refl ->
-                        let bad = VU.findIndices (\x -> isNaN x || isInfinite x) vec
-                         in [ Violation
-                                { violOrigin = name
-                                , violRule = name <> " is finite (not NaN/Inf)"
-                                , violCount = VU.length bad
-                                , violRows = VU.toList (VU.take 5 bad)
-                                }
-                            | not (VU.null bad)
-                            ]
-                    Nothing -> []
+            Just (C.UnboxedColumn mBm (vec :: VU.Vector c))
+                | Just Refl <- testEquality (typeRep @c) (typeRep @Double) ->
+                    mkFiniteViol name (badNonFinite mBm vec)
+                | Just Refl <- testEquality (typeRep @c) (typeRep @Float) ->
+                    mkFiniteViol name (badNonFinite mBm vec)
             _ -> []
+        badNonFinite mBm =
+            VU.imapMaybe
+                ( \i x ->
+                    let isValid = maybe True (`bitmapTestBit` i) mBm
+                     in if isValid && (isNaN x || isInfinite x) then Just i else Nothing
+                )
+        mkFiniteViol name bad =
+            [ Violation
+                { violOrigin = name
+                , violRule = name <> " is finite (not NaN/Inf)"
+                , violCount = VU.length bad
+                , violRows = VU.toList (VU.take 5 bad)
+                }
+            | not (VU.null bad)
+            ]
         ruleViols = concatMap (checkRule df) rules
      in case finiteViols ++ ruleViols of
             [] -> Right typed
@@ -163,6 +176,11 @@ checkRule df (origin, expr@(TExpr rawExpr)) =
 forget :: TypedDataFrame cols -> TypedDataFrame cols
 forget = id
 {-# NOINLINE forget #-}
+
+-- | Escape hatch: identity at runtime; tells the plugin to trust @cols@.
+assumeVerified :: TypedDataFrame cols -> TypedDataFrame cols
+assumeVerified = id
+{-# NOINLINE assumeVerified #-}
 
 renderVerifyError :: VerifyError -> T.Text
 renderVerifyError (SchemaMismatch msg) = "Schema mismatch: " <> msg

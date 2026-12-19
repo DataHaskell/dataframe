@@ -17,15 +17,35 @@ module DataFrame.Verify (
     validate,
     validateWith,
     forget,
+    assumeVerified,
     renderVerifyError,
+
+    -- * Lazy / streaming boundary validation
+    validateLazy,
+    validateLazyWith,
+    scanParquetVerified,
+    scanParquetBatchVerified,
+    scanCsvVerified,
+    assumeVerifiedLazy,
+    forgetLazy,
 ) where
 
+import DataFrame.Verify.Lazy (
+    assumeVerifiedLazy,
+    forgetLazy,
+    scanCsvVerified,
+    scanParquetBatchVerified,
+    scanParquetVerified,
+    validateLazy,
+    validateLazyWith,
+ )
 import DataFrame.Verify.Plugin (plugin)
 import DataFrame.Verify.Schema (
     HasRefinements (..),
     Rule,
     VerifyError (..),
     Violation (..),
+    assumeVerified,
     forget,
     freeze,
     freezeOrThrow,

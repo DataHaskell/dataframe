@@ -1,0 +1,888 @@
+{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE QuasiQuotes #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+{-# OPTIONS_GHC -Wno-orphans -Wno-unrecognised-pragmas #-}
+
+{-# HLINT ignore "Unused LANGUAGE pragma" #-}
+
+-- | Conformance, property, and fuzz test suite for @dataframe-verify@.
+module Main (main) where
+
+import Control.Exception (SomeException, evaluate, try)
+import Control.Monad (void)
+import Data.Either (isLeft, isRight)
+import Data.Function ((&))
+import Data.Int (Int64, Int8)
+import qualified Data.Text as Txt
+import qualified Data.Vector as V
+import qualified Data.Vector.Unboxed as VU
+import System.Exit (exitFailure)
+import System.IO.Temp (withSystemTempDirectory)
+import Test.QuickCheck hiding ((.&&.))
+
+import DataFrame.IO.Parquet (writeParquet)
+import DataFrame.Internal.Column (
+    Column (..),
+    TypedColumn (..),
+    fromVector,
+    toVector,
+ )
+import DataFrame.Internal.Column.Bitmap (buildBitmapFromNulls')
+import qualified DataFrame.Internal.DataFrame as D
+import DataFrame.Internal.Interpreter (interpret)
+import DataFrame.Typed.Expr ((.&&.), (.<=.), (.==.), (.>.), (.>=.))
+import qualified DataFrame.Typed.Expr as T
+import qualified DataFrame.Typed.Expr.Extra as TE
+import DataFrame.Typed.Freeze (unsafeFreeze)
+import qualified DataFrame.Typed.Join as TJ
+import DataFrame.Typed.Lazy (TypedLazyDataFrame)
+import qualified DataFrame.Typed.Lazy as TL
+import qualified DataFrame.Typed.Operations as T
+import DataFrame.Typed.Types (TExpr (..), TSortOrder (..), TypedDataFrame)
+import DataFrame.Verify
+import DataFrame.Verify.SMT
+import DataFrame.Verify.Schema (compilePredToTH, parseSchemaBlock)
+import FpExact (SafeTemp, clampTemp)
+
+-- Schemas & verified pipelines (checked by -fplugin=DataFrame.Verify!)
+
+[schema|
+ClinicalTrial where
+  patient_id  : Text   where length patient_id >= 4 && length patient_id <= 20
+  age         : Int    where 18 <= age && age <= 90
+  weight_kg   : Double where 30.0 <= weight_kg && weight_kg <= 250.0
+  creatinine  : Double where creatinine > 0.0
+  dose_mg     : Double where dose_mg > 0.0
+  max_dose_mg : Double where max_dose_mg > 0.0 && max_dose_mg <= 1000.0
+
+  where
+    dose_mg <= max_dose_mg
+|]
+
+[schema|
+DosedCohort where
+  patient_id  : Text   where length patient_id >= 4 && length patient_id <= 20
+  age         : Int    where 21 <= age && age <= 90
+  weight_kg   : Double where 30.0 <= weight_kg && weight_kg <= 250.0
+  creatinine  : Double where creatinine >= 0.5
+  dose_mg     : Double where dose_mg > 0.0
+  max_dose_mg : Double where max_dose_mg > 0.0 && max_dose_mg <= 1000.0
+  years_adult : Int    where years_adult >= 3
+
+  where
+    dose_mg <= max_dose_mg
+|]
+
+adjustClinicalDosing ::
+    TypedDataFrame ClinicalTrial -> TypedDataFrame DosedCohort
+adjustClinicalDosing df =
+    let rawDose = T.col @"weight_kg" * T.lit 1.5 / T.col @"creatinine"
+        cappedDose =
+            T.ifThenElse
+                (rawDose .>. T.col @"max_dose_mg")
+                (T.col @"max_dose_mg")
+                rawDose
+     in df
+            & T.filter (T.col @"age" .>=. 21 .&&. T.col @"creatinine" .>=. 0.5)
+            & T.replaceColumn @"dose_mg" cappedDose
+            & T.derive @"years_adult" (T.col @"age" - 18)
+
+[schema|
+Catalog where
+  sku           : Text   where length sku >= 3 && length sku <= 16
+  customer_age  : Int    where customer_age >= 18
+  unit_cost     : Double where unit_cost > 0.0
+  list_price    : Double where list_price > 0.0
+  discount_pct  : Double where 0.0 <= discount_pct && discount_pct <= 0.15
+  is_enterprise : Bool
+
+  where
+    list_price >= unit_cost * 1.2
+|]
+
+[schema|
+PricedCatalog where
+  sku           : Text   where length sku >= 3 && length sku <= 16
+  customer_age  : Int    where customer_age >= 18
+  unit_cost     : Double where unit_cost > 0.0
+  list_price    : Double where list_price > 0.0
+  discount_pct  : Double where 0.0 <= discount_pct && discount_pct <= 0.15
+  is_enterprise : Bool
+  net_price     : Double where net_price > 0.0
+  margin_pct    : Double where margin_pct >= 0.0
+
+  where
+    net_price >= unit_cost
+|]
+
+applyTieredPricing :: TypedDataFrame Catalog -> TypedDataFrame PricedCatalog
+applyTieredPricing df =
+    let effectiveDiscount =
+            T.ifThenElse
+                (T.col @"is_enterprise")
+                (T.col @"discount_pct")
+                ( T.ifThenElse
+                    (T.col @"customer_age" .>=. 65)
+                    (TE.min (T.col @"discount_pct" + 0.05) 0.15)
+                    (TE.min (T.col @"discount_pct") 0.10)
+                )
+        netPrice = T.col @"list_price" * (1.0 - effectiveDiscount)
+     in df
+            & T.derive @"net_price" netPrice
+            & T.derive @"margin_pct"
+                ((T.col @"net_price" - T.col @"unit_cost") / T.col @"unit_cost")
+
+[schema|
+LoanApplications where
+  applicant_id   : Text   where length applicant_id >= 5 && length applicant_id <= 16
+  age            : Int    where 18 <= age && age <= 85
+  years_employed : Int    where years_employed >= 0
+  annual_income  : Double where annual_income > 0.0
+  monthly_debt   : Double where monthly_debt >= 0.0
+  loan_amount    : Double where loan_amount > 0.0
+
+  where
+    years_employed <= age - 14
+|]
+
+[schema|
+PrimeApproved where
+  applicant_id   : Text   where length applicant_id >= 5 && length applicant_id <= 16
+  age            : Int    where 21 <= age && age <= 85
+  years_employed : Int    where years_employed >= 2
+  annual_income  : Double where annual_income >= 36000.0
+  monthly_debt   : Double where monthly_debt >= 0.0
+  loan_amount    : Double where loan_amount > 0.0
+  monthly_income : Double where monthly_income >= 3000.0
+  dti_ratio      : Double where 0.0 <= dti_ratio && dti_ratio <= 0.43
+  lti_ratio      : Double where lti_ratio > 0.0
+
+  where
+    years_employed <= age - 14
+|]
+
+underwritePrime ::
+    TypedDataFrame LoanApplications -> TypedDataFrame PrimeApproved
+underwritePrime df =
+    let !filtered =
+            df
+                & T.filter
+                    ( T.col @"age"
+                        .>=. 21
+                        .&&. T.col @"years_employed"
+                        .>=. 2
+                        .&&. T.col @"annual_income"
+                        .>=. 36000.0
+                        .&&. (T.col @"monthly_debt" * 12.0)
+                        .<=. (T.col @"annual_income" * 0.43)
+                    )
+     in filtered
+            & T.topBy 0 100 [Desc (T.col @"annual_income")]
+            & T.derive @"monthly_income" (T.col @"annual_income" / 12.0)
+            & T.derive @"dti_ratio" ((T.col @"monthly_debt" * 12.0) / T.col @"annual_income")
+            & T.derive @"lti_ratio" (T.col @"loan_amount" / T.col @"annual_income")
+
+-- Exercises assumeVerified escape hatch under fail-closed plugin.
+trustedBypass :: D.DataFrame -> TypedDataFrame SafeTemp
+trustedBypass raw = assumeVerified (unsafeFreeze raw)
+
+-- Exercises forget on an unrefined target (no pending obligations -> compiles).
+forgetSafe :: TypedDataFrame SafeTemp -> TypedDataFrame '[ '("temp_c", Float)]
+forgetSafe = forget
+
+-- Multi-table payout pipeline: leftJoin + impute + cross-table invariants.
+
+[schema|
+Orders where
+  order_id    : Int    where order_id >= 1
+  merchant_id : Text   where length merchant_id >= 3
+  gross_amt   : Double where gross_amt > 0.0
+  fee_rate    : Double where 0.0 <= fee_rate && fee_rate <= 0.15
+|]
+
+[schema|
+Refunds where
+  order_id   : Int    where order_id >= 1
+  refund_amt : Double where refund_amt >= 0.0
+|]
+
+[schema|
+OrderPayouts where
+  order_id    : Int    where order_id >= 1
+  merchant_id : Text   where length merchant_id >= 3
+  gross_amt   : Double where gross_amt > 0.0
+  fee_rate    : Double where 0.0 <= fee_rate && fee_rate <= 0.15
+  refund_amt  : Double where refund_amt >= 0.0
+  net_payout  : Double where net_payout >= 0.0
+|]
+
+computeOrderPayouts ::
+    TypedDataFrame Orders ->
+    TypedDataFrame Refunds ->
+    TypedDataFrame OrderPayouts
+computeOrderPayouts orders refunds =
+    let joined = TJ.leftJoin @'["order_id"] orders refunds
+        withRefunds = T.impute @"refund_amt" (0.0 :: Double) joined
+        afterFee = T.col @"gross_amt" * (1.0 - T.col @"fee_rate")
+        cappedPayout =
+            T.ifThenElse
+                (afterFee .>. T.col @"refund_amt")
+                (afterFee - T.col @"refund_amt")
+                0.0
+     in withRefunds & T.derive @"net_payout" cappedPayout
+
+-- Exercises 2-arg modular call verification on computeOrderPayouts.
+computeHighValuePayouts ::
+    TypedDataFrame Orders ->
+    TypedDataFrame Refunds ->
+    TypedDataFrame OrderPayouts
+computeHighValuePayouts orders refunds =
+    computeOrderPayouts orders refunds
+        & T.filter (T.col @"gross_amt" .>=. 10.0)
+
+-- Lazy Parquet + semantic newtypes + groupBy/aggregate verification
+
+newtype ByteOffset = ByteOffset {unByteOffset :: Int64}
+    deriving (Eq, Ord, Show, Num, Enum, Real, Integral)
+
+newtype ByteLength = ByteLength {unByteLength :: Int64}
+    deriving (Eq, Ord, Show, Num, Enum, Real, Integral)
+
+[schema|
+CrawlSample where
+  domain     : Maybe Text
+  lang       : Maybe Text
+  warc_off   : Int64 where warc_off >= 0
+  warc_len   : Int64 where warc_len > 0
+|]
+
+[schema|
+DomainShare where
+  domain        : Text
+  total_pages   : Int    where total_pages >= 1
+  english_pages : Int    where english_pages >= 0
+  total_bytes   : Int64  where total_bytes > 0
+  english_share : Double where 0.0 <= english_share && english_share <= 1.0
+
+  where
+    english_pages <= total_pages
+|]
+
+[schema|
+WarcRange where
+  warc_off : ByteOffset where warc_off >= 0 && warc_off <= 1000000000000
+  warc_len : ByteLength where warc_len > 0 && warc_len <= 100000000
+  end_byte : Int64      where end_byte >= 0
+|]
+
+lazyDomainSharePipeline :: Txt.Text -> TypedLazyDataFrame DomainShare
+lazyDomainSharePipeline path =
+    scanParquetVerified @CrawlSample path
+        & TL.filterJust @"domain"
+        & TL.impute @"lang" ("und" :: Txt.Text)
+        & TL.groupBy @'["domain"]
+        & TL.aggregate
+            ( TL.as @"total_bytes" (T.sum (T.col @"warc_len"))
+                . TL.as @"english_pages"
+                    (T.sum (T.ifThenElse (T.col @"lang" .==. "eng") (T.lit (1 :: Int)) (T.lit 0)))
+                . TL.as @"total_pages" T.countAll
+            )
+        & TL.derive @"english_share"
+            (T.toDouble (T.col @"english_pages") / T.toDouble (T.col @"total_pages"))
+
+lazyWarcRanges :: TypedLazyDataFrame CrawlSample -> TypedLazyDataFrame WarcRange
+lazyWarcRanges ldf =
+    ldf
+        & TL.select @'["warc_off", "warc_len"]
+        & TL.filter
+            ( T.col @"warc_off"
+                .<=. T.lit (1000000000000 :: Int64)
+                .&&. T.col @"warc_len"
+                .<=. T.lit (100000000 :: Int64)
+            )
+        & TL.apply @"warc_off" ByteOffset
+        & TL.apply @"warc_len" ByteLength
+        & TL.derive @"end_byte"
+            ( T.lift unByteOffset (T.col @"warc_off")
+                + T.lift unByteLength (T.col @"warc_len")
+                - 1
+            )
+
+-- 1. Conformance: Z3 SMT encoding == dataframe-core's interpret
+
+type ArithSchema = '[ '("x", Int), '("y", Int)]
+
+data GenExpr
+    = GX
+    | GY
+    | GLit Int
+    | GAdd GenExpr GenExpr
+    | GSub GenExpr GenExpr
+    | GMul GenExpr GenExpr
+    | GAbs GenExpr
+    | GMin GenExpr GenExpr
+    | GMax GenExpr GenExpr
+    | -- | if a >= b then t else e
+      GIte GenExpr GenExpr GenExpr GenExpr
+    deriving (Show)
+
+genExprSized :: Int -> Gen GenExpr
+genExprSized 0 = oneof [pure GX, pure GY, GLit <$> choose (-20, 20)]
+genExprSized n =
+    let sub = genExprSized (n `div` 2)
+     in oneof
+            [ pure GX
+            , pure GY
+            , GLit <$> choose (-20, 20)
+            , GAdd <$> sub <*> sub
+            , GSub <$> sub <*> sub
+            , GMul <$> genExprSized 0 <*> sub
+            , GAbs <$> sub
+            , GMin <$> sub <*> sub
+            , GMax <$> sub <*> sub
+            , GIte <$> sub <*> sub <*> sub <*> sub
+            ]
+
+instance Arbitrary GenExpr where
+    arbitrary = sized (genExprSized . min 3)
+
+toTExpr :: GenExpr -> TExpr ArithSchema Int
+toTExpr GX = T.col @"x"
+toTExpr GY = T.col @"y"
+toTExpr (GLit k) = T.lit k
+toTExpr (GAdd a b) = toTExpr a + toTExpr b
+toTExpr (GSub a b) = toTExpr a - toTExpr b
+toTExpr (GMul a b) = toTExpr a * toTExpr b
+toTExpr (GAbs a) = abs (toTExpr a)
+toTExpr (GMin a b) = TE.min (toTExpr a) (toTExpr b)
+toTExpr (GMax a b) = TE.max (toTExpr a) (toTExpr b)
+toTExpr (GIte a b t e) = T.ifThenElse (toTExpr a .>=. toTExpr b) (toTExpr t) (toTExpr e)
+
+toSmt :: GenExpr -> String
+toSmt GX = "x"
+toSmt GY = "y"
+toSmt (GLit k) = renderIntLit (fromIntegral k)
+toSmt (GAdd a b) = "(+ " ++ toSmt a ++ " " ++ toSmt b ++ ")"
+toSmt (GSub a b) = "(- " ++ toSmt a ++ " " ++ toSmt b ++ ")"
+toSmt (GMul a b) = "(* " ++ toSmt a ++ " " ++ toSmt b ++ ")"
+toSmt (GAbs a) = "(abs " ++ toSmt a ++ ")"
+toSmt (GMin a b) =
+    "(ite (<= "
+        ++ toSmt a
+        ++ " "
+        ++ toSmt b
+        ++ ") "
+        ++ toSmt a
+        ++ " "
+        ++ toSmt b
+        ++ ")"
+toSmt (GMax a b) =
+    "(ite (>= "
+        ++ toSmt a
+        ++ " "
+        ++ toSmt b
+        ++ ") "
+        ++ toSmt a
+        ++ " "
+        ++ toSmt b
+        ++ ")"
+toSmt (GIte a b t e) =
+    "(ite (>= "
+        ++ toSmt a
+        ++ " "
+        ++ toSmt b
+        ++ ") "
+        ++ toSmt t
+        ++ " "
+        ++ toSmt e
+        ++ ")"
+
+prop_conformance_int_expr :: Property
+prop_conformance_int_expr =
+    forAll (choose (-50, 50 :: Int)) $ \x ->
+        forAll (choose (-50, 50 :: Int)) $ \y ->
+            forAll arbitrary $ \ge -> ioProperty $ do
+                let df =
+                        D.fromColumns
+                            [ ("x", UnboxedColumn Nothing (VU.singleton x))
+                            , ("y", UnboxedColumn Nothing (VU.singleton y))
+                            ]
+                    TExpr raw = toTExpr ge
+                case interpret @Int df raw of
+                    Left _ -> pure False
+                    Right (TColumn col) -> case toVector @Int @VU.Vector col of
+                        Left _ -> pure False
+                        Right v -> do
+                            let runtimeVal = v VU.! 0
+                                q =
+                                    SmtQuery
+                                        [SmtVar "x" (SInt Nothing), SmtVar "y" (SInt Nothing)]
+                                        [ "(= x " ++ renderIntLit (fromIntegral x) ++ ")"
+                                        , "(= y " ++ renderIntLit (fromIntegral y) ++ ")"
+                                        ]
+                                        ("(= " ++ toSmt ge ++ " " ++ renderIntLit (fromIntegral runtimeVal) ++ ")")
+                            res <- checkObligation q
+                            pure (res == Proven)
+
+prop_conformance_text_len :: Property
+prop_conformance_text_len =
+    forAll (listOf (elements ['a' .. 'z'])) $ \str -> ioProperty $ do
+        let txt = Txt.pack str
+            df = D.fromColumns [("s", BoxedColumn Nothing (pure txt))]
+            TExpr raw = TE.length (T.col @"s" :: TExpr '[ '("s", Txt.Text)] Txt.Text)
+        case interpret @Int df raw of
+            Left _ -> pure False
+            Right (TColumn col) -> case toVector @Int @VU.Vector col of
+                Left _ -> pure False
+                Right v -> do
+                    let runtimeLen = v VU.! 0
+                        q =
+                            SmtQuery
+                                [SmtVar "s" SString]
+                                ["(= s \"" ++ escapeStr str ++ "\")"]
+                                ("(= (str.len s) " ++ show runtimeLen ++ ")")
+                    res <- checkObligation q
+                    pure (res == Proven)
+
+prop_conformance_int8_overflow :: Property
+prop_conformance_int8_overflow =
+    forAll (choose (0, 127 :: Int8)) $ \a ->
+        forAll (choose (0, 127 :: Int8)) $ \b -> ioProperty $ do
+            let exactSum = fromIntegral a + fromIntegral b :: Integer
+                wrappedSum = fromIntegral (a + b) :: Integer
+                didOverflow = exactSum /= wrappedSum
+                q =
+                    SmtQuery
+                        [SmtVar "a" (SInt (Just (-128, 127))), SmtVar "b" (SInt (Just (-128, 127)))]
+                        ["(= a " ++ show a ++ ")", "(= b " ++ show b ++ ")"]
+                        "(and (<= (- 128) (+ a b)) (<= (+ a b) 127))"
+            res <- checkObligation q
+            pure $ if didOverflow then res /= Proven else res == Proven
+
+testFpExactConformance :: IO Bool
+testFpExactConformance = do
+    -- Binary64: 1e308 * 2.0 overflows to +Inf (caught by SFloat64, not SReal).
+    let qOverflow64 =
+            SmtQuery
+                [SmtVar "x" SFloat64]
+                ["(= x " ++ renderFloatLit SFloat64 (toRational (1e308 :: Double)) ++ ")"]
+                "(not (fp.isInfinite (fp.mul RNE x ((_ to_fp 11 53) RNE 2.0))))"
+    r1 <- checkObligation qOverflow64
+    -- Binary32: 3e38 * 2.0 overflows to +Inf (caught by SFloat32, not 64).
+    let qOverflow32 =
+            SmtQuery
+                [SmtVar "x" SFloat32]
+                ["(= x " ++ renderFloatLit SFloat32 (toRational (3e38 :: Float)) ++ ")"]
+                "(not (fp.isInfinite (fp.mul RNE x ((_ to_fp 8 24) RNE 2.0))))"
+    r2 <- checkObligation qOverflow32
+    -- In IEEE-754 binary64, 0.1 + 0.2 /= 0.3 (matches Haskell Double!).
+    let qRounding =
+            SmtQuery
+                []
+                []
+                "(fp.eq (fp.add RNE ((_ to_fp 11 53) RNE (/ 1.0 10.0)) ((_ to_fp 11 53) RNE (/ 2.0 10.0))) ((_ to_fp 11 53) RNE (/ 3.0 10.0)))"
+    r3 <- checkObligation qRounding
+    let haskellAgrees = (0.1 + 0.2 :: Double) /= 0.3
+    pure (r1 /= Proven && r2 /= Proven && r3 /= Proven && haskellAgrees)
+
+-- 2. Boundary soundness & completeness + 3. End-to-end pipeline fuzzing
+
+genValidClinicalRow :: Gen (Txt.Text, Int, Double, Double, Double, Double)
+genValidClinicalRow = do
+    len <- choose (4, 20)
+    pid <- Txt.pack <$> vectorOf len (elements (['A' .. 'Z'] ++ ['0' .. '9']))
+    age <- choose (18, 90)
+    wt <- choose (30.0, 250.0)
+    cr <- choose (0.1, 5.0)
+    maxD <- choose (10.0, 1000.0)
+    dose <- choose (0.1, maxD)
+    pure (pid, age, wt, cr, dose, maxD)
+
+mkClinicalDF :: [(Txt.Text, Int, Double, Double, Double, Double)] -> D.DataFrame
+mkClinicalDF rows =
+    D.fromColumns
+        [
+            ( "patient_id"
+            , BoxedColumn Nothing (foldMap (\(a, _, _, _, _, _) -> pure a) rows)
+            )
+        , ("age", UnboxedColumn Nothing (VU.fromList [b | (_, b, _, _, _, _) <- rows]))
+        ,
+            ( "weight_kg"
+            , UnboxedColumn Nothing (VU.fromList [c | (_, _, c, _, _, _) <- rows])
+            )
+        ,
+            ( "creatinine"
+            , UnboxedColumn Nothing (VU.fromList [d | (_, _, _, d, _, _) <- rows])
+            )
+        ,
+            ( "dose_mg"
+            , UnboxedColumn Nothing (VU.fromList [e | (_, _, _, _, e, _) <- rows])
+            )
+        ,
+            ( "max_dose_mg"
+            , UnboxedColumn Nothing (VU.fromList [f | (_, _, _, _, _, f) <- rows])
+            )
+        ]
+
+prop_clinical_end_to_end :: Property
+prop_clinical_end_to_end =
+    forAll (listOf1 genValidClinicalRow) $ \rows ->
+        case freeze @ClinicalTrial (mkClinicalDF rows) of
+            Left _ -> False
+            Right df -> isRight (validate @DosedCohort (adjustClinicalDosing df))
+
+prop_clinical_rejects_nan :: Property
+prop_clinical_rejects_nan =
+    forAll genValidClinicalRow $ \(pid, age, wt, _cr, dose, maxD) ->
+        let nanRow = (pid, age, wt, 0.0 / 0.0, dose, maxD)
+         in isLeft (freeze @ClinicalTrial (mkClinicalDF [nanRow]))
+
+prop_clinical_rejects_bad_age :: Property
+prop_clinical_rejects_bad_age =
+    forAll genValidClinicalRow $ \(pid, _age, wt, cr, dose, maxD) ->
+        forAll (oneof [choose (-10, 17), choose (91, 150)]) $ \badAge ->
+            isLeft
+                (freeze @ClinicalTrial (mkClinicalDF [(pid, badAge, wt, cr, dose, maxD)]))
+
+genValidCatalogRow :: Gen (Txt.Text, Int, Double, Double, Double, Bool)
+genValidCatalogRow = do
+    len <- choose (3, 16)
+    sku <- Txt.pack <$> vectorOf len (elements ['A' .. 'Z'])
+    age <- choose (18, 95)
+    cost <- choose (1.0, 5000.0)
+    -- Buffer above 1.2x to avoid 1-ULP IEEE-754 rounding in Real mode.
+    listP <- choose (cost * 1.2001, cost * 3.0)
+    disc <- choose (0.0, 0.15)
+    ent <- arbitrary
+    pure (sku, age, cost, listP, disc, ent)
+
+mkCatalogDF :: [(Txt.Text, Int, Double, Double, Double, Bool)] -> D.DataFrame
+mkCatalogDF rows =
+    D.fromColumns
+        [ ("sku", BoxedColumn Nothing (foldMap (\(a, _, _, _, _, _) -> pure a) rows))
+        ,
+            ( "customer_age"
+            , UnboxedColumn Nothing (VU.fromList [b | (_, b, _, _, _, _) <- rows])
+            )
+        ,
+            ( "unit_cost"
+            , UnboxedColumn Nothing (VU.fromList [c | (_, _, c, _, _, _) <- rows])
+            )
+        ,
+            ( "list_price"
+            , UnboxedColumn Nothing (VU.fromList [d | (_, _, _, d, _, _) <- rows])
+            )
+        ,
+            ( "discount_pct"
+            , UnboxedColumn Nothing (VU.fromList [e | (_, _, _, _, e, _) <- rows])
+            )
+        ,
+            ( "is_enterprise"
+            , UnboxedColumn Nothing (VU.fromList [f | (_, _, _, _, _, f) <- rows])
+            )
+        ]
+
+prop_pricing_end_to_end :: Property
+prop_pricing_end_to_end =
+    forAll (listOf1 genValidCatalogRow) $ \rows ->
+        case freeze @Catalog (mkCatalogDF rows) of
+            Left _ -> False
+            Right df -> isRight (validate @PricedCatalog (applyTieredPricing df))
+
+genValidLoanRow :: Gen (Txt.Text, Int, Int, Double, Double, Double)
+genValidLoanRow = do
+    len <- choose (5, 16)
+    aid <- Txt.pack <$> vectorOf len (elements (['A' .. 'Z'] ++ ['0' .. '9']))
+    age <- choose (18, 85)
+    emp <- choose (0, age - 14)
+    inc <- choose (10000.0, 300000.0)
+    debt <- choose (0.0, inc / 12.0)
+    loan <- choose (1000.0, 500000.0)
+    pure (aid, age, emp, inc, debt, loan)
+
+mkLoanDF :: [(Txt.Text, Int, Int, Double, Double, Double)] -> D.DataFrame
+mkLoanDF rows =
+    D.fromColumns
+        [
+            ( "applicant_id"
+            , BoxedColumn Nothing (foldMap (\(a, _, _, _, _, _) -> pure a) rows)
+            )
+        , ("age", UnboxedColumn Nothing (VU.fromList [b | (_, b, _, _, _, _) <- rows]))
+        ,
+            ( "years_employed"
+            , UnboxedColumn Nothing (VU.fromList [c | (_, _, c, _, _, _) <- rows])
+            )
+        ,
+            ( "annual_income"
+            , UnboxedColumn Nothing (VU.fromList [d | (_, _, _, d, _, _) <- rows])
+            )
+        ,
+            ( "monthly_debt"
+            , UnboxedColumn Nothing (VU.fromList [e | (_, _, _, _, e, _) <- rows])
+            )
+        ,
+            ( "loan_amount"
+            , UnboxedColumn Nothing (VU.fromList [f | (_, _, _, _, _, f) <- rows])
+            )
+        ]
+
+prop_underwriting_end_to_end :: Property
+prop_underwriting_end_to_end =
+    forAll (listOf1 genValidLoanRow) $ \rows ->
+        case freeze @LoanApplications (mkLoanDF rows) of
+            Left _ -> False
+            Right df -> isRight (validate @PrimeApproved (underwritePrime df))
+
+testFloatFinitenessAndFpExact :: IO Bool
+testFloatFinitenessAndFpExact = do
+    let badFloatDF =
+            D.fromColumns
+                [("temp_c", UnboxedColumn Nothing (VU.singleton (0.0 / 0.0 :: Float)))]
+        infFloatDF =
+            D.fromColumns
+                [("temp_c", UnboxedColumn Nothing (VU.singleton (1.0 / 0.0 :: Float)))]
+        goodFloatDF =
+            D.fromColumns
+                [("temp_c", UnboxedColumn Nothing (VU.singleton (120.0 :: Float)))]
+    case freeze @SafeTemp goodFloatDF of
+        Left _ -> pure False
+        Right okDf -> do
+            let clamped = clampTemp okDf
+                _ = trustedBypass goodFloatDF
+                _ = forgetSafe clamped
+            pure
+                ( isLeft (freeze @SafeTemp badFloatDF)
+                    && isLeft (freeze @SafeTemp infFloatDF)
+                    && isRight (validate @SafeTemp clamped)
+                )
+
+testMultiTableJoinImpute :: IO Bool
+testMultiTableJoinImpute = do
+    let ordersDF =
+            D.fromColumns
+                [ ("order_id", UnboxedColumn Nothing (VU.fromList [1, 2 :: Int]))
+                , ("merchant_id", BoxedColumn Nothing (foldMap pure ["M-01", "M-02" :: Txt.Text]))
+                , ("gross_amt", UnboxedColumn Nothing (VU.fromList [100.0, 50.0 :: Double]))
+                , ("fee_rate", UnboxedColumn Nothing (VU.fromList [0.10, 0.05 :: Double]))
+                ]
+        refundsDF =
+            D.fromColumns
+                [ ("order_id", UnboxedColumn Nothing (VU.fromList [1 :: Int]))
+                , ("refund_amt", UnboxedColumn Nothing (VU.fromList [25.0 :: Double]))
+                ]
+    case (freeze @Orders ordersDF, freeze @Refunds refundsDF) of
+        (Right o, Right r) ->
+            pure
+                ( isRight (validate @OrderPayouts (computeOrderPayouts o r))
+                    && isRight (validate @OrderPayouts (computeHighValuePayouts o r))
+                )
+        _ -> pure False
+
+testBitmapMaskedNullNaN :: IO Bool
+testBitmapMaskedNullNaN = do
+    -- Row 0 is Nothing with a NaN payload; row 1 is Just 42.0.
+    let bm = buildBitmapFromNulls' 2 (VU.singleton 0)
+        df =
+            D.fromColumns
+                [("x", UnboxedColumn (Just bm) (VU.fromList [0.0 / 0.0, 42.0 :: Double]))]
+    pure
+        ( isRight
+            (validateWith ([] :: [Rule '[ '("x", Maybe Double)]]) (unsafeFreeze df))
+        )
+
+-- 4. Counterexample replay: Z3 counterexample triggers real runtime violation
+
+testCounterexampleReplay :: IO Bool
+testCounterexampleReplay = do
+    -- Ask Z3 for a counterexample to uncapped dosing <= max_dose_mg.
+    let q =
+            SmtQuery
+                [ SmtVar "weight_kg" SReal
+                , SmtVar "creatinine" SReal
+                , SmtVar "max_dose_mg" SReal
+                ]
+                [ "(and (<= 30.0 weight_kg) (<= weight_kg 250.0))"
+                , "(> creatinine 0.0)"
+                , "(and (> max_dose_mg 0.0) (<= max_dose_mg 1000.0))"
+                ]
+                "(<= (/ (* weight_kg 1.5) creatinine) max_dose_mg)"
+    res <- checkObligation q
+    case res of
+        Counterexample model ->
+            case ( lookup "weight_kg" model >>= readMaybeD
+                 , lookup "creatinine" model >>= readMaybeD
+                 , lookup "max_dose_mg" model >>= readMaybeD
+                 ) of
+                (Just wt, Just cr, Just maxD) -> do
+                    let inputDF = mkClinicalDF [("PT-CE", 30, wt, cr, min 1.0 maxD, maxD)]
+                    case freeze @ClinicalTrial inputDF of
+                        Left _ -> pure False
+                        Right validDF ->
+                            -- Replay uncapped transform on Z3 counterexample.
+                            let brokenOut =
+                                    validDF
+                                        & T.replaceColumn @"dose_mg"
+                                            (T.col @"weight_kg" * T.lit 1.5 / T.col @"creatinine")
+                             in pure (isLeft (validate @ClinicalTrial brokenOut))
+                _ -> pure False
+        _ -> pure False
+  where
+    readMaybeD s = case reads s of
+        [(d, "")] -> Just d
+        _ -> Nothing
+
+-- 5. Parser & model-parser fuzz tests (totality / no crashes)
+
+prop_fuzz_schema_parser :: String -> Property
+prop_fuzz_schema_parser s = ioProperty $ do
+    r <-
+        try (evaluate (length (show (parseSchemaBlock s)))) ::
+            IO (Either SomeException Int)
+    pure (isRight r)
+
+prop_fuzz_pred_parser :: String -> Property
+prop_fuzz_pred_parser s = ioProperty $ do
+    r <-
+        try (evaluate (length (show (compilePredToTH s)))) ::
+            IO (Either SomeException Int)
+    pure (isRight r)
+
+prop_fuzz_model_parser :: String -> Property
+prop_fuzz_model_parser s = ioProperty $ do
+    r <-
+        try (evaluate (length (show (parseModel s)) + length (formatModelVal s))) ::
+            IO (Either SomeException Int)
+    pure (isRight r)
+
+testLazyParquetNewtypeAgg :: IO Bool
+testLazyParquetNewtypeAgg = withSystemTempDirectory "df-verify-lazy" $ \dir -> do
+    let goodPath = dir ++ "/good.parquet"
+        badPath = dir ++ "/bad.parquet"
+        goodDF =
+            D.fromColumns
+                [
+                    ( "domain"
+                    , fromVector @(Maybe Txt.Text)
+                        (V.fromList [Just "bbc.co.uk", Just "bbc.co.uk", Nothing, Just "lemonde.fr"])
+                    )
+                ,
+                    ( "lang"
+                    , fromVector @(Maybe Txt.Text)
+                        (V.fromList [Just "eng", Nothing, Just "eng", Just "fra"])
+                    )
+                , ("warc_off", UnboxedColumn Nothing (VU.fromList [0, 1024, 2048, 4096 :: Int64]))
+                ,
+                    ( "warc_len"
+                    , UnboxedColumn Nothing (VU.fromList [512, 1024, 256, 2048 :: Int64])
+                    )
+                ]
+        badDF =
+            D.fromColumns
+                [ ("domain", fromVector @(Maybe Txt.Text) (V.singleton (Just "bad.example")))
+                , ("lang", fromVector @(Maybe Txt.Text) (V.singleton (Just "eng")))
+                , ("warc_off", UnboxedColumn Nothing (VU.singleton (-5 :: Int64)))
+                , ("warc_len", UnboxedColumn Nothing (VU.singleton (100 :: Int64)))
+                ]
+    writeParquet goodPath goodDF
+    writeParquet badPath badDF
+    outStats <- TL.run (lazyDomainSharePipeline (Txt.pack goodPath))
+    outRanges <-
+        TL.run (lazyWarcRanges (scanParquetVerified @CrawlSample (Txt.pack goodPath)))
+    badRes <-
+        try (TL.run (lazyDomainSharePipeline (Txt.pack badPath))) ::
+            IO (Either VerifyError (TypedDataFrame DomainShare))
+    let v1 = validate @DomainShare outStats
+        v2 = validate @WarcRange outRanges
+        ok = isRight v1 && isRight v2 && isLeft badRes
+    if ok
+        then pure True
+        else do
+            putStrLn
+                ( "\n    v1="
+                    ++ show (void v1)
+                    ++ "\n    v2="
+                    ++ show (void v2)
+                    ++ "\n    badRes="
+                    ++ show (void badRes)
+                )
+            pure False
+
+-- Test runner
+
+runProp :: (Testable p) => String -> Int -> p -> IO Bool
+runProp name n p = do
+    putStr ("  " ++ name ++ " ... ")
+    r <- quickCheckWithResult stdArgs{maxSuccess = n, chatty = False} p
+    case r of
+        Success{} -> putStrLn ("OK (" ++ show n ++ " cases)") >> pure True
+        _ -> putStrLn ("FAILED: " ++ output r) >> pure False
+
+runIO :: String -> IO Bool -> IO Bool
+runIO name act = do
+    putStr ("  " ++ name ++ " ... ")
+    ok <- act
+    putStrLn (if ok then "OK" else "FAILED")
+    pure ok
+
+main :: IO ()
+main = do
+    putStrLn "=== dataframe-verify conformance, property & fuzz tests ==="
+    results <-
+        sequence
+            [ runProp "conformance: Int TExpr (Z3 == interpret)" 30 prop_conformance_int_expr
+            , runProp
+                "conformance: Text.length (Z3 == interpret)"
+                30
+                prop_conformance_text_len
+            , runProp
+                "conformance: Int8 overflow (Z3 == wraparound)"
+                30
+                prop_conformance_int8_overflow
+            , runIO "conformance: IEEE-754 Float64 overflow & rounding" testFpExactConformance
+            , runProp
+                "fuzz: ClinicalTrial -> adjustClinicalDosing -> DosedCohort"
+                100
+                prop_clinical_end_to_end
+            , runProp "soundness: ClinicalTrial rejects NaN" 50 prop_clinical_rejects_nan
+            , runProp
+                "soundness: ClinicalTrial rejects out-of-range age"
+                50
+                prop_clinical_rejects_bad_age
+            , runProp
+                "fuzz: Catalog -> applyTieredPricing -> PricedCatalog"
+                100
+                prop_pricing_end_to_end
+            , runProp
+                "fuzz: LoanApplications -> underwritePrime (strict + topBy) -> PrimeApproved"
+                100
+                prop_underwriting_end_to_end
+            , runIO
+                "fp-exact & Float finiteness: SafeTemp -> clampTemp + assumeVerified + forget"
+                testFloatFinitenessAndFpExact
+            , runIO
+                "multi-table: Orders leftJoin Refunds -> impute 0.0 -> OrderPayouts (+ 2-arg call)"
+                testMultiTableJoinImpute
+            , runIO
+                "lazy + newtypes + groupBy/aggregate: Parquet streaming, ByteOffset/ByteLength, [0,1] share"
+                testLazyParquetNewtypeAgg
+            , runIO
+                "soundness: bitmap-masked Nothing slot with NaN payload is accepted"
+                testBitmapMaskedNullNaN
+            , runIO
+                "replay: Z3 counterexample reproduces real runtime violation"
+                testCounterexampleReplay
+            , runProp "fuzz: parseSchemaBlock totality" 200 prop_fuzz_schema_parser
+            , runProp "fuzz: compilePredToTH totality" 200 prop_fuzz_pred_parser
+            , runProp
+                "fuzz: SMT parseModel / formatModelVal totality"
+                200
+                prop_fuzz_model_parser
+            ]
+    if and results
+        then putStrLn "ALL TESTS PASSED."
+        else exitFailure
