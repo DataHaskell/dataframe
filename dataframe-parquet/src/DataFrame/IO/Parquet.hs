@@ -83,7 +83,7 @@ import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.List as L
 import qualified Data.Map as Map
-import Data.Maybe (fromJust, fromMaybe, isNothing)
+import Data.Maybe (fromJust, fromMaybe, isJust, isNothing)
 import qualified Data.Text as T
 import Data.Time.Calendar (Day (ModifiedJulianDay))
 import Data.Time.Clock (UTCTime (UTCTime), picosecondsToDiffTime)
@@ -197,7 +197,7 @@ import System.Directory (doesDirectoryExist)
 import System.FilePath ((</>))
 import System.FilePath.Glob (glob)
 import System.IO (IOMode (ReadMode))
-import Type.Reflection (typeRep)
+import Type.Reflection (Typeable, typeRep)
 
 -- | Options for reading Parquet data.
 data ParquetReadOptions = ParquetReadOptions
@@ -272,8 +272,16 @@ readParquetWithMetadata extraConfig metadata opts path = do
                     (planColumns opts metadata)
                     selRows
         _ ->
-            if parallel opts && extraConfig /= Just True && caps > 1 && nRowGroups > 1
-                then decodeRowGroupsParallel caps opts path metadata
+            if extraConfig /= Just True
+                && ( (parallel opts && nRowGroups > 1)
+                        || (nRowGroups >= 1 && (isJust (rowRange opts) || isJust (predicate opts)))
+                   )
+                then
+                    decodeRowGroupsParallel
+                        (if parallel opts then max 1 caps else 1)
+                        opts
+                        path
+                        metadata
                 else withFileBufferedOrSeekable extraConfig path ReadMode $ \file ->
                     runReaderIO (parseParquetWithOpts opts) file
 
@@ -286,119 +294,146 @@ decodeRowGroupsParallel caps opts0 path metadata = do
             map (fromIntegral . unField . rg_num_rows) (unField metadata.row_groups)
         allOffsets = scanl (+) 0 allRowGroupRows
         -- Row groups whose statistics rule out the predicate are skipped.
-        statsGroups =
+        statsGroupsRaw =
             [ g
             | (g, rg) <- zip [0 ..] (unField metadata.row_groups)
             , maybe True (rowGroupMayMatch metadata rg) (predicate opts0)
             ]
-    case tryPlanTwoPhase opts0 metadata plan statsGroups of
-        Just (phase1Cols, phase1Conjs, deferredCols, deferredConjs) -> do
-            phase1Df <-
-                decodeBulkGroups
-                    caps
-                    opts0{selectedColumns = Just phase1Cols, predicate = Nothing}
-                    path
-                    metadata
-                    ( planColumns
-                        opts0{selectedColumns = Just phase1Cols, predicate = Nothing}
+        -- Narrow to overlapping groups; clear rowRange on exact boundaries.
+        (statsGroups, optsEff) = case rowRange opts0 of
+            Nothing -> (statsGroupsRaw, opts0)
+            Just (s, e) ->
+                let overlapping =
+                        [ g
+                        | g <- statsGroupsRaw
+                        , let off = allOffsets !! g
+                              n = allRowGroupRows !! g
+                        , off < e && off + n > s
+                        ]
+                    exactMatch = case overlapping of
+                        [] -> False
+                        (g0 : _) ->
+                            let gLast = last overlapping
+                             in s == allOffsets !! g0
+                                    && e == allOffsets !! gLast + allRowGroupRows !! gLast
+                 in (overlapping, if exactMatch then opts0{rowRange = Nothing} else opts0)
+    if null statsGroups
+        then
+            decodeBulkGroups
+                caps
+                opts0{rowRange = Just (0, 0), predicate = Nothing, selectedRows = Nothing}
+                path
+                metadata
+                plan
+                (take 1 [0 .. length allRowGroupRows - 1])
+        else case tryPlanTwoPhase optsEff metadata plan statsGroups of
+            Just (phase1Cols, phase1Conjs, deferredCols, deferredConjs) -> do
+                phase1Df <-
+                    decodeBulkGroups
+                        caps
+                        optsEff{selectedColumns = Just phase1Cols, predicate = Nothing}
+                        path
                         metadata
-                    )
-                    statsGroups
-            let phase1Pred = L.foldl1' (.&&.) phase1Conjs
-                keptLocalIdxs = evalMaskIndices phase1Pred phase1Df
-                totalKeptRows = fst (dataframeDimensions phase1Df)
-            if VU.null keptLocalIdxs
-                then do
-                    emptyDeferred <-
-                        decodeColumnsAtGlobalRows
-                            caps
-                            opts0
-                                { selectedColumns = Just deferredCols
-                                , predicate = Nothing
-                                , selectedRows = Nothing
-                                }
-                            path
+                        ( planColumns
+                            optsEff{selectedColumns = Just phase1Cols, predicate = Nothing}
                             metadata
-                            ( planColumns
-                                opts0{selectedColumns = Just deferredCols, predicate = Nothing}
-                                metadata
-                            )
-                            VU.empty
-                    let phase1Empty =
-                            phase1Df
-                                { columns = DI.gatherColumnsPar VU.empty (columns phase1Df)
-                                , dataframeDimensions = (0, snd (dataframeDimensions phase1Df))
-                                }
-                    pure
-                        ( applySafeRead opts0
-                            . applySelectedColumns opts0
-                            $ combineSubFrames (planNames plan) 0 phase1Empty emptyDeferred
                         )
-                else
-                    if VU.length keptLocalIdxs * 20 <= totalKeptRows
-                        then do
-                            let phase1Filtered =
-                                    phase1Df
-                                        { columns = DI.gatherColumnsPar keptLocalIdxs (columns phase1Df)
-                                        , dataframeDimensions =
-                                            (VU.length keptLocalIdxs, snd (dataframeDimensions phase1Df))
-                                        }
-                                globalIdxs =
-                                    mapKeptToGlobal statsGroups allRowGroupRows allOffsets keptLocalIdxs
-                            deferredDf <-
-                                decodeColumnsAtGlobalRows
-                                    caps
-                                    opts0
-                                        { selectedColumns = Just deferredCols
-                                        , predicate = Nothing
-                                        , selectedRows = Nothing
-                                        }
-                                    path
+                        statsGroups
+                let phase1Pred = L.foldl1' (.&&.) phase1Conjs
+                    keptLocalIdxs = evalMaskIndices phase1Pred phase1Df
+                    totalKeptRows = fst (dataframeDimensions phase1Df)
+                if VU.null keptLocalIdxs
+                    then do
+                        emptyDeferred <-
+                            decodeColumnsAtGlobalRows
+                                caps
+                                optsEff
+                                    { selectedColumns = Just deferredCols
+                                    , predicate = Nothing
+                                    , selectedRows = Nothing
+                                    }
+                                path
+                                metadata
+                                ( planColumns
+                                    optsEff{selectedColumns = Just deferredCols, predicate = Nothing}
                                     metadata
-                                    ( planColumns
-                                        opts0{selectedColumns = Just deferredCols, predicate = Nothing}
+                                )
+                                VU.empty
+                        let phase1Empty =
+                                phase1Df
+                                    { columns = DI.gatherColumnsPar VU.empty (columns phase1Df)
+                                    , dataframeDimensions = (0, snd (dataframeDimensions phase1Df))
+                                    }
+                        pure
+                            ( applySafeRead optsEff
+                                . applySelectedColumns optsEff
+                                $ combineSubFrames (planNames plan) 0 phase1Empty emptyDeferred
+                            )
+                    else
+                        if VU.length keptLocalIdxs * 20 <= totalKeptRows
+                            then do
+                                let phase1Filtered =
+                                        phase1Df
+                                            { columns = DI.gatherColumnsPar keptLocalIdxs (columns phase1Df)
+                                            , dataframeDimensions =
+                                                (VU.length keptLocalIdxs, snd (dataframeDimensions phase1Df))
+                                            }
+                                    globalIdxs =
+                                        mapKeptToGlobal statsGroups allRowGroupRows allOffsets keptLocalIdxs
+                                deferredDf <-
+                                    decodeColumnsAtGlobalRows
+                                        caps
+                                        optsEff
+                                            { selectedColumns = Just deferredCols
+                                            , predicate = Nothing
+                                            , selectedRows = Nothing
+                                            }
+                                        path
                                         metadata
-                                    )
-                                    globalIdxs
-                            let combined =
-                                    combineSubFrames
-                                        (planNames plan)
-                                        (VU.length keptLocalIdxs)
-                                        phase1Filtered
-                                        deferredDf
-                                afterDeferred =
-                                    if null deferredConjs
-                                        then combined
-                                        else DS.filter (L.foldl1' (.&&.) deferredConjs) combined
-                            pure (applySafeRead opts0 (applySelectedColumns opts0 afterDeferred))
-                        else do
-                            -- Bulk-decode when over half the rows survive.
-                            deferredBulk <-
-                                decodeBulkGroups
-                                    caps
-                                    opts0{selectedColumns = Just deferredCols, predicate = Nothing}
-                                    path
-                                    metadata
-                                    ( planColumns
-                                        opts0{selectedColumns = Just deferredCols, predicate = Nothing}
+                                        ( planColumns
+                                            optsEff{selectedColumns = Just deferredCols, predicate = Nothing}
+                                            metadata
+                                        )
+                                        globalIdxs
+                                let combined =
+                                        combineSubFrames
+                                            (planNames plan)
+                                            (VU.length keptLocalIdxs)
+                                            phase1Filtered
+                                            deferredDf
+                                    afterDeferred =
+                                        if null deferredConjs
+                                            then combined
+                                            else DS.filter (L.foldl1' (.&&.) deferredConjs) combined
+                                pure (applySafeRead optsEff (applySelectedColumns optsEff afterDeferred))
+                            else do
+                                -- Bulk-decode when over half the rows survive.
+                                deferredBulk <-
+                                    decodeBulkGroups
+                                        caps
+                                        optsEff{selectedColumns = Just deferredCols, predicate = Nothing}
+                                        path
                                         metadata
-                                    )
-                                    statsGroups
-                            let combinedFull =
-                                    combineSubFrames (planNames plan) totalKeptRows phase1Df deferredBulk
-                                gatheredPhase1 =
-                                    combinedFull
-                                        { columns = DI.gatherColumnsPar keptLocalIdxs (columns combinedFull)
-                                        , dataframeDimensions =
-                                            (VU.length keptLocalIdxs, snd (dataframeDimensions combinedFull))
-                                        }
-                                afterDeferred =
-                                    if null deferredConjs
-                                        then gatheredPhase1
-                                        else DS.filter (L.foldl1' (.&&.) deferredConjs) gatheredPhase1
-                            pure (applySafeRead opts0 (applySelectedColumns opts0 afterDeferred))
-        Nothing ->
-            decodeBulkGroups caps opts0 path metadata plan statsGroups
+                                        ( planColumns
+                                            optsEff{selectedColumns = Just deferredCols, predicate = Nothing}
+                                            metadata
+                                        )
+                                        statsGroups
+                                let combinedFull =
+                                        combineSubFrames (planNames plan) totalKeptRows phase1Df deferredBulk
+                                    gatheredPhase1 =
+                                        combinedFull
+                                            { columns = DI.gatherColumnsPar keptLocalIdxs (columns combinedFull)
+                                            , dataframeDimensions =
+                                                (VU.length keptLocalIdxs, snd (dataframeDimensions combinedFull))
+                                            }
+                                    afterDeferred =
+                                        if null deferredConjs
+                                            then gatheredPhase1
+                                            else DS.filter (L.foldl1' (.&&.) deferredConjs) gatheredPhase1
+                                pure (applySafeRead optsEff (applySelectedColumns optsEff afterDeferred))
+            Nothing ->
+                decodeBulkGroups caps optsEff path metadata plan statsGroups
 
 -- | Split cheap first-phase conjuncts from expensive deferred columns.
 tryPlanTwoPhase ::
@@ -803,15 +838,26 @@ rowGroupMayMatch metadata rg = go
             _ -> True
         | otherwise = case (l, r) of
             (Col name :: Expr lt, Lit (v :: rt))
-                | Just Refl <- testEquality (typeRep @lt) (typeRep @Int)
-                , Just Refl <- testEquality (typeRep @rt) (typeRep @Int) ->
-                    maybe True (\t -> decide name t v) (builtinOf (binaryId op))
+                | Just vInt <- asIntLit @lt @rt v ->
+                    maybe True (\t -> decide name t vInt) (builtinOf (binaryId op))
             (Lit (v :: lt), Col name :: Expr rt)
-                | Just Refl <- testEquality (typeRep @lt) (typeRep @Int)
-                , Just Refl <- testEquality (typeRep @rt) (typeRep @Int) ->
-                    maybe True (\t -> decide name (flipped t) v) (builtinOf (binaryId op))
+                | Just vInt <- asIntLit @rt @lt v ->
+                    maybe True (\t -> decide name (flipped t) vInt) (builtinOf (binaryId op))
             _ -> True
     go _ = True
+    asIntLit ::
+        forall colT litT. (Typeable colT, Typeable litT) => litT -> Maybe Int
+    asIntLit v
+        | Just Refl <- testEquality (typeRep @colT) (typeRep @Int)
+        , Just Refl <- testEquality (typeRep @litT) (typeRep @Int) =
+            Just v
+        | Just Refl <- testEquality (typeRep @colT) (typeRep @Int32)
+        , Just Refl <- testEquality (typeRep @litT) (typeRep @Int32) =
+            Just (fromIntegral v)
+        | Just Refl <- testEquality (typeRep @colT) (typeRep @Int64)
+        , Just Refl <- testEquality (typeRep @litT) (typeRep @Int64) =
+            Just (fromIntegral v)
+        | otherwise = Nothing
     flipped :: BinOpId -> BinOpId
     flipped n = case n of
         BLt -> BGt
