@@ -24,6 +24,7 @@ import DataFrame.IO.Parquet.Reader.Options (
  )
 import DataFrame.IO.Parquet.Reader.Plan (buildReadPlan)
 import DataFrame.IO.Parquet.Reader.Scheduler (WorkItem (..), runWorkQueue)
+import DataFrame.IO.Parquet.Reader.Slice (splitLargeChunksAtPages)
 import DataFrame.IO.Parquet.Reader.Types (
     ColumnPlan (..),
     PageSlice (..),
@@ -116,9 +117,6 @@ runDecodePlan useParallel bytes plan buffers = do
             ]
     runWorkQueue useParallel ($ ()) freezeItems
     VB.unsafeFreeze frozenColumns
-
-splitLargeChunksAtPages :: VS.Vector Word8 -> ReadPlan -> IO ReadPlan
-splitLargeChunksAtPages = undefined
 
 withWorkerScratch :: (Ptr WorkerScratch -> IO ()) -> IO ()
 withWorkerScratch = undefined

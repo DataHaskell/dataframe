@@ -5,6 +5,9 @@ module DataFrame.IO.Parquet.Reader.Types (
     ColumnPlan (..),
     ColumnLayout (..),
     PageSlice (..),
+    PageKind (..),
+    PageEncoding (..),
+    ParsedPageHeader (..),
     FixedOutKind (..),
     FixedLayout (..),
     FixedFreeze (..),
@@ -46,10 +49,45 @@ data ColumnLayout
     | BytesColumn !BytesLayout
     | RepeatedColumn !RepeatedLayout
 
+-- | Parquet page type tag matching the C page-header parser.
+data PageKind
+    = PageData
+    | PageDataV2
+    | PageDictionary
+    | PageIndex
+    deriving (Eq, Show)
+
+-- | Parquet encoding tag relevant to page slicing and decoding.
+data PageEncoding
+    = EncPlain
+    | EncDict
+    | EncRle
+    | EncOther
+    deriving (Eq, Show)
+
+-- | Pre-parsed Parquet page header and file byte offset of its payload.
+data ParsedPageHeader = ParsedPageHeader
+    { payloadOffset :: !Int64
+    , pageKind :: !PageKind
+    , headerBytes :: !Int
+    , compressedBytes :: !Int
+    , uncompressedBytes :: !Int
+    , numValues :: !Int
+    , encoding :: !PageEncoding
+    , defEncoding :: !PageEncoding
+    , repEncoding :: !PageEncoding
+    , defByteLen :: !Int
+    , repByteLen :: !Int
+    , isCompressed :: !Bool
+    }
+    deriving (Eq, Show)
+
 -- | One contiguous group of pages inside a single column chunk.
 data PageSlice = PageSlice
     { dictionaryRange :: !(Maybe Range)
+    , dictionaryHeader :: !(Maybe ParsedPageHeader)
     , dataRange :: !Range
+    , pageHeaders :: !(Maybe (VB.Vector ParsedPageHeader))
     , codec :: !CompressionCodec
     , destinationRow :: !Int
     , rowCount :: !Int

@@ -141,7 +141,9 @@ chunkToSlice :: Int -> Int -> ColumnChunk -> PageSlice
 chunkToSlice dstRow nRows cc =
     PageSlice
         { dictionaryRange = mDictRange
+        , dictionaryHeader = Nothing
         , dataRange = dataRng
+        , pageHeaders = Nothing
         , codec = unField meta.cmd_codec
         , destinationRow = dstRow
         , rowCount = nRows

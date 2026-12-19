@@ -60,7 +60,8 @@ data DirectBytesBuffer = DirectBytesBuffer
 -- | Backing storage for byte-array columns, isolated inside this module.
 data BytesStorage
     = DirectBytes !DirectBytesBuffer -- fast path
-    | SlicedBytes !(VBM.IOVector (Ptr ByteSlab)) -- in case of multiple row groups or large text columns
+    -- Multiple row groups or large text columns.
+    | SlicedBytes !(VBM.IOVector (Ptr ByteSlab))
 
 -- | Pre-allocated mutable buffer for one column, matching its 'ColumnLayout'.
 data ColumnBuffer
@@ -115,7 +116,8 @@ allocateColumnBuffer totalRows colPlan = case colPlan.layout of
 
 allocateValidityIfNullable :: Int -> ColumnPlan -> IO (Maybe ValidityBuffer)
 allocateValidityIfNullable totalRows colPlan
-    | colPlan.description.maxDefinitionLevel > 0 = Just <$> allocateValidity totalRows
+    | colPlan.description.maxDefinitionLevel > 0 =
+        Just <$> allocateValidity totalRows
     | otherwise = pure Nothing
 
 allocateValidity :: Int -> IO ValidityBuffer
