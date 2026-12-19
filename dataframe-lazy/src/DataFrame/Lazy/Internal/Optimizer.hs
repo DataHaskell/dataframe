@@ -1,4 +1,6 @@
 {-# LANGUAGE DisambiguateRecordFields #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module DataFrame.Lazy.Internal.Optimizer (optimize) where
@@ -7,6 +9,8 @@ import qualified Data.List as L
 import qualified Data.Map as M
 import qualified Data.Set as S
 import qualified Data.Text as T
+import DataFrame.Expression.Optimize (optimizeExpr)
+import DataFrame.Internal.Column (Columnable)
 import qualified DataFrame.Internal.Expression as E
 import DataFrame.Lazy.Internal.LogicalPlan
 import DataFrame.Lazy.Internal.PhysicalPlan
@@ -19,7 +23,32 @@ optimize batchSz =
     toPhysical batchSz
         . eliminateDeadColumns
         . pushPredicates
+        . optimizeExpressions
         . fuseFilters
+
+-- | Optimize Filter/Derive/Aggregate expressions with hegg at plan time.
+optimizeExpressions :: LogicalPlan -> LogicalPlan
+optimizeExpressions (Filter p child) =
+    case optExpr p of
+        E.Lit True -> optimizeExpressions child
+        p' -> Filter p' (optimizeExpressions child)
+optimizeExpressions (Derive name (E.SomeExpr e) child) =
+    Derive name (E.SomeExpr (optExpr e)) (optimizeExpressions child)
+optimizeExpressions (Aggregate keys aggs child) =
+    Aggregate
+        keys
+        [(nm, optAggExpr se) | (nm, se) <- aggs]
+        (optimizeExpressions child)
+optimizeExpressions plan = mapChildren optimizeExpressions plan
+
+optExpr :: (Columnable a) => E.Expr a -> E.Expr a
+optExpr e
+    | E.eSize e <= 3 = e
+    | otherwise = optimizeExpr e
+
+optAggExpr :: E.SomeExpr -> E.SomeExpr
+optAggExpr (E.SomeExpr (E.Agg strat inner)) = E.SomeExpr (E.Agg strat (optExpr inner))
+optAggExpr (E.SomeExpr e) = E.SomeExpr (optExpr e)
 
 -- | Merge @Filter p1 (Filter p2 child)@ into @Filter (p1 && p2) child@.
 fuseFilters :: LogicalPlan -> LogicalPlan
@@ -139,7 +168,7 @@ someExprCols (E.SomeExpr expr) = E.getColumns expr
 
 -- | Drop @Derive@ nodes whose output column is never consumed downstream.
 eliminateDeadColumns :: LogicalPlan -> LogicalPlan
-eliminateDeadColumns plan = go (referencedCols plan) plan
+eliminateDeadColumns = go Nothing
   where
     go needed (Derive name expr child) =
         case needed of

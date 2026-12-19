@@ -22,6 +22,7 @@ import Control.Concurrent.STM (atomically)
 import Control.Concurrent.STM.TBQueue (newTBQueueIO, readTBQueue, writeTBQueue)
 import Control.Exception (evaluate, finally, throwIO)
 import Control.Monad (filterM, forM, forM_, unless, when)
+import Control.Monad.ST (runST)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as C8
 import qualified Data.ByteString.Unsafe as BSU
@@ -31,8 +32,10 @@ import qualified Data.Map as M
 import qualified Data.Maybe
 import qualified Data.Set as S
 import qualified Data.Text as T
+import qualified Data.Text.Array as TA
 import Data.Type.Equality (TestEquality (testEquality), type (:~:) (Refl))
 import qualified Data.Vector.Unboxed as VU
+import qualified Data.Vector.Unboxed.Mutable as VUM
 import Data.Word (Word8)
 import DataFrame.IO.CSV (
     CsvBytesReader,
@@ -44,6 +47,12 @@ import qualified DataFrame.IO.Parquet as Parquet
 import DataFrame.IO.Parquet.Thrift (unField)
 import qualified DataFrame.IO.Parquet.Thrift as Thrift
 import qualified DataFrame.Internal.Column as C
+import DataFrame.Internal.Column.Merge (TextChunk (..), packedFromTextChunk)
+import DataFrame.Internal.Data.PackedText (
+    packedLength,
+    packedRowOffsets,
+    packedSlice,
+ )
 import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Internal.Expression as E
 import qualified DataFrame.Lazy.IO.Binary as Bin
@@ -127,6 +136,27 @@ isBounded (PhysicalBarrier _ _ c) = isBounded c
 isBounded (PhysicalBarrier2 _ _ l r) = isBounded l && isBounded r
 isBounded (PhysicalHashJoin _ _ l r) = isBounded l && isBounded r
 isBounded (PhysicalSortMergeJoin _ _ l r) = isBounded l && isBounded r
+
+-- | True when a plan streams Parquet row groups.
+hasStreamingParquet :: PhysicalPlan -> Bool
+hasStreamingParquet (PhysicalScan (ParquetSourceStreaming{}) _) = True
+hasStreamingParquet (PhysicalScan _ _) = False
+hasStreamingParquet (PhysicalProject _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalFilter _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalDerive _ _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalLimit _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalSort _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalTopK _ _ _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalHashAggregate _ _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalSpill c _) = hasStreamingParquet c
+hasStreamingParquet (PhysicalSourceDF _ _) = False
+hasStreamingParquet (PhysicalRename _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalOffset _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalMapBatch _ _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalBarrier _ _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalBarrier2 _ _ l r) = hasStreamingParquet l || hasStreamingParquet r
+hasStreamingParquet (PhysicalHashJoin _ _ l r) = hasStreamingParquet l || hasStreamingParquet r
+hasStreamingParquet (PhysicalSortMergeJoin _ _ l r) = hasStreamingParquet l || hasStreamingParquet r
 
 -- | Execute a physical plan into a single complete 'DataFrame'.
 execute :: PhysicalPlan -> IO D.DataFrame
@@ -284,7 +314,10 @@ buildStream (PhysicalHashAggregate keys aggs child) = do
         then do
             let (partialAggs, mergeAggs, finalizer) = buildAggPlan aggs
             nCaps <- getNumCapabilities
-            let workers = max 1 nCaps
+            let workers =
+                    if hasStreamingParquet child
+                        then 1
+                        else max 1 nCaps
             partials <-
                 mapConcurrently
                     (\_ -> workerLoop childStream keys partialAggs mergeAggs)
@@ -366,6 +399,44 @@ buildStream (PhysicalSortMergeJoin jt keyPairs leftPlan rightPlan) = do
     rightDf <- execute rightPlan
     materialized (performJoin jt keyPairs leftDf rightDf)
 
+-- | Compact any selection-backed 'PackedText' columns.
+compactAggregateDF :: D.DataFrame -> D.DataFrame
+compactAggregateDF df =
+    D.fromColumns
+        [ (name, compactCol (D.unsafeGetColumn name df))
+        | name <- D.columnNames df
+        ]
+  where
+    compactCol (C.MergedColumn a b) = compactCol (C.materializeMerged (C.MergedColumn a b))
+    compactCol col@(C.PackedText bm p) = case packedRowOffsets p of
+        Just _ -> col
+        Nothing ->
+            let !chunk = runST $ do
+                    let !n = packedLength p
+                        sumBytes !i !tot
+                            | i >= n = tot
+                            | otherwise =
+                                let (_, _, !l) = packedSlice p i
+                                 in sumBytes (i + 1) (tot + l)
+                        !totalBytes = sumBytes 0 0
+                    arr <- TA.new (max 1 totalBytes)
+                    offs <- VUM.unsafeNew (n + 1)
+                    VUM.unsafeWrite offs 0 0
+                    let fill !pos !i
+                            | i >= n = pure ()
+                            | otherwise = do
+                                let (src, !o, !l) = packedSlice p i
+                                    !endP = pos + l
+                                when (l > 0) $ TA.copyI l arr pos src o
+                                VUM.unsafeWrite offs (i + 1) endP
+                                fill endP (i + 1)
+                    fill 0 0
+                    fArr <- TA.unsafeFreeze arr
+                    fOffs <- VU.unsafeFreeze offs
+                    pure (TextChunk fArr totalBytes fOffs bm)
+             in packedFromTextChunk chunk
+    compactCol col = col
+
 -- | One worker's loop: pull shared batches into a per-worker accumulator.
 workerLoop ::
     Stream ->
@@ -381,13 +452,13 @@ workerLoop childStream keys partialAggs mergeAggs = loop Nothing
             Nothing -> return acc
             Just batch -> do
                 !partial <-
-                    evaluate . D.forceDataFrame $
+                    evaluate . D.forceDataFrame . compactAggregateDF $
                         Agg.aggregate partialAggs (Agg.groupBy keys batch)
                 !next <- case acc of
                     Nothing -> return (Just partial)
                     Just a -> do
                         !merged <-
-                            evaluate . D.forceDataFrame $
+                            evaluate . D.forceDataFrame . compactAggregateDF $
                                 Agg.aggregate mergeAggs (Agg.groupBy keys (a <> partial))
                         return (Just merged)
                 loop next
@@ -656,37 +727,49 @@ executeParquetScanWithMeta path metadata widen cfg = do
 executeParquetScanStreaming ::
     FilePath -> Maybe Parquet.FileMetadata -> Bool -> ScanConfig -> IO Stream
 executeParquetScanStreaming path mMeta widen cfg = do
-    metadata <- maybe (Parquet.readMetadataFromPath path) pure mMeta
-    let names = Parquet.getColumnNames (drop 1 (unField (Thrift.schema metadata)))
-        rgRows =
-            map
-                (fromIntegral . unField . Thrift.rg_num_rows)
-                (unField (Thrift.row_groups metadata))
-        rgStarts = scanl (+) 0 rgRows
-        ranges = zip rgStarts (zipWith (+) rgStarts rgRows)
-        baseOpts =
-            Parquet.defaultParquetReadOptions
-                { Parquet.selectedColumns =
-                    Just (fileOrder names (M.keys (elements (scanSchema cfg))))
-                , Parquet.predicate = scanPushdownPredicate cfg
-                , Parquet.widenIntegers = widen
-                , Parquet.parallel = False
-                }
-    rangesRef <- newIORef ranges
+    files <- case mMeta of
+        Just _ -> pure [path]
+        Nothing -> do
+            isDir <- doesDirectoryExist path
+            let pat = if isDir then path </> "*.parquet" else path
+            matches <- glob pat
+            fs <- filterM (fmap not . doesDirectoryExist) matches
+            when (null fs) $
+                error ("executeParquetScanStreaming: no parquet files found for " ++ path)
+            pure (L.sort fs)
+    workItems <- fmap concat $ forM files $ \f -> do
+        metadata <- maybe (Parquet.readMetadataFromPath f) pure mMeta
+        let names = Parquet.getColumnNames (drop 1 (unField (Thrift.schema metadata)))
+            rgRows =
+                map
+                    (fromIntegral . unField . Thrift.rg_num_rows)
+                    (unField (Thrift.row_groups metadata))
+            rgStarts = scanl (+) 0 rgRows
+            ranges = zip rgStarts (zipWith (+) rgStarts rgRows)
+            baseOpts =
+                Parquet.defaultParquetReadOptions
+                    { Parquet.selectedColumns =
+                        Just (fileOrder names (M.keys (elements (scanSchema cfg))))
+                    , Parquet.predicate = scanPushdownPredicate cfg
+                    , Parquet.widenIntegers = widen
+                    , Parquet.parallel = True
+                    }
+        pure [(f, metadata, baseOpts, rng) | rng <- ranges]
+    rangesRef <- newIORef workItems
     return . Stream $
         let nextBatch = do
-                mRange <- atomicModifyIORef' rangesRef $ \case
+                mItem <- atomicModifyIORef' rangesRef $ \case
                     [] -> ([], Nothing)
                     (r : rs) -> (rs, Just r)
-                case mRange of
+                case mItem of
                     Nothing -> return Nothing
-                    Just rng -> do
+                    Just (f, metadata, baseOpts, rng) -> do
                         df <-
                             Parquet.readParquetWithMetadata
                                 Nothing
                                 metadata
                                 baseOpts{Parquet.rowRange = Just rng}
-                                path
+                                f
                         if Core.nRows df == 0
                             then nextBatch
                             else return (Just df)
