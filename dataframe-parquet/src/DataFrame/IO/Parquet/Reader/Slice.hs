@@ -146,7 +146,8 @@ validateAndClassify maxDef !pos !remLen !remRows rawHdr
     !spanBytes = rawHdr.headerBytes + rawHdr.compressedBytes
     !hdr = rawHdr{payloadOffset = fromIntegral (pos + rawHdr.headerBytes)}
 
-mkDataPage :: Int -> Int -> Int -> ParsedPageHeader -> Maybe (PageEntry, Int, Int)
+mkDataPage ::
+    Int -> Int -> Int -> ParsedPageHeader -> Maybe (PageEntry, Int, Int)
 mkDataPage !pos !spanBytes !remRows hdr
     | hdr.numValues < 0 = Nothing
     | hdr.encoding /= EncPlain && hdr.encoding /= EncDict = Nothing
