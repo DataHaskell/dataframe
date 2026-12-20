@@ -1,0 +1,40 @@
+cabal-version:      3.4
+name:               dataframe-verify
+version:            0.1.0.0
+synopsis:           Stage 1: runtime refinement boundary for TypedDataFrame.
+description:
+    Incremental Stage 1 of dataframe-verify: declares schema invariants as
+    ordinary 'TExpr' rules via 'HasRefinements' and validates them at ingestion
+    time using @dataframe-core@'s vectorized 'interpret'.
+license:            MIT
+author:             Michael Chavinda
+maintainer:         mschavinda@gmail.com
+category:           Data
+build-type:         Simple
+extra-doc-files:    README.md
+
+common shared
+    default-language: Haskell2010
+    ghc-options:      -Wall
+
+library
+    import:          shared
+    hs-source-dirs:  src
+    exposed-modules: DataFrame.Verify
+                     DataFrame.Verify.Schema
+    build-depends:   base >= 4.17 && < 5,
+                     dataframe-core >= 2.8 && < 2.9,
+                     text >= 2.0 && < 3,
+                     vector >= 0.13 && < 0.15
+
+test-suite verify-tests
+    import:          shared
+    type:            exitcode-stdio-1.0
+    hs-source-dirs:  tests
+    main-is:         Main.hs
+    build-depends:   base >= 4.17 && < 5,
+                     dataframe-core >= 2.8 && < 2.9,
+                     dataframe-operations >= 2.8 && < 2.9,
+                     dataframe-verify,
+                     text >= 2.0 && < 3,
+                     vector >= 0.13 && < 0.15

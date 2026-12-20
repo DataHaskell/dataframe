@@ -46,6 +46,7 @@ ALL_PKGS=(
   dataframe-persistent
   dataframe
   dataframe-arrow
+  dataframe-verify
 )
 
 # cabal target + .cabal file path for a package name.

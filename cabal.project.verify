@@ -1,0 +1,9 @@
+-- Build and test Stage 1 of dataframe-verify:
+--
+--   cabal test --project-file=cabal.project.verify --test-show-details=direct verify-tests
+
+packages:
+    dataframe-core
+    dataframe-parsing
+    dataframe-operations
+    dataframe-verify
