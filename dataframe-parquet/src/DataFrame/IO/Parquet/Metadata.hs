@@ -23,7 +23,6 @@ import Control.Monad (when)
 import Data.Bits (shiftL, (.|.))
 import qualified Data.ByteString as BS
 import Data.Either (fromRight)
-import Data.Functor ((<&>))
 import Data.Int (Int32, Int64)
 import qualified Data.List as L
 import qualified Data.Map as Map
@@ -140,19 +139,27 @@ restoreNativeType hints name col = case lookupNativeHint hints name of
 parseFileMetadata :: (RandomAccess m) => m FileMetadata
 parseFileMetadata = do
     footerBytes <- readSuffix 8
+    when (BS.length footerBytes /= 8) $
+        error "Not a valid Parquet file: truncated footer"
     let fileMagic = BS.drop 4 footerBytes
     when (fileMagic /= magic) $
         error
             ( "Not a valid Parquet file: expected magic bytes \"PAR1\", got "
                 ++ show fileMagic
             )
-    let size = getMetadataSize footerBytes
-    rawMetadata <- readSuffix (size + 8) <&> BS.take size
+    let sizeI = getMetadataSize footerBytes
+    when (sizeI < 0 || sizeI > toInteger (maxBound :: Int) - 8) $
+        error ("Invalid Parquet metadata length: " ++ show sizeI)
+    let size = fromInteger sizeI :: Int
+    rawWithFooter <- readSuffix (size + 8)
+    when (BS.length rawWithFooter /= size + 8) $
+        error "Not a valid Parquet file: metadata length exceeds file size"
+    let rawMetadata = BS.take size rawWithFooter
     case Pinch.decode Pinch.compactProtocol rawMetadata of
         Left e -> error $ "Failed to parse Parquet metadata: " ++ show e
         Right metadata -> return metadata
   where
     getMetadataSize footer =
-        let sizes :: [Int]
+        let sizes :: [Integer]
             sizes = map (fromIntegral . BS.index footer) [0 .. 3]
          in L.foldl' (.|.) 0 $ zipWith shiftL sizes [0, 8 .. 24]
