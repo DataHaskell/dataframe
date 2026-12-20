@@ -9,23 +9,34 @@ module DataFrame.IO.Parquet.Reader.Pruning (
 ) where
 
 import qualified Data.ByteString as BS
-import Data.Int (Int32)
+import Data.Int (Int32, Int64)
 import qualified Data.List as L
 import qualified Data.Text as T
 import Data.Type.Equality (testEquality, (:~:) (Refl))
 import DataFrame.IO.Parquet.Dictionary (word32At, word64At)
-import DataFrame.IO.Parquet.Metadata (columnMatches)
+import DataFrame.IO.Parquet.Metadata (
+    NativeTypeHint (..),
+    columnMatches,
+    lookupNativeHint,
+    nativeTypeHints,
+ )
 import DataFrame.IO.Parquet.Reader.Options (ParquetReadOptions (..))
 import DataFrame.IO.Parquet.Thrift (
     ColumnChunk (..),
     ColumnMetaData (..),
     FileMetadata (..),
+    IntType (..),
+    LogicalType (..),
     RowGroup (..),
     Statistics (..),
     ThriftType (..),
     unField,
  )
-import DataFrame.IO.Parquet.Utils (getColumnNames)
+import DataFrame.IO.Parquet.Utils (
+    ColumnDescription (..),
+    generateColumnDescriptions,
+    getColumnNames,
+ )
 import DataFrame.Internal.Expression (
     BinOpId (..),
     BinaryOp (binaryId),
@@ -110,27 +121,48 @@ rowGroupMayMatch metadata rg = go
             BGeq -> hi >= v
             _ -> True
 
+    descriptions = generateColumnDescriptions (unField metadata.schema)
+    hints = nativeTypeHints metadata
+
     columnRange :: T.Text -> Maybe (Int, Int)
     columnRange name = do
         i <- L.findIndex (columnMatches allNames name) allNames
-        cc <- atMay chunks i
-        meta <- unField cc.cc_meta_data
-        stats <- unField meta.cmd_statistics
-        let decodeInt bs = case unField meta.cmd_type of
-                INT32 _
-                    | BS.length bs == 4 ->
-                        Just (fromIntegral (fromIntegral (word32At bs 0) :: Int32))
-                INT64 _
-                    | BS.length bs == 8 ->
-                        Just (fromIntegral (word64At bs 0))
-                _ -> Nothing
-        lo <-
-            decodeInt =<< (unField stats.stats_min_value `orElse` unField stats.stats_min)
-        hi <-
-            decodeInt =<< (unField stats.stats_max_value `orElse` unField stats.stats_max)
-        pure (lo, hi)
+        desc <- atMay descriptions i
+        if desc.maxRepetitionLevel /= 0
+            || lookupNativeHint hints name == NativeInteger
+            || not (isSignedPlainInt desc.colLogicalType)
+            then Nothing
+            else do
+                cc <- atMay chunks i
+                meta <- unField cc.cc_meta_data
+                stats <- unField meta.cmd_statistics
+                (loBs, hiBs) <- statsBounds stats
+                lo <- decodeInt (unField meta.cmd_type) loBs
+                hi <- decodeInt (unField meta.cmd_type) hiBs
+                pure (lo, hi)
 
-    orElse (Just x) _ = Just x
-    orElse Nothing y = y
+    isSignedPlainInt :: Maybe LogicalType -> Bool
+    isSignedPlainInt Nothing = True
+    isSignedPlainInt (Just (LT_INTEGER f)) = unField (unField f).int_isSigned
+    isSignedPlainInt _ = False
+
+    statsBounds :: Statistics -> Maybe (BS.ByteString, BS.ByteString)
+    statsBounds stats =
+        case (unField stats.stats_min_value, unField stats.stats_max_value) of
+            (Just loB, Just hiB) -> Just (loB, hiB)
+            _ -> (,) <$> unField stats.stats_min <*> unField stats.stats_max
+
+    decodeInt :: ThriftType -> BS.ByteString -> Maybe Int
+    decodeInt (INT32 _) bs
+        | BS.length bs == 4 =
+            Just (fromIntegral (fromIntegral (word32At bs 0) :: Int32))
+    decodeInt (INT64 _) bs
+        | BS.length bs == 8 =
+            let v64 = fromIntegral (word64At bs 0) :: Int64
+                vI = toInteger v64
+             in if vI >= toInteger (minBound :: Int) && vI <= toInteger (maxBound :: Int)
+                    then Just (fromIntegral v64)
+                    else Nothing
+    decodeInt _ _ = Nothing
 
     atMay xs i = if i >= 0 && i < length xs then Just (xs !! i) else Nothing
