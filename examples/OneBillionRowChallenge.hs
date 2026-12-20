@@ -10,12 +10,12 @@ import qualified DataFrame.Lazy as L
 
 import Data.Time
 import DataFrame.Expression.Operators
-import DataFrame.IO.CSV (readSeparated)
+import DataFrame.IO.CSV.Fast (fastReadCsvWithOpts)
 
 -- The full 1brc file is not checked in; use a small sample for the schema.
 $( D.deriveSchemaValuesFromCsvFile
     "measurement"
-    "../data/measurements_sample.csv"
+    "../../1brc/measurements.csv"
  )
 
 run :: IO ()
@@ -23,9 +23,9 @@ run = do
     startCalculation <- getCurrentTime
     df <-
         L.scanCsvStreamingWith
-            readSeparated
+            fastReadCsvWithOpts
             measurementSchema
-            "../../1brc/measurements.txt"
+            "../../1brc/measurements.csv"
             |> L.groupBy [F.name measurementNames]
             |> L.aggregate
                 [ F.minimum measurementTemperature `as` "minimum"
