@@ -9,7 +9,6 @@ module DataFrame.IO.Parquet.Reader.Plan (
 
 import Control.Exception (throw)
 import qualified Data.List as L
-import Data.Maybe (fromJust)
 import qualified Data.Text as T
 import qualified Data.Vector as VB
 import DataFrame.Errors (DataFrameException (ColumnsNotFoundException))
@@ -65,15 +64,12 @@ buildReadPlan opts metadata =
         , let missing = [r | r <- req, not (any (columnMatches allNames r) allNames)]
         , not (null missing) ->
             throw (ColumnsNotFoundException missing "readParquetWithOpts" knownNames)
-        | (rg : _) <- rowGroups
-        , let nCols = length (unField rg.rg_columns)
-        , let nDescs = length descriptions
-        , nCols /= nDescs ->
+        | Just nCols <- badRowGroupCols ->
             error $
                 "Column count mismatch: got "
                     <> show nCols
                     <> " columns but schema implied "
-                    <> show nDescs
+                    <> show (length descriptions)
                     <> " columns"
         | otherwise ->
             ReadPlan
@@ -92,10 +88,18 @@ buildReadPlan opts metadata =
     predicateCols = maybe [] (L.nub . getColumns) opts.predicate
     requestedCols = fmap (\sel -> L.nub (sel ++ predicateCols)) opts.selectedColumns
 
+    badRowGroupCols =
+        L.find (/= length descriptions) (map (length . unField . rg_columns) rowGroups)
+
     (keptGroups, postOpts) = pruneRowGroups opts metadata rowGroups
-    keptRgRows = [fromIntegral (unField (rowGroups !! g).rg_num_rows) | g <- keptGroups]
+    keptRgRows =
+        [ checkedNonNegInt
+            "row group row count"
+            (fromIntegral (unField (rowGroups !! g).rg_num_rows))
+        | g <- keptGroups
+        ]
     keptRgOffsets = scanl (+) 0 keptRgRows
-    keptTotalRows = sum keptRgRows
+    keptTotalRows = checkedNonNegInt "total row count" (sum (map toInteger keptRgRows))
 
     keepColumn name = case requestedCols of
         Nothing -> True
@@ -147,25 +151,51 @@ chunkToSlice dstRow nRows cc =
         , codec = unField meta.cmd_codec
         , destinationRow = dstRow
         , rowCount = nRows
-        , uncompressedBytes = fromIntegral (unField meta.cmd_total_uncompressed_size)
+        , uncompressedBytes = uncompBytes
         }
   where
-    meta = fromJust (unField cc.cc_meta_data)
-    dataOff = fromIntegral (unField meta.cmd_data_page_offset) :: Integer
-    totalComp = fromIntegral (unField meta.cmd_total_compressed_size) :: Int
-    mDictOff = fromIntegral <$> unField meta.cmd_dictionary_page_offset :: Maybe Integer
+    meta = case unField cc.cc_meta_data of
+        Just m -> m
+        Nothing -> error "Column chunk missing required metadata"
+    dataOff =
+        checkedNonNegInteger
+            "data page offset"
+            (fromIntegral (unField meta.cmd_data_page_offset))
+    totalComp =
+        checkedNonNegInt
+            "chunk compressed size"
+            (fromIntegral (unField meta.cmd_total_compressed_size))
+    uncompBytes =
+        checkedNonNegInt
+            "chunk uncompressed size"
+            (fromIntegral (unField meta.cmd_total_uncompressed_size))
+    mDictOff =
+        checkedNonNegInteger "dictionary page offset" . fromIntegral
+            <$> unField meta.cmd_dictionary_page_offset
     (mDictRange, dataRng) = case mDictOff of
         Just dictOff
             | dictOff < dataOff
-            , let dictLen = fromInteger (dataOff - dictOff)
-            , dictLen <= totalComp ->
-                ( Just (Range dictOff dictLen)
-                , Range dataOff (totalComp - dictLen)
-                )
+            , let dictLenI = dataOff - dictOff
+            , dictLenI <= toInteger totalComp ->
+                let dictLen = fromInteger dictLenI :: Int
+                 in ( Just (Range dictOff dictLen)
+                    , Range dataOff (totalComp - dictLen)
+                    )
         Just dictOff ->
             (Nothing, Range (min dictOff dataOff) totalComp)
         Nothing ->
             (Nothing, Range dataOff totalComp)
+
+checkedNonNegInteger :: String -> Integer -> Integer
+checkedNonNegInteger label n
+    | n < 0 = error ("Negative " <> label <> ": " <> show n)
+    | otherwise = n
+
+checkedNonNegInt :: String -> Integer -> Int
+checkedNonNegInt label n
+    | n < 0 || n > toInteger (maxBound :: Int) =
+        error ("Out-of-range " <> label <> ": " <> show n)
+    | otherwise = fromInteger n
 
 -- | Resolve the target C/Haskell decoding layout for one leaf column.
 resolveLayout :: Bool -> NativeTypeHint -> ColumnDescription -> ColumnLayout
