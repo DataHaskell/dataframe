@@ -6,13 +6,14 @@
 
 module DataFrame.IO.Parquet.Reader.Buffer (
     ColumnBuffer,
+    withColumnBuffers,
     allocateColumnBuffers,
     decodeSliceInto,
     freezeIntoColumn,
 ) where
 
-import Control.Exception (finally)
-import Control.Monad (forM, forM_, when, (>=>))
+import Control.Exception (bracket, finally, mask_)
+import Control.Monad (forM, forM_, when)
 import Control.Monad.ST (RealWorld)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
@@ -36,7 +37,7 @@ import qualified Data.Vector.Primitive as VP
 import qualified Data.Vector.Storable as VS
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Base as VUB
-import Data.Word (Word32, Word64, Word8)
+import Data.Word (Word64, Word8)
 import DataFrame.IO.Parquet.Reader.Scheduler (WorkItem (..), runWorkQueue)
 import DataFrame.IO.Parquet.Reader.Types (
     BytesLayout (..),
@@ -51,7 +52,7 @@ import DataFrame.IO.Parquet.Reader.Types (
  )
 import DataFrame.IO.Parquet.Time (epochToUTCTime, julianDayAndNanosToUTCTime)
 import DataFrame.IO.Parquet.Utils (ColumnDescription (..))
-import DataFrame.Internal.Column (Column (..), Columnable)
+import DataFrame.Internal.Column (Column (..), Columnable, columnLength)
 import DataFrame.Internal.Column.Bitmap (Bitmap, bitmapTestBit)
 import DataFrame.Internal.Column.Builder (concatColumns)
 import DataFrame.Internal.Data.PackedText (
@@ -100,16 +101,44 @@ data ColumnBuffer
         { sliceColumns :: !(VBM.IOVector Column)
         }
 
+-- | Allocate column buffers and guarantee release of any C slabs on exit.
+withColumnBuffers :: ReadPlan -> (VB.Vector ColumnBuffer -> IO a) -> IO a
+withColumnBuffers plan =
+    bracket (allocateColumnBuffers plan) releaseColumnBuffers
+
 -- | Pre-allocate mutable column buffers upfront for every column in the plan.
 allocateColumnBuffers :: ReadPlan -> IO (VB.Vector ColumnBuffer)
 allocateColumnBuffers plan =
     VB.mapM (allocateColumnBuffer plan.totalRows) plan.columnPlans
 
+releaseColumnBuffers :: VB.Vector ColumnBuffer -> IO ()
+releaseColumnBuffers = VB.mapM_ releaseColumnBuffer
+
+releaseColumnBuffer :: ColumnBuffer -> IO ()
+releaseColumnBuffer (BytesBuffer _ (DirectBytes directBuf)) =
+    mask_ $ do
+        slab <- readIORef directBuf.overflowSlab
+        when (slab /= nullPtr) $ do
+            writeIORef directBuf.overflowSlab nullPtr
+            freeByteSlab slab
+releaseColumnBuffer (BytesBuffer _ (SlicedBytes slabVec)) =
+    forM_ [0 .. VBM.length slabVec - 1] (releaseSlabSlot slabVec)
+releaseColumnBuffer _ = pure ()
+
+releaseSlabSlot :: VBM.IOVector (Ptr ByteSlab) -> Int -> IO ()
+releaseSlabSlot slabVec s =
+    mask_ $ do
+        slab <- VBM.read slabVec s
+        when (slab /= nullPtr) $ do
+            VBM.write slabVec s nullPtr
+            freeByteSlab slab
+
 allocateColumnBuffer :: Int -> ColumnPlan -> IO ColumnBuffer
 allocateColumnBuffer totalRows colPlan = case colPlan.layout of
     FixedColumn fixedLayout _ -> do
         let elemBytes = elementByteWidth fixedLayout.outputKind
-        valuesMba <- newPinnedByteArray (max 8 (totalRows * elemBytes))
+            !allocBytes = max 8 (checkedMul "fixed buffer bytes" totalRows elemBytes)
+        valuesMba <- newPinnedByteArray allocBytes
         validityBuf <- allocateValidityIfNullable totalRows colPlan
         pure
             FixedBuffer
@@ -144,7 +173,7 @@ allocateValidityIfNullable totalRows colPlan
 
 allocateValidity :: Int -> IO ValidityBuffer
 allocateValidity totalRows = do
-    let nBytes = (totalRows + 7) `shiftR` 3
+    let nBytes = checkedAdd "validity bitmap rows" totalRows 7 `shiftR` 3
         lastBits = totalRows .&. 7
         lastByte = if lastBits == 0 then 0xFF else (1 `shiftL` lastBits) - 1 :: Word8
     mba <- newPinnedByteArray (max 1 nBytes)
@@ -157,8 +186,10 @@ allocateSingleSliceBytes :: Int -> BytesLayout -> PageSlice -> IO BytesStorage
 allocateSingleSliceBytes totalRows bytesLayout slice =
     case directCapacity totalRows bytesLayout slice of
         Just cap -> do
-            bytesMba <- newPinnedByteArray (cap + 32)
-            offsMba <- newPinnedByteArray ((totalRows + 1) * 4)
+            let !offsBytes =
+                    checkedMul "direct offsets bytes" (checkedAdd "offset count" totalRows 1) 4
+            bytesMba <- newPinnedByteArray (checkedAdd "direct bytes capacity" cap 32)
+            offsMba <- newPinnedByteArray offsBytes
             writeByteArray offsMba 0 (0 :: Int32)
             overflowRef <- newIORef nullPtr
             pure $
@@ -225,7 +256,7 @@ freezeIntoColumn useParallel totalRows colPlan buffer =
                 validityBuf
                 bytesStorage
         (RepeatedColumn _, RepeatedBuffer sliceCols) ->
-            freezeRepeatedColumn sliceCols
+            freezeRepeatedColumn totalRows sliceCols
         _ -> error "freezeIntoColumn: column buffer does not match column layout"
 
 freezeValidity :: Int -> Maybe ValidityBuffer -> IO (Maybe Bitmap)
@@ -306,6 +337,8 @@ freezeBytesColumn useParallel totalRows slices validityBuf bytesStorage =
                     maybeBm <- freezeValidity totalRows validityBuf
                     writtenBytes <-
                         fromIntegral <$> (readByteArray directBuf.offsets totalRows :: IO Int32)
+                    when (writtenBytes < 0 || writtenBytes > directBuf.capacity) $
+                        error ("DirectBytes terminal offset out of bounds: " <> show writtenBytes)
                     when (writtenBytes < directBuf.capacity) $
                         shrinkMutableByteArray directBuf.bytes (max 1 writtenBytes)
                     bytesBa <- unsafeFreezeByteArray directBuf.bytes
@@ -313,8 +346,11 @@ freezeBytesColumn useParallel totalRows slices validityBuf bytesStorage =
                     let offs32 = VUB.V_Int32 (VP.Vector 0 (totalRows + 1) offsBa)
                     pure (PackedText maybeBm (mkPackedContiguous32 bytesBa offs32))
                 else do
-                    writeIORef directBuf.overflowSlab nullPtr
-                    slabVec <- VBM.replicate 1 overflowPtr
+                    slabVec <-
+                        mask_ $ do
+                            v <- VBM.replicate 1 overflowPtr
+                            writeIORef directBuf.overflowSlab nullPtr
+                            pure v
                     spliceByteSlabs False totalRows slices validityBuf slabVec
         SlicedBytes slabVec ->
             spliceByteSlabs useParallel totalRows slices validityBuf slabVec
@@ -331,23 +367,35 @@ spliceByteSlabs useParallel totalRows slices validityBuf slabVec =
   where
     nSlices = VBM.length slabVec
 
-    cleanup =
-        forM_ [0 .. nSlices - 1] $ \s -> do
-            slab <- VBM.read slabVec s
-            when (slab /= nullPtr) $ do
-                VBM.write slabVec s nullPtr
-                freeByteSlab slab
+    cleanup = forM_ [0 .. nSlices - 1] (releaseSlabSlot slabVec)
+
+    readSlabLen s = do
+        slab <- VBM.read slabVec s
+        if slab == nullPtr
+            then error ("Missing ByteSlab for slice " <> show s)
+            else byteSlabLength slab
 
     doSplice = do
         maybeBm <- freezeValidity totalRows validityBuf
-        lens <- forM [0 .. nSlices - 1] (VBM.read slabVec >=> byteSlabLength)
+        lens <- forM [0 .. nSlices - 1] readSlabLen
         let !sliceByteLens = VU.fromList lens
+            !totalBytesI = sum (map toInteger lens)
+            !totalBytes =
+                if any (< 0) lens || totalBytesI > toInteger (maxBound :: Int)
+                    then error ("Invalid total ByteSlab byte length: " <> show totalBytesI)
+                    else fromInteger totalBytesI :: Int
             !byteOffsets = VU.prescanl' (+) 0 sliceByteLens
-            !totalBytes = VU.sum sliceByteLens
             !use64 = totalBytes > int32MaxVal && is64BitInt
+            !offsElemSize = if use64 then 8 else 4
+            !offsBytes =
+                checkedMul
+                    "spliced offsets bytes"
+                    (checkedAdd "offset count" totalRows 1)
+                    offsElemSize
+        when (totalBytes > int32MaxVal && not is64BitInt) $
+            error "Byte-array column exceeds 32-bit offset capacity"
         dstBytesMba <- newPinnedByteArray (max 1 totalBytes)
-        dstOffsMba <-
-            newPinnedByteArray ((totalRows + 1) * (if use64 then 8 else 4))
+        dstOffsMba <- newPinnedByteArray offsBytes
         if use64
             then writeByteArray dstOffsMba 0 (0 :: Int)
             else writeByteArray dstOffsMba 0 (0 :: Int32)
@@ -363,8 +411,7 @@ spliceByteSlabs useParallel totalRows slices validityBuf slabVec =
                             dstBytesMba
                             dstOffsMba
                             use64
-                        VBM.write slabVec s nullPtr
-                        freeByteSlab slab
+                        releaseSlabSlot slabVec s
                     }
                 | s <- [0 .. nSlices - 1]
                 ]
@@ -381,12 +428,20 @@ spliceByteSlabs useParallel totalRows slices validityBuf slabVec =
                 let offs64 = VUB.V_Int (VP.Vector 0 (totalRows + 1) offsBa)
                 pure (PackedText maybeBm (PackedTextData bytesBa (Offs64 offs64) Nothing False))
 
-freezeRepeatedColumn :: VBM.IOVector Column -> IO Column
-freezeRepeatedColumn sliceCols = do
+freezeRepeatedColumn :: Int -> VBM.IOVector Column -> IO Column
+freezeRepeatedColumn totalRows sliceCols = do
     let nSlices = VBM.length sliceCols
-    if nSlices == 1
-        then VBM.read sliceCols 0
-        else concatColumns <$> forM [0 .. nSlices - 1] (VBM.read sliceCols)
+    col <-
+        if nSlices == 1
+            then VBM.read sliceCols 0
+            else concatColumns <$> forM [0 .. nSlices - 1] (VBM.read sliceCols)
+    when (columnLength col /= totalRows) $
+        error $
+            "Repeated column row count mismatch: expected "
+                <> show totalRows
+                <> ", got "
+                <> show (columnLength col)
+    pure col
 
 buildBoxedStrict ::
     (Columnable a) =>
@@ -411,11 +466,37 @@ buildBoxedStrict totalRows maybeBm defVal atRow = do
 
 int96At :: ByteArray -> Int -> UTCTime
 int96At ba i =
-    let !lo = indexByteArray ba (3 * i) :: Word32
-        !hi = indexByteArray ba (3 * i + 1) :: Word32
-        !jday = indexByteArray ba (3 * i + 2) :: Word32
-        !nanos = fromIntegral lo .|. (fromIntegral hi `shiftL` 32) :: Word64
+    let !base = i * 12
+        byte k = fromIntegral (indexByteArray ba (base + k) :: Word8) :: Word64
+        !nanos =
+            byte 0
+                .|. (byte 1 `shiftL` 8)
+                .|. (byte 2 `shiftL` 16)
+                .|. (byte 3 `shiftL` 24)
+                .|. (byte 4 `shiftL` 32)
+                .|. (byte 5 `shiftL` 40)
+                .|. (byte 6 `shiftL` 48)
+                .|. (byte 7 `shiftL` 56)
+        !jday =
+            byte 8
+                .|. (byte 9 `shiftL` 8)
+                .|. (byte 10 `shiftL` 16)
+                .|. (byte 11 `shiftL` 24)
      in julianDayAndNanosToUTCTime (fromIntegral jday) nanos
+
+checkedAdd :: String -> Int -> Int -> Int
+checkedAdd label a b =
+    let r = toInteger a + toInteger b
+     in if r < 0 || r > toInteger (maxBound :: Int)
+            then error ("Integer overflow in " <> label)
+            else fromInteger r
+
+checkedMul :: String -> Int -> Int -> Int
+checkedMul label a b =
+    let r = toInteger a * toInteger b
+     in if r < 0 || r > toInteger (maxBound :: Int)
+            then error ("Integer overflow in " <> label)
+            else fromInteger r
 
 epochDefault :: UTCTime
 epochDefault = UTCTime (ModifiedJulianDay 40587) 0

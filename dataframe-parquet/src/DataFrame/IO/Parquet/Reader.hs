@@ -14,9 +14,9 @@ import Data.Word (Word8)
 import DataFrame.IO.Parquet.Metadata (parseFileMetadata)
 import DataFrame.IO.Parquet.Reader.Buffer (
     ColumnBuffer,
-    allocateColumnBuffers,
     decodeSliceInto,
     freezeIntoColumn,
+    withColumnBuffers,
  )
 import DataFrame.IO.Parquet.Reader.Options (
     ParquetReadOptions (..),
@@ -57,9 +57,9 @@ decodeParquet opts metadata bytes = do
                 if opts.parallel
                     then splitLargeChunksAtPages bytes basePlan
                     else pure basePlan
-            buffers <- allocateColumnBuffers plan
-            frozenColumns <- runDecodePlan opts.parallel bytes plan buffers
-            pure (applyReadOptions plan.postOptions (assembleDataFrame plan frozenColumns))
+            withColumnBuffers plan $ \buffers -> do
+                frozenColumns <- runDecodePlan opts.parallel bytes plan buffers
+                pure (applyReadOptions plan.postOptions (assembleDataFrame plan frozenColumns))
 
 -- | Build an empty 'DataFrame' whose columns match every planned output type.
 emptyDataFrame :: ReadPlan -> DataFrame
