@@ -73,6 +73,7 @@ data ParsedPageHeader = ParsedPageHeader
     , compressedBytes :: !Int
     , uncompressedBytes :: !Int
     , numValues :: !Int
+    , numRows :: !Int
     , encoding :: !PageEncoding
     , defEncoding :: !PageEncoding
     , repEncoding :: !PageEncoding

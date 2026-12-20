@@ -97,12 +97,12 @@ parseDictionaryHeader filePtr fileLen (Just (Range startOff dictLen))
         mHdr <- parsePageHeader (filePtr `plusPtr` startInt) dictLen
         pure $ do
             hdr <- mHdr
-            let !spanBytes = hdr.headerBytes + hdr.compressedBytes
             if hdr.pageKind == PageDictionary
                 && hdr.headerBytes > 0
                 && hdr.compressedBytes >= 0
                 && hdr.uncompressedBytes >= 0
-                && spanBytes <= dictLen
+                && hdr.headerBytes <= dictLen
+                && hdr.compressedBytes <= dictLen - hdr.headerBytes
                 then Just hdr{payloadOffset = fromIntegral (startInt + hdr.headerBytes)}
                 else Nothing
 
@@ -118,7 +118,7 @@ scanPages filePtr fileLen maxDef expectedRows (Range startOff dataLen)
 
     go :: Int -> Int -> [PageEntry] -> IO (Maybe [PageEntry])
     go !pos !remRows !acc
-        | pos >= dataEnd || remRows <= 0 = pure (Just (reverse acc))
+        | pos >= dataEnd = pure (Just (reverse acc))
         | otherwise = do
             let !remLen = dataEnd - pos
             mHdr <- parsePageHeader (filePtr `plusPtr` pos) remLen
@@ -133,7 +133,8 @@ validateAndClassify maxDef !pos !remLen !remRows rawHdr
     | rawHdr.headerBytes <= 0
         || rawHdr.compressedBytes < 0
         || rawHdr.uncompressedBytes < 0
-        || spanBytes > remLen =
+        || rawHdr.headerBytes > remLen
+        || rawHdr.compressedBytes > remLen - rawHdr.headerBytes =
         Nothing
     | otherwise = case hdr.pageKind of
         PageDictionary -> Just (DictPage pos spanBytes hdr, spanBytes, 0)
@@ -141,7 +142,15 @@ validateAndClassify maxDef !pos !remLen !remRows rawHdr
         PageData
             | maxDef > 0 && hdr.defEncoding /= EncRle -> Nothing
             | otherwise -> mkDataPage pos spanBytes remRows hdr
-        PageDataV2 -> mkDataPage pos spanBytes remRows hdr
+        PageDataV2
+            | hdr.defByteLen < 0
+                || hdr.repByteLen < 0
+                || hdr.repByteLen > hdr.compressedBytes
+                || hdr.defByteLen > hdr.compressedBytes - hdr.repByteLen
+                || hdr.repByteLen > hdr.uncompressedBytes
+                || hdr.defByteLen > hdr.uncompressedBytes - hdr.repByteLen ->
+                Nothing
+            | otherwise -> mkDataPage pos spanBytes remRows hdr
   where
     !spanBytes = rawHdr.headerBytes + rawHdr.compressedBytes
     !hdr = rawHdr{payloadOffset = fromIntegral (pos + rawHdr.headerBytes)}
@@ -149,10 +158,10 @@ validateAndClassify maxDef !pos !remLen !remRows rawHdr
 mkDataPage ::
     Int -> Int -> Int -> ParsedPageHeader -> Maybe (PageEntry, Int, Int)
 mkDataPage !pos !spanBytes !remRows hdr
-    | hdr.numValues < 0 = Nothing
+    | hdr.numValues < 0 || hdr.numValues > remRows = Nothing
     | hdr.encoding /= EncPlain && hdr.encoding /= EncDict = Nothing
     | otherwise =
-        let !n = min hdr.numValues remRows
+        let !n = hdr.numValues
          in Just (DataPage pos spanBytes n hdr, spanBytes, n)
 
 -- | Fold scanned pages into balanced 'PageSlice's carrying parsed headers.
