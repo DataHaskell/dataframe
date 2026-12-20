@@ -159,16 +159,17 @@ instance RandomAccess MMappedFile where
 
 -- | Map a file read-only as a byte vector, falling back to 'BS.readFile'.
 withMMappedFile :: FilePath -> (VS.Vector Word8 -> IO a) -> IO a
-withMMappedFile path action =
-    ( do
-        (fptr, off, len) <- mmapFileForeignPtr path ReadOnly Nothing
-        action (VS.unsafeFromForeignPtr fptr off len)
-    )
-        `catch` ( \(_ :: IOException) -> do
-                    bs <- BS.readFile path
-                    let (fptr, off, len) = toForeignPtr bs
-                    action (VS.unsafeFromForeignPtr fptr off len)
-                )
+withMMappedFile path action = do
+    mMapped <-
+        (Right <$> mmapFileForeignPtr path ReadOnly Nothing)
+            `catch` (\(_ :: IOException) -> pure (Left ()))
+    vec <- case mMapped of
+        Right (fptr, off, len) -> pure (VS.unsafeFromForeignPtr fptr off len)
+        Left () -> do
+            bs <- BS.readFile path
+            let (fptr, off, len) = toForeignPtr bs
+            pure (VS.unsafeFromForeignPtr fptr off len)
+    action vec
 
 unsafeToByteString :: VS.Vector Word8 -> ByteString
 unsafeToByteString v = PS (castForeignPtr ptr) offset' len
