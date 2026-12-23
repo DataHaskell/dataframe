@@ -19,7 +19,7 @@ import Control.Monad (forM_, replicateM, when)
 import qualified Data.Bits as Bits
 import qualified Data.ByteString as BS
 import Data.IORef (modifyIORef', newIORef, readIORef)
-import Data.Int (Int64)
+import Data.Int (Int16, Int64, Int8)
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import Data.Time.Calendar (Day, fromGregorian)
@@ -65,16 +65,20 @@ data ForeignArray
 sampleBatch :: [Int] -> DF.DataFrame
 sampleBatch rows =
     DF.fromColumns
-        [ "id" =: rows
+        [ "id" =: [fromIntegral i :: Int64 | i <- rows]
         , "nullable_int"
-            =: [if i `rem` 3 == 0 then Nothing else Just (i - 2500) | i <- rows]
+            =: [ if i `rem` 3 == 0
+                    then Nothing
+                    else Just (fromIntegral (i - 2500) :: Int64)
+               | i <- rows
+               ]
         , "score" =: [fromIntegral i / 4 :: Double | i <- rows]
         , "nullable_score"
             =: [ if i `rem` 5 == 0 then Nothing else Just (fromIntegral i / 4 :: Double)
                | i <- rows
                ]
         , "label" =: [mkLabel i | i <- rows]
-        , "missing" =: [Nothing :: Maybe Int | _ <- rows]
+        , "missing" =: [Nothing :: Maybe Int64 | _ <- rows]
         ]
   where
     mkLabel i
@@ -114,7 +118,7 @@ singleBatchContracts =
             let bigStr = T.replicate 2048 "λ🚀"
                 df =
                     DF.fromColumns
-                        [ "ints" =: ([minBound :: Int, 0, maxBound, -42] :: [Int])
+                        [ "ints" =: ([minBound :: Int64, 0, maxBound, -42] :: [Int64])
                         , "dbls" =: ([1 / 0, -(1 / 0), -0.0, 1.0e-308] :: [Double])
                         , "txt" =: ([bigStr, "", "\0abc", "雪"] :: [T.Text])
                         ]
@@ -172,8 +176,8 @@ singleBatchContracts =
                         ]
                 expected =
                     DF.fromColumns
-                        [ "bi" =: ([1, 2, 3, 4] :: [Int])
-                        , "bni" =: ([Just 10, Nothing, Just 30, Nothing] :: [Maybe Int])
+                        [ "bi" =: ([1, 2, 3, 4] :: [Int64])
+                        , "bni" =: ([Just 10, Nothing, Just 30, Nothing] :: [Maybe Int64])
                         , "bd" =: ([1.5, 2.5, 3.5, 4.5] :: [Double])
                         , "bnd" =: ([Just 3.25, Nothing, Just (-7.5), Nothing] :: [Maybe Double])
                         , "ps" =: (["雪", "", "\0b", "a"] :: [T.Text])
@@ -367,7 +371,7 @@ malformedInputContracts =
             assertReleasedOnce rc
             assertEqual
                 "empty Text column name"
-                (DF.fromColumns ["" =: ([7, 8] :: [Int])])
+                (DF.fromColumns ["" =: ([7, 8] :: [Int64])])
                 df
     ]
         ++ [ leakFreeTest
@@ -490,10 +494,10 @@ slicingContracts =
                                     [ if hasNull
                                         then
                                             "i32"
-                                                =: [ if validFlags !! i then Just (fromIntegral (i32s !! i) :: Int) else Nothing
+                                                =: [ if validFlags !! i then Just (i32s !! i) else Nothing
                                                    | i <- idxs
                                                    ]
-                                        else "i32" =: [fromIntegral (i32s !! i) :: Int | i <- idxs]
+                                        else "i32" =: [i32s !! i | i <- idxs]
                                     , "f32" =: [realToFrac (f32s !! i) :: Double | i <- idxs]
                                     , if hasNull
                                         then
@@ -782,7 +786,9 @@ propMixedNullabilityEquivalence =
                             if isNull
                                 then
                                     DF.fromColumns
-                                        [ "k" =: [if even i then Nothing else Just (i :: Int) | i <- [0 .. len - 1]]
+                                        [ "k"
+                                            =: [ if even i then Nothing else Just (fromIntegral i :: Int64) | i <- [0 .. len - 1]
+                                               ]
                                         , "v"
                                             =: [ if i `rem` 3 == 0 then Nothing else Just ("v" <> T.pack (show i))
                                                | i <- [0 .. len - 1]
@@ -790,7 +796,7 @@ propMixedNullabilityEquivalence =
                                         ]
                                 else
                                     DF.fromColumns
-                                        [ "k" =: ([0 .. len - 1] :: [Int])
+                                        [ "k" =: [fromIntegral i :: Int64 | i <- [0 .. len - 1]]
                                         , "v" =: ["v" <> T.pack (show i) | i <- [0 .. len - 1]]
                                         ]
                         batches = zipWith mkB sizes nullableFlags
@@ -849,8 +855,8 @@ allFormatsContracts =
             let expected =
                     DF.fromColumns
                         [ "b" =: ([Just True, Nothing, Just True, Just False] :: [Maybe Bool])
-                        , "i8" =: ([-128, 0, 42, 127] :: [Int])
-                        , "i16" =: ([-32_000, 0, 1234, 32_000] :: [Int])
+                        , "i8" =: ([-128, 0, 42, 127] :: [Int8])
+                        , "i16" =: ([-32_000, 0, 1234, 32_000] :: [Int16])
                         , "u8" =: ([Just 0, Nothing, Just 200, Just 255] :: [Maybe Word8])
                         , "u16" =: ([0, 100, 50_000, 65_535] :: [Word16])
                         , "u32" =: ([0, 1000, 3_000_000_000, maxBound] :: [Word32])
@@ -1173,61 +1179,62 @@ allFormatsContracts =
                         DF.fromColumns
                             [ "cat" =: ([Just "gold", Nothing, Just "btc", Just "gold"] :: [Maybe T.Text])
                             , "lst"
-                                =: ( [ Just [Just (10 :: Int), Nothing]
+                                =: ( [ Just [Just (10 :: Int32), Nothing]
                                      , Nothing
                                      , Just [Just 30, Just 40]
                                      , Just []
                                      ] ::
-                                        [Maybe [Maybe Int]]
+                                        [Maybe [Maybe Int32]]
                                    )
-                            , "llst" =: ([[Just (1 :: Int)], [Just 2], [Just 3], [Just 4]] :: [[Maybe Int]])
+                            , "llst"
+                                =: ([[Just (1 :: Int64)], [Just 2], [Just 3], [Just 4]] :: [[Maybe Int64]])
                             , "flst"
-                                =: ( [ [Just (1 :: Int), Just 2]
+                                =: ( [ [Just (1 :: Int32), Just 2]
                                      , [Just 3, Just 4]
                                      , [Just 5, Just 6]
                                      , [Just 7, Just 8]
                                      ] ::
-                                        [[Maybe Int]]
+                                        [[Maybe Int32]]
                                    )
                             , "vlst"
-                                =: ( [ [Just (30 :: Int), Just 40]
+                                =: ( [ [Just (30 :: Int32), Just 40]
                                      , [Just 10]
                                      , [Just 20, Just 30]
                                      , []
                                      ] ::
-                                        [[Maybe Int]]
+                                        [[Maybe Int32]]
                                    )
                             , "mp"
-                                =: ( [ Just [("a" :: T.Text, Just (1 :: Int)), ("b", Nothing)]
+                                =: ( [ Just [("a" :: T.Text, Just (1 :: Int32)), ("b", Nothing)]
                                      , Nothing
                                      , Just [("c", Just 3)]
                                      , Just []
                                      ] ::
-                                        [Maybe [(T.Text, Maybe Int)]]
+                                        [Maybe [(T.Text, Maybe Int32)]]
                                    )
                             , "st"
                                 =: ( [ Just
-                                        (M.fromList [("x", Row.toAny (1 :: Int)), ("y", Row.toAny ("p" :: T.Text))])
+                                        (M.fromList [("x", Row.toAny (1 :: Int32)), ("y", Row.toAny ("p" :: T.Text))])
                                      , Nothing
-                                     , Just (M.fromList [("x", Row.toAny (3 :: Int)), ("y", Row.Null)])
+                                     , Just (M.fromList [("x", Row.toAny (3 :: Int32)), ("y", Row.Null)])
                                      , Just
-                                        (M.fromList [("x", Row.toAny (4 :: Int)), ("y", Row.toAny ("s" :: T.Text))])
+                                        (M.fromList [("x", Row.toAny (4 :: Int32)), ("y", Row.toAny ("s" :: T.Text))])
                                      ] ::
                                         [Maybe (M.Map T.Text Row.Any)]
                                    )
                             , "du"
-                                =: ( [ Row.toAny (100 :: Int)
+                                =: ( [ Row.toAny (100 :: Int32)
                                      , Row.toAny ("hi" :: T.Text)
-                                     , Row.toAny (200 :: Int)
+                                     , Row.toAny (200 :: Int32)
                                      , Row.toAny ("bye" :: T.Text)
                                      ] ::
                                         [Row.Any]
                                    )
                             , "su"
                                 =: ( [ Row.toAny ("x" :: T.Text)
-                                     , Row.toAny (7 :: Int)
+                                     , Row.toAny (7 :: Int32)
                                      , Row.toAny ("y" :: T.Text)
-                                     , Row.toAny (9 :: Int)
+                                     , Row.toAny (9 :: Int32)
                                      ] ::
                                         [Row.Any]
                                    )

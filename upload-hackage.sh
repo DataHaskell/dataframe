@@ -37,6 +37,7 @@ ALL_PKGS=(
   dataframe-parquet-th
   dataframe-lazy
   dataframe-arrow-bridge
+  dataframe-sql
   dataframe-fusion
   dataframe-learn
   dataframe

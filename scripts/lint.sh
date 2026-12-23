@@ -30,6 +30,7 @@ DIRS=(
   "dataframe-parquet"
   "dataframe-parquet-th"
   "dataframe-parsing"
+  "dataframe-sql"
   "dataframe-th"
   "dataframe-viz"
 )

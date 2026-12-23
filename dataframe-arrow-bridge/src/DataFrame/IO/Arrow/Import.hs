@@ -369,10 +369,10 @@ emptyColumnFromSchema name fmtStr schemaPtr = do
         else case fmtStr of
             "n" -> pure (BoxedColumn Nothing (V.empty :: V.Vector ()))
             "b" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Bool))
-            "c" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int))
-            "s" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int))
-            "i" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int))
-            "l" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int))
+            "c" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int8))
+            "s" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int16))
+            "i" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int32))
+            "l" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int64))
             "C" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Word8))
             "S" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Word16))
             "I" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Word32))
@@ -749,60 +749,51 @@ readBoolCol !off !n !nullCnt bufArr
 
 readInt8Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readInt8Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int))
+    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int8))
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Int8 data"
         let dataPtr = (castPtr dataVoid :: Ptr Int8) `advancePtr` off
         mbm <- readValidity off n nullCnt bitmapVoid
-        vec <- VU.generateM n (fmap (fromIntegral :: Int8 -> Int) . peekElemOff dataPtr)
-        pure (UnboxedColumn mbm vec)
+        arr <- copyPtrToByteArray dataPtr n
+        pure (UnboxedColumn mbm (VUB.V_Int8 (VP.Vector 0 n arr)))
 
 readInt16Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readInt16Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int))
+    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int16))
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Int16 data"
         let dataPtr = (castPtr dataVoid :: Ptr Int16) `advancePtr` off
         mbm <- readValidity off n nullCnt bitmapVoid
-        vec <-
-            VU.generateM n (fmap (fromIntegral :: Int16 -> Int) . peekElemOff dataPtr)
-        pure (UnboxedColumn mbm vec)
+        arr <- copyPtrToByteArray dataPtr (n * 2)
+        pure (UnboxedColumn mbm (VUB.V_Int16 (VP.Vector 0 n arr)))
 
 readInt32Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readInt32Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int))
+    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int32))
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Int32 data"
         let dataPtr = (castPtr dataVoid :: Ptr Int32) `advancePtr` off
         mbm <- readValidity off n nullCnt bitmapVoid
-        vec <-
-            VU.generateM
-                n
-                (fmap (fromIntegral :: Int32 -> Int) . peekElemOff dataPtr)
-        pure (UnboxedColumn mbm vec)
+        arr <- copyPtrToByteArray dataPtr (n * 4)
+        pure (UnboxedColumn mbm (VUB.V_Int32 (VP.Vector 0 n arr)))
 
 readInt64Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readInt64Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int))
+    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int64))
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Int64 data"
         let dataPtr = (castPtr dataVoid :: Ptr Int64) `advancePtr` off
         mbm <- readValidity off n nullCnt bitmapVoid
-        vec <-
-            if is64BitInt
-                then do
-                    arr <- copyPtrToByteArray dataPtr (n * 8)
-                    pure (VUB.V_Int (VP.Vector 0 n arr))
-                else VU.generateM n (fmap fromIntegral . peekElemOff dataPtr)
-        pure (UnboxedColumn mbm vec)
+        arr <- copyPtrToByteArray dataPtr (n * 8)
+        pure (UnboxedColumn mbm (VUB.V_Int64 (VP.Vector 0 n arr)))
 
 readWord8Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readWord8Col !off !n !nullCnt bufArr

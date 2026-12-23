@@ -18,3 +18,4 @@ packages:
     examples
     dataframe-arrow-bridge
     dataframe-arrow
+    dataframe-sql

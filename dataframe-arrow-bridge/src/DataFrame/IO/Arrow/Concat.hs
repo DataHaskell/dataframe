@@ -25,7 +25,7 @@ import qualified DataFrame.Internal.Column.Merge as DCM
 import Control.Monad (foldM_, forM_, when, zipWithM_)
 import Control.Monad.ST (ST, runST)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
-import Data.Int (Int32)
+import Data.Int (Int32, Int64)
 import Data.Maybe (isJust, isNothing)
 import Data.Type.Equality (TestEquality (testEquality), type (:~:) (Refl))
 import Data.Word (Word8)
@@ -130,6 +130,14 @@ concatColumnChunksPure totalRows cols@(c0 : _)
                         totalRows
                         parts
                         (VUB.V_Double . VP.Vector 0 totalRows)
+                    )
+            | Just Refl <- testEquality (typeRep @a) (typeRep @Int64)
+            , Just parts <- mapM extractInt64Slice cols ->
+                runST
+                    ( concatPrim8SlicesST
+                        totalRows
+                        parts
+                        (VUB.V_Int64 . VP.Vector 0 totalRows)
                     )
             | is64BitInt
             , Just Refl <- testEquality (typeRep @a) (typeRep @Int)
@@ -267,6 +275,13 @@ extractDoubleSlice (UnboxedColumn mbm (vec :: VU.Vector a))
     , VUB.V_Double (VP.Vector off len ba) <- vec =
         Just (PrimSlice mbm ba off len)
 extractDoubleSlice _ = Nothing
+
+extractInt64Slice :: Column -> Maybe PrimSlice
+extractInt64Slice (UnboxedColumn mbm (vec :: VU.Vector a))
+    | Just Refl <- testEquality (typeRep @a) (typeRep @Int64)
+    , VUB.V_Int64 (VP.Vector off len ba) <- vec =
+        Just (PrimSlice mbm ba off len)
+extractInt64Slice _ = Nothing
 
 extractIntSlice :: Column -> Maybe PrimSlice
 extractIntSlice (UnboxedColumn mbm (vec :: VU.Vector a))
