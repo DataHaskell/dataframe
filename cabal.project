@@ -18,3 +18,4 @@ packages:
     examples
     dataframe-persistent
     dataframe-arrow-bridge
+    dataframe-arrow
