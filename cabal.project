@@ -16,6 +16,5 @@ packages:
     dataframe-learn
     dataframe-lazy
     examples
-    dataframe-persistent
     dataframe-arrow-bridge
     dataframe-arrow

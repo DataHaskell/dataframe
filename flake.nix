@@ -48,7 +48,6 @@
             };
             dataframe-parquet-th = self.callCabal2nix "dataframe-parquet-th" ./dataframe-parquet-th { };
             dataframe-parsing = self.callCabal2nix "dataframe-parsing" ./dataframe-parsing { };
-            dataframe-persistent = self.callCabal2nix "dataframe-persistent" ./dataframe-persistent { };
             dataframe-th = self.callCabal2nix "dataframe-th" ./dataframe-th { };
             dataframe-viz = self.callCabal2nix "dataframe-viz" ./dataframe-viz {
               granite = self.callCabal2nix "granite" inputs.granite { };
@@ -73,7 +72,6 @@
           dataframe-parquet = hsPkgs.dataframe-parquet;
           dataframe-parquet-th = hsPkgs.dataframe-parquet-th;
           dataframe-parsing = hsPkgs.dataframe-parsing;
-          dataframe-persistent = hsPkgs.dataframe-persistent;
           dataframe-th = hsPkgs.dataframe-th;
           dataframe-viz = hsPkgs.dataframe-viz;
         };
@@ -93,7 +91,6 @@
             ps.dataframe-parquet
             ps.dataframe-parquet-th
             ps.dataframe-parsing
-            ps.dataframe-persistent
             ps.dataframe-th
             ps.dataframe-viz
           ];

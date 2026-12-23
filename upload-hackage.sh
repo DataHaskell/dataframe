@@ -39,7 +39,6 @@ ALL_PKGS=(
   dataframe-arrow-bridge
   dataframe-fusion
   dataframe-learn
-  dataframe-persistent
   dataframe
   dataframe-arrow
 )

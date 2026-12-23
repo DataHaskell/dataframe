@@ -15,8 +15,7 @@ cd "$(dirname "$0")/.."
 # Default cabal.project lists every satellite (dataframe-core, dataframe-parsing,
 # dataframe-operations, dataframe-csv, dataframe-json, dataframe-parquet,
 # dataframe-th, dataframe-csv-th, dataframe-parquet-th, dataframe-viz,
-# dataframe-learn, dataframe-lazy) plus dataframe-arrow,
-# dataframe-persistent, dataframe-fusion
+# dataframe-learn, dataframe-lazy) plus dataframe-arrow
 # and examples. Build + test everything in one shot.
 cabal build all
 cabal test all
