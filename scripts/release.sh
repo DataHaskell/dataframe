@@ -299,7 +299,7 @@ for l in rel_lines:
     rel_vers[n] = v
 
 # Packages with external non-Hackage/C/Rust deps excluded from probe.
-EXCLUDE = {"dataframe-hasktorch"}
+EXCLUDE = set()
 if build_mode:
     EXCLUDE |= {"dataframe-arrow", "dataframe-fusion"}
 
@@ -346,7 +346,7 @@ for l in sys.stdin.read().splitlines():
     n, _v, _p = l.split("\t")
     rel_pkgs.add(n)
 
-EXCLUDE = {"dataframe-hasktorch", "dataframe-arrow", "dataframe-fusion"}
+EXCLUDE = {"dataframe-arrow", "dataframe-fusion"}
 candidates = []
 for n in sorted(rel_pkgs):
     if n in non_major or n in EXCLUDE or n not in inv:
@@ -533,7 +533,7 @@ while IFS=$'\t' read -r name ver _; do
 "
     # Skip packages requiring external C/Rust libs during local sdist build
     case "$name" in
-        dataframe-hasktorch|dataframe-arrow|dataframe-fusion) ;;
+        dataframe-arrow|dataframe-fusion) ;;
         *) SIM_BUILD_PKGS+=( "${name}" ) ;;
     esac
 done <<<"$RELEASE_SET"

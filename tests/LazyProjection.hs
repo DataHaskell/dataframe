@@ -13,7 +13,6 @@ import Control.Exception (SomeException, evaluate, try)
 import Data.List (isInfixOf)
 import qualified DataFrame as D
 import qualified DataFrame.IO.CSV as Csv
-import qualified DataFrame.IO.CSV.Fast as Fast
 import DataFrame.Internal.DataFrame (forceDataFrame)
 import qualified DataFrame.Lazy as L
 import DataFrame.Schema (Schema (..), schemaType)
@@ -47,23 +46,13 @@ scanProjects = TestLabel "scan_projects" $ TestCase $ withCsv ',' $ \csvPath -> 
     assertEqual "dims" (2, 2) (D.dimensions df)
     assertEqual "columns" ["id", "dob"] (D.columnNames df)
 
--- | Same schema, same projection, through the SIMD reader.
-scanProjectsWithFastReader :: Test
-scanProjectsWithFastReader =
-    TestLabel "scan_projects_fast_reader" $ TestCase $ withCsv ',' $ \csvPath -> do
-        df <-
-            L.run
-                (L.scanCsvWith Fast.fastReadCsvWithOpts twoCols (T.pack csvPath))
-        assertEqual "dims" (2, 2) (D.dimensions df)
-        assertEqual "columns" ["id", "dob"] (D.columnNames df)
-
--- | Both readers must agree on what a scan produces.
-readersAgree :: Test
-readersAgree = TestLabel "scan_readers_agree" $ TestCase $ withCsv ',' $ \csvPath -> do
-    slow <- L.run (L.scanCsv twoCols (T.pack csvPath))
-    fast <-
-        L.run (L.scanCsvWith Fast.fastReadCsvWithOpts twoCols (T.pack csvPath))
-    assertEqual "same frame" slow fast
+-- | Explicit reader hook agrees with default scanCsv.
+scanWithExplicitReader :: Test
+scanWithExplicitReader = TestLabel "scan_with_explicit_reader" $ TestCase $ withCsv ',' $ \csvPath -> do
+    def <- L.run (L.scanCsv twoCols (T.pack csvPath))
+    explicit <-
+        L.run (L.scanCsvWith Csv.readCsvWithOpts twoCols (T.pack csvPath))
+    assertEqual "same frame" def explicit
 
 -- | scanSeparated must honour its separator, not always split on commas.
 scanHonoursSeparator :: Test
@@ -88,72 +77,47 @@ scanMissingColumn = TestLabel "scan_missing_column" $ TestCase $ withCsv ',' $ \
                 ("Column not found" `isInfixOf` show e)
         Right _ -> assertFailure "expected a missing-column error"
 
--- | Contradictory options are rejected before the file is opened.
-invalidOptionsCase :: String -> Csv.ReadOptions -> String -> Test
-invalidOptionsCase label opts needle = TestLabel label $ TestCase $ do
-    let expectFail which act = do
-            r <- try (act >>= evaluate . forceDataFrame)
-            case r of
-                Left (e :: SomeException) ->
-                    assertBool
-                        ( label
-                            <> ": "
-                            <> which
-                            <> " should mention "
-                            <> show needle
-                            <> ", got "
-                            <> show e
-                        )
-                        (needle `isInfixOf` show e)
-                Right _ -> assertFailure (label <> ": " <> which <> " should have failed")
-    -- "no-such-file" proves the failure precedes any read.
-    expectFail "pure reader" (Csv.readSeparated opts "no-such-file.csv")
-    expectFail "fast reader" (Fast.fastReadCsvWithOpts opts "no-such-file.csv")
+-- | Invalid option values are rejected at construction time.
+invalidOptionCase ::
+    String -> Either Csv.InvalidReadOptions a -> String -> Test
+invalidOptionCase label res needle = TestLabel label $
+    TestCase $
+        case res of
+            Left e ->
+                assertBool
+                    (label <> ": should mention " <> show needle <> ", got " <> show e)
+                    (needle `isInfixOf` show e)
+            Right _ -> assertFailure (label <> ": construction should have failed")
 
 invalidOptions :: [Test]
 invalidOptions =
-    [ invalidOptionsCase
+    [ invalidOptionCase
         "reject_empty_selection"
-        Csv.defaultReadOptions{Csv.readColumns = Just []}
+        (Csv.mkColumnSelection [])
         "empty selection"
-    , invalidOptionsCase
+    , invalidOptionCase
         "reject_duplicate_selection"
-        Csv.defaultReadOptions{Csv.readColumns = Just ["a", "b", "a"]}
+        (Csv.mkColumnSelection ["a", "b", "a"])
         "more than once"
-    , invalidOptionsCase
-        "reject_negative_row_cap"
-        Csv.defaultReadOptions{Csv.numRowsToRead = Just (-1)}
-        "numRowsToRead is negative"
-    , invalidOptionsCase
-        "reject_nameless_providenames"
-        Csv.defaultReadOptions{Csv.headerSpec = Csv.ProvideNames []}
-        "ProvideNames with no names"
-    , invalidOptionsCase
+    , invalidOptionCase
         "reject_quote_separator"
-        Csv.defaultReadOptions{Csv.columnSeparator = '"'}
+        (Csv.mkSeparator '"')
+        "cannot delimit fields"
+    , invalidOptionCase
+        "reject_lf_separator"
+        (Csv.mkSeparator '\n')
+        "cannot delimit fields"
+    , invalidOptionCase
+        "reject_cr_separator"
+        (Csv.mkSeparator '\r')
         "cannot delimit fields"
     ]
-
--- | A column separator that disagrees with the scanner byte is rejected.
-rejectSeparatorMismatch :: Test
-rejectSeparatorMismatch = TestLabel "reject_separator_mismatch" $ TestCase $ do
-    let opts = Csv.defaultReadOptions{Csv.columnSeparator = ';'}
-        htab = 0x09
-    r <- try (Fast.readSeparated htab opts "no-such-file.csv")
-    case r of
-        Left (e :: SomeException) ->
-            assertBool
-                ("expected a separator complaint, got " <> show e)
-                ("columnSeparator" `isInfixOf` show e)
-        Right (_ :: D.DataFrame) -> assertFailure "expected a separator mismatch error"
 
 tests :: [Test]
 tests =
     [ scanProjects
-    , scanProjectsWithFastReader
-    , readersAgree
+    , scanWithExplicitReader
     , scanHonoursSeparator
     , scanMissingColumn
-    , rejectSeparatorMismatch
     ]
         <> invalidOptions

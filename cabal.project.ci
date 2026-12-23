@@ -1,7 +1,6 @@
 packages:
     .
     dataframe-core
-    dataframe-expr-serializer
     dataframe-parsing
     dataframe-operations
     dataframe-csv
@@ -14,4 +13,3 @@ packages:
     dataframe-learn
     dataframe-lazy
     dataframe-arrow-bridge
-    dataframe-fastcsv

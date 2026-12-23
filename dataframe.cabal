@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe
-version:            3.10.0.0
+version:            3.11.0.0
 synopsis: A fast, safe, and intuitive DataFrame library.
 
 description: A fast, safe, and intuitive DataFrame library for exploratory data analysis.
@@ -55,9 +55,7 @@ flag no-parquet
     manual:      True
     description: Exclude the Parquet reader/writer (@dataframe-parquet@
                  plus pinch-core, zstd, snappy). Enable with
-                 @-f +no-parquet@. (Reading Parquet from HuggingFace lives
-                 in the separate @dataframe-huggingface@ package, which is
-                 not a dependency of this meta-package.)
+                 @-f +no-parquet@.
 
 flag no-th
     default:     False
@@ -139,7 +137,6 @@ library
     build-depends:    base >= 4 && <5,
                       dataframe-core >= 2.8.2 && < 2.9,
                       dataframe-json >= 1.2.1.2 && < 1.3,
-                      dataframe-expr-serializer >= 1.5 && < 1.6,
                       dataframe-operations >= 2.8.2 && < 2.9,
                       dataframe-parsing >= 2.3 && < 2.4,
                       dataframe-viz >= 1.6 && < 1.7,
@@ -148,7 +145,7 @@ library
     if !flag(no-csv)
         reexported-modules: DataFrame.IO.CSV,
                             DataFrame.Typed.IO.CSV
-        build-depends:   dataframe-csv >= 2.3.2.2 && < 2.4
+        build-depends:   dataframe-csv >= 2.4 && < 2.5
         cpp-options:     -DWITH_CSV
 
     if !flag(no-parquet)
@@ -177,7 +174,7 @@ library
                             DataFrame.Lazy.IO.Binary,
                             DataFrame.Lazy.IO.CSV,
                             DataFrame.Typed.Lazy
-        build-depends:   dataframe-lazy >= 2.6.0.2 && < 2.7
+        build-depends:   dataframe-lazy >= 2.7 && < 2.8
         cpp-options:     -DWITH_LAZY
 
     if !flag(no-th)
@@ -187,7 +184,7 @@ library
                          DataFrame.Typed.TH
 
     if !flag(no-th) && !flag(no-csv)
-        build-depends:   dataframe-csv-th >= 1.4 && < 1.5
+        build-depends:   dataframe-csv-th >= 1.5 && < 1.6
         cpp-options:     -DWITH_CSV_TH
 
     if !flag(no-th) && !flag(no-parquet)
@@ -201,7 +198,7 @@ executable dataframe-benchmark-example
     import: warnings
     main-is: Benchmark.hs
     build-depends:    base >= 4 && < 5,
-                      dataframe >= 3.10 && < 3.11,
+                      dataframe >= 3.11 && < 3.12,
                       dataframe-operations >= 2.8 && < 2.9,
                       random >= 1 && < 2,
                       time >= 1.12 && < 2,
@@ -216,7 +213,7 @@ executable synthesis
     if flag(no-csv) || flag(no-th)
         buildable: False
     build-depends:    base >= 4 && < 5,
-                      dataframe >= 3.10 && < 3.11,
+                      dataframe >= 3.11 && < 3.12,
                       dataframe-core >= 2.8 && < 2.9,
                       dataframe-learn >= 2.7 && < 2.8,
                       dataframe-operations >= 2.8 && < 2.9,
@@ -250,9 +247,9 @@ executable lazy-bench
     build-depends:    base >= 4 && < 5,
                       bytestring >= 0.11 && < 0.14,
                       containers >= 0.6.7 && < 0.10,
-                      dataframe >= 3.10 && < 3.11,
+                      dataframe >= 3.11 && < 3.12,
                       dataframe-core >= 2.8 && < 2.9,
-                      dataframe-lazy >= 2.6 && < 2.7,
+                      dataframe-lazy >= 2.7 && < 2.8,
                       dataframe-parsing >= 2.3 && < 2.4,
                       directory >= 1.3.0.0 && < 2,
                       random >= 1 && < 2,
@@ -271,7 +268,7 @@ benchmark dataframe-benchmark
                    criterion >= 1 && < 2,
                    deepseq >= 1.4 && < 2,
                    process >= 1.6 && < 2,
-                   dataframe >= 3.10 && < 3.11,
+                   dataframe >= 3.11 && < 3.12,
                    dataframe-core >= 2.8 && < 2.9,
                    dataframe-operations >= 2.8 && < 2.9,
                    random >= 1 && < 2,
@@ -373,13 +370,11 @@ test-suite tests
                    Monad
     build-depends:  base >= 4 && < 5,
                     bytestring >= 0.11 && < 0.14,
-                    dataframe >= 3.10 && < 3.11,
+                    dataframe >= 3.11 && < 3.12,
                     dataframe-core >= 2.8.2 && < 2.9,
-                    dataframe-csv >= 2.3.2.2 && < 2.4,
-                    dataframe-expr-serializer >= 1.5 && < 1.6,
-                    dataframe-fastcsv >= 1.4.1.5 && < 1.5,
+                    dataframe-csv >= 2.4 && < 2.5,
                     dataframe-json >= 1.2.1.2 && < 1.3,
-                    dataframe-lazy >= 2.6.0.2 && < 2.7,
+                    dataframe-lazy >= 2.7 && < 2.8,
                     dataframe-learn >= 2.7 && < 2.8,
                     dataframe-operations >= 2.8.2 && < 2.9,
                     dataframe-parquet >= 1.6.2.1 && < 1.7,
@@ -409,7 +404,7 @@ test-suite packed-text
     other-modules: Internal.PackedText
     build-depends:  base >= 4 && < 5,
                     bytestring >= 0.11 && < 0.14,
-                    dataframe >= 3.10 && < 3.11,
+                    dataframe >= 3.11 && < 3.12,
                     dataframe-core >= 2.8 && < 2.9,
                     dataframe-operations >= 2.8 && < 2.9,
                     HUnit >= 1.6 && < 1.8,

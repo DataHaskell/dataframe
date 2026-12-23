@@ -10,7 +10,6 @@ import qualified DataFrame.Lazy as L
 
 import Data.Time
 import DataFrame.Expression.Operators
-import DataFrame.IO.CSV.Fast (fastReadCsvWithOpts)
 
 -- The full 1brc file is not checked in; use a small sample for the schema.
 $( D.deriveSchemaValuesFromCsvFile
@@ -22,8 +21,7 @@ run :: IO ()
 run = do
     startCalculation <- getCurrentTime
     df <-
-        L.scanCsvStreamingWith
-            fastReadCsvWithOpts
+        L.scanCsvStreaming
             measurementSchema
             "../../1brc/measurements.csv"
             |> L.groupBy [F.name measurementNames]

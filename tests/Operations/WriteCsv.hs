@@ -89,6 +89,79 @@ toCsvRoundTrip = TestLabel "toCsv_roundTrip" $ TestCase $ do
         (dataframeDimensions df')
     assertEqual "round trip data" df df'
 
+-- Multiline fields are quoted per RFC 4180
+toCsvMultiline :: Test
+toCsvMultiline = TestLabel "toCsv_multiline" $ TestCase $ do
+    let df =
+            D.fromColumns
+                [ "prompt"
+                    =: (["Problem:\nLine 2\nLine 3", "Single line"] :: [T.Text])
+                , "code"
+                    =: (["solve :: Int -> Int\nsolve x = x + 1", "id"] :: [T.Text])
+                ]
+        expected =
+            "prompt,code\n\"Problem:\nLine 2\nLine 3\",\"solve :: Int -> Int\nsolve x = x + 1\"\nSingle line,id\n"
+    assertEqual "multiline toCsv" expected (toCsv df)
+
+-- Fields with commas, quotes, carriage returns, and newlines are properly
+toCsvSpecialChars :: Test
+toCsvSpecialChars = TestLabel "toCsv_specialChars" $ TestCase $ do
+    let df =
+            D.fromColumns
+                [ "a,b"
+                    =: (["hello, world", "say \"hi\"", "line1\r\nline2"] :: [T.Text])
+                , "col\"2"
+                    =: (["plain", "a,\"b\"\nc", "ok"] :: [T.Text])
+                ]
+        expected =
+            "\"a,b\",\"col\"\"2\"\n\"hello, world\",plain\n\"say \"\"hi\"\"\",\"a,\"\"b\"\"\nc\"\n\"line1\r\nline2\",ok\n"
+    assertEqual "special chars toCsv" expected (toCsv df)
+
+-- Custom separator quoting (e.g. tab in TSV)
+toSeparatedEscaping :: Test
+toSeparatedEscaping = TestLabel "toSeparated_escaping" $ TestCase $ do
+    let df =
+            D.fromColumns
+                [ "x" =: (["a\tb", "a,b"] :: [T.Text])
+                , "y" =: (["line1\nline2", "plain"] :: [T.Text])
+                ]
+        expected = "x\ty\n\"a\tb\"\t\"line1\nline2\"\na,b\tplain\n"
+    assertEqual "tab escaping" expected (toSeparated '\t' df)
+
+-- Round trip via writeCsv and readCsv with multiline, quotes, commas, and Maybe
+writeCsvMultilineRoundTrip :: Test
+writeCsvMultilineRoundTrip = TestLabel "writeCsv_multiline_roundTrip" $ TestCase $ do
+    let df =
+            D.fromColumns
+                [ "code_context"
+                    =: ( [ Just "{-# LANGUAGE OverloadedStrings #-}\nimport qualified DataFrame as D"
+                         , Nothing
+                         ] ::
+                            [Maybe T.Text]
+                       )
+                , "prompt"
+                    =: ( [ Just "Problem:\nI have a \"dataframe\", with commas, and\nmultiple lines."
+                         , Just "Simple prompt"
+                         ] ::
+                            [Maybe T.Text]
+                       )
+                , "reference_code"
+                    =: ( [ Just "solve :: DataFrame -> [Int]\nsolve df = [1, 2, 3]"
+                         , Just "solve = id"
+                         ] ::
+                            [Maybe T.Text]
+                       )
+                ]
+    tmpDir <- getTemporaryDirectory
+    let tmpPath = tmpDir <> "/dataframe_test_writeCsv_multiline_roundtrip.csv"
+    D.writeCsv tmpPath df
+    df' <- D.readCsv tmpPath
+    assertEqual
+        "multiline round trip dimensions"
+        (dataframeDimensions df)
+        (dataframeDimensions df')
+    assertEqual "multiline round trip data" df df'
+
 tests :: [Test]
 tests =
     [ toCsvBasic
@@ -98,4 +171,8 @@ tests =
     , toCsvDouble
     , toCsvSingleColumn
     , toCsvRoundTrip
+    , toCsvMultiline
+    , toCsvSpecialChars
+    , toSeparatedEscaping
+    , writeCsvMultilineRoundTrip
     ]

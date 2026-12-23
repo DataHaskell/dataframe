@@ -1,8 +1,6 @@
 module Main where
 
-import qualified CaliforniaHousing
 import qualified Chipotle
-import qualified Iris
 import qualified OneBillionRowChallenge
 import System.Environment (getArgs)
 
@@ -11,9 +9,7 @@ main = do
     args <- getArgs
     case args of
         ["chipotle"] -> Chipotle.run
-        ["california_housing"] -> CaliforniaHousing.run
         ["one_billion_row_challenge"] -> OneBillionRowChallenge.run
-        ["iris"] -> Iris.run
         _ ->
             putStrLn
-                "Usage: examples <chipotle|california_housing|one_billion_row_challenge [csv-path]|iris>"
+                "Usage: examples <chipotle|one_billion_row_challenge [csv-path]>"

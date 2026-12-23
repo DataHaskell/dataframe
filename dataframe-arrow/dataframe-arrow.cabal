@@ -1,11 +1,11 @@
 cabal-version:      3.0
 name:               dataframe-arrow
-version:            1.0.3.3
+version:            1.0.3.4
 synopsis: Arrow C Data Interface foreign library for the dataframe Python bindings.
 
 description: Native-shared library exposing the dataframe lazy executor to
-             Python via the Arrow C Data Interface.  Defaults to the
-             SIMD CSV reader from @dataframe-fastcsv@.
+             Python via the Arrow C Data Interface.  Uses the SIMD CSV
+             reader from @dataframe-csv@.
              Can be used as a standalone FFI library for other languages as well.
 
 bug-reports: https://github.com/mchav/dataframe/issues
@@ -59,14 +59,13 @@ foreign-library dataframe-arrow
     build-depends:
         base                  >= 4   && < 5,
         dataframe-core ^>= 2.8.2,
-        dataframe-csv >= 2.3.2.2 && < 2.4,
+        dataframe-csv >= 2.4 && < 2.5,
         dataframe-json >= 1.2.1.2 && < 1.3,
-        dataframe-lazy >= 2.6.0.2 && < 2.7,
+        dataframe-lazy >= 2.7 && < 2.8,
         dataframe-learn >= 2.7 && < 2.8,
         dataframe-parquet >= 1.6.2.1 && < 1.7,
         dataframe-parsing >= 2.3 && < 2.4,
         dataframe-arrow-bridge ^>= 1.2,
-        dataframe-fastcsv     ^>= 1.4.1.5,
         text                  >= 2.1 && < 3,
         bytestring            >= 0.11 && < 0.14,
         vector                >= 0.13 && < 0.15

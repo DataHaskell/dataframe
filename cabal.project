@@ -9,18 +9,12 @@ packages:
     dataframe-csv
     dataframe-json
     dataframe-parquet
-    dataframe-huggingface
     dataframe-th
     dataframe-csv-th
     dataframe-parquet-th
     dataframe-viz
     dataframe-learn
-    dataframe-expr-serializer
     dataframe-lazy
     examples
-    dataframe-fastcsv
-    dataframe-hasktorch
     dataframe-persistent
     dataframe-arrow-bridge
-    dataframe-arrow
-    dataframe-fusion

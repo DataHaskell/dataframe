@@ -33,9 +33,11 @@ library
                         DataFrame.Internal.Algorithms.Sort
                         DataFrame.Internal.Expression.EGraph
                         DataFrame.Internal.Statistics
+                        DataFrame.Expr.Serialize
                         DataFrame.Expression.Optimize
                         DataFrame.Expression.Parse
                         DataFrame.Functions
+                        DataFrame.IR.ExprJson
                         DataFrame.Monad
                         DataFrame.Operations.Aggregation.Run
                         DataFrame.Operations.Aggregation

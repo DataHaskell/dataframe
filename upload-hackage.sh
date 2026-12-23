@@ -34,12 +34,8 @@ ALL_PKGS=(
   dataframe-viz
   dataframe-parquet
   dataframe-csv-th
-  dataframe-fastcsv
   dataframe-parquet-th
-  dataframe-expr-serializer
-  dataframe-hasktorch
   dataframe-lazy
-  dataframe-huggingface
   dataframe-arrow-bridge
   dataframe-fusion
   dataframe-learn
