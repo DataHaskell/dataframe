@@ -34,6 +34,7 @@ library
     hs-source-dirs:  src
     exposed-modules: DataFrame.Verify
                      DataFrame.Verify.Lazy
+                     DataFrame.Verify.Liquid
                      DataFrame.Verify.Schema
                      DataFrame.Verify.SMT
                      DataFrame.Verify.Plugin
@@ -44,11 +45,22 @@ library
                      dataframe-lazy >= 2.6 && < 2.7,
                      dataframe-operations >= 2.8 && < 2.9,
                      dataframe-parsing >= 2.3 && < 2.4,
+                     directory >= 1.3 && < 1.5,
+                     filepath >= 1.4 && < 1.6,
                      ghc >= 9.6 && < 9.15,
                      process >= 1.6 && < 1.7,
                      template-haskell >= 2.19 && < 2.24,
                      text >= 2.0 && < 3,
                      vector >= 0.13 && < 0.15
+
+library verified-udfs
+    import:          shared
+    hs-source-dirs:  udfs
+    exposed-modules: VerifiedUDFs
+    ghc-options:     -fplugin=LiquidHaskell
+    build-depends:   base >= 4.17 && < 5,
+                     liquidhaskell >= 0.9.6 && < 0.10,
+                     text >= 2.0 && < 3
 
 executable verify-examples
     import:          shared
@@ -60,18 +72,21 @@ executable verify-examples
                      dataframe-operations,
                      dataframe-csv >= 2.3 && < 2.4,
                      dataframe-verify,
+                     dataframe-verify:verified-udfs,
                      text
 
 library broken-examples
     import:          shared
     hs-source-dirs:  negative
     exposed-modules: BrokenPipelines
+    other-modules:   UnverifiedUDFs
     ghc-options:     -fplugin=DataFrame.Verify
     build-depends:   base,
                      dataframe-core,
                      dataframe-lazy,
                      dataframe-operations,
                      dataframe-verify,
+                     dataframe-verify:verified-udfs,
                      text
     if !flag(broken)
         buildable: False
@@ -84,12 +99,14 @@ test-suite verify-tests
     other-modules:   FpExact
     ghc-options:     -fplugin=DataFrame.Verify
     build-depends:   base,
+                     containers,
                      dataframe-core,
                      dataframe-lazy,
                      dataframe-operations,
                      dataframe-parquet,
                      dataframe-verify,
-                     QuickCheck >= 2.14 && < 2.17,
+                     dataframe-verify:verified-udfs,
+                     QuickCheck >= 2.14 && < 2.20,
                      temporary >= 1.3 && < 1.5,
                      text,
                      vector

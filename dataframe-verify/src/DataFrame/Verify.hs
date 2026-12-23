@@ -28,6 +28,9 @@ module DataFrame.Verify (
     scanCsvVerified,
     assumeVerifiedLazy,
     forgetLazy,
+
+    -- * Liquid Haskell UDF contract annotation
+    TrustedLhSpec (..),
 ) where
 
 import DataFrame.Verify.Lazy (
@@ -39,6 +42,7 @@ import DataFrame.Verify.Lazy (
     validateLazy,
     validateLazyWith,
  )
+import DataFrame.Verify.Liquid (TrustedLhSpec (..))
 import DataFrame.Verify.Plugin (plugin)
 import DataFrame.Verify.Schema (
     HasRefinements (..),

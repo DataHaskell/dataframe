@@ -46,3 +46,4 @@ Cargo.lock
 *.db-shm
 *.db-journal
 .env
+.liquid/

@@ -26,6 +26,12 @@ import qualified DataFrame.Typed.Lazy as TL
 import qualified DataFrame.Typed.Operations as T
 import DataFrame.Typed.Types (TypedDataFrame)
 import DataFrame.Verify
+import UnverifiedUDFs (fakeSafeDose)
+import VerifiedUDFs (
+    clampBetween,
+    renalDoseFactor,
+    uncheckedAssumedBoost,
+ )
 
 -- * Bug 1: Uncapped clinical dose can exceed max_dose_mg
 
@@ -343,3 +349,49 @@ brokenAggDivByZero ldf =
             )
         & TL.derive @"english_share"
             (T.toDouble (T.col @"total_pages") / T.toDouble (T.col @"english_pages"))
+
+-- * Bug 19: Calling LiquidHaskell UDF without satisfying its preconditions
+
+--   ClinicalTrial allows age=18 and cr=0.2, violating renalDoseFactor!
+
+brokenLhPrecondition ::
+    TypedDataFrame ClinicalTrial -> TypedDataFrame ClinicalTrial
+brokenLhPrecondition df =
+    df
+        & T.replaceColumn @"dose_mg"
+            ( T.col @"dose_mg"
+                * T.lift2 renalDoseFactor (T.col @"age") (T.col @"creatinine")
+            )
+
+-- * Bug 20: LH UDF postcondition allows 25% discount, breaking margin
+
+--   clampBetween 0.0 0.25 allows selling below unit_cost!
+
+brokenLhWeakPostcondition ::
+    TypedDataFrame Catalog -> TypedDataFrame PricedCatalog
+brokenLhWeakPostcondition df =
+    let riskyDiscount =
+            T.lift (clampBetween 0.0 0.25) (T.col @"discount_pct" + 0.15)
+        netPrice = T.col @"list_price" * (1.0 - riskyDiscount)
+     in df
+            & T.derive @"net_price" netPrice
+            & T.derive @"margin_pct"
+                ((T.col @"net_price" - T.col @"unit_cost") / T.col @"unit_cost")
+
+-- * Bug 21: UDF module has LH comment but was not verified by LiquidHaskell
+
+--   (UnverifiedUDFs.hi lacks LiquidLibBytes, so DataFrame.Verify fails closed!)
+
+brokenUnverifiedLhModule ::
+    TypedDataFrame ClinicalTrial -> TypedDataFrame ClinicalTrial
+brokenUnverifiedLhModule df =
+    df & T.replaceColumn @"dose_mg" (T.lift fakeSafeDose (T.col @"dose_mg"))
+
+-- * Bug 22: UDF uses unchecked LH assume specification (fail-closed)
+
+brokenAssumedLhUdf ::
+    TypedDataFrame ClinicalTrial -> TypedDataFrame ClinicalTrial
+brokenAssumedLhUdf df =
+    df
+        & T.replaceColumn @"dose_mg"
+            (T.lift uncheckedAssumedBoost (T.col @"dose_mg"))

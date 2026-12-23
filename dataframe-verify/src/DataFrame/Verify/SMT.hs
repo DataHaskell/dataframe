@@ -2,11 +2,14 @@
 module DataFrame.Verify.SMT (
     SmtSort (..),
     SmtVar (..),
+    SmtFunDecl (..),
     SmtResult (..),
     SmtQuery (..),
     isFloatSort,
     checkObligation,
+    checkObligationWithFuns,
     checkSat,
+    checkSatWithFuns,
     unifyArith,
     toRealTerm,
     toFloatTerm,
@@ -50,6 +53,13 @@ data SmtVar = SmtVar
     }
     deriving (Eq, Show)
 
+data SmtFunDecl = SmtFunDecl
+    { sfName :: String
+    , sfArgSorts :: [SmtSort]
+    , sfRetSort :: SmtSort
+    }
+    deriving (Eq, Ord, Show)
+
 data SmtQuery = SmtQuery
     { sqVars :: [SmtVar]
     , sqAssertions :: [String]
@@ -66,14 +76,33 @@ data SmtResult
 
 -- | Prove @sqAssertions ==> sqObligation@ via unsatisfiability of the negation.
 checkObligation :: SmtQuery -> IO SmtResult
-checkObligation q = do
-    let opaqueSorts = nub [s | SmtVar _ (SOpaque s) <- sqVars q]
+checkObligation = checkObligationWithFuns []
+
+-- | Like 'checkObligation', declaring uninterpreted SMT functions for LH UDFs.
+checkObligationWithFuns :: [SmtFunDecl] -> SmtQuery -> IO SmtResult
+checkObligationWithFuns funs q = do
+    let uniqFuns = nub funs
+        funSorts = concatMap (\f -> sfRetSort f : sfArgSorts f) uniqFuns
+        opaqueSorts =
+            nub
+                ( [s | SmtVar _ (SOpaque s) <- sqVars q]
+                    ++ [s | SOpaque s <- funSorts]
+                )
         script =
             unlines $
                 [ "(set-logic ALL)"
                 , "(set-option :produce-models true)"
                 ]
                     ++ ["(declare-sort " ++ s ++ " 0)" | s <- opaqueSorts]
+                    ++ [ "(declare-fun "
+                            ++ sfName f
+                            ++ " ("
+                            ++ unwords (map renderSort (sfArgSorts f))
+                            ++ ") "
+                            ++ renderSort (sfRetSort f)
+                            ++ ")"
+                       | f <- uniqFuns
+                       ]
                     ++ [ "(declare-const " ++ svName v ++ " " ++ renderSort (svSort v) ++ ")"
                        | v <- sqVars q
                        ]
@@ -86,12 +115,31 @@ checkObligation q = do
 
 -- | Check if assertions are unsatisfiable (for dead-filter warnings).
 checkSat :: [SmtVar] -> [String] -> IO SmtResult
-checkSat vars asserts = do
-    let opaqueSorts = nub [s | SmtVar _ (SOpaque s) <- vars]
+checkSat = checkSatWithFuns []
+
+-- | Like 'checkSat', declaring uninterpreted SMT functions.
+checkSatWithFuns :: [SmtFunDecl] -> [SmtVar] -> [String] -> IO SmtResult
+checkSatWithFuns funs vars asserts = do
+    let uniqFuns = nub funs
+        funSorts = concatMap (\f -> sfRetSort f : sfArgSorts f) uniqFuns
+        opaqueSorts =
+            nub
+                ( [s | SmtVar _ (SOpaque s) <- vars]
+                    ++ [s | SOpaque s <- funSorts]
+                )
         script =
             unlines $
                 ["(set-logic ALL)"]
                     ++ ["(declare-sort " ++ s ++ " 0)" | s <- opaqueSorts]
+                    ++ [ "(declare-fun "
+                            ++ sfName f
+                            ++ " ("
+                            ++ unwords (map renderSort (sfArgSorts f))
+                            ++ ") "
+                            ++ renderSort (sfRetSort f)
+                            ++ ")"
+                       | f <- uniqFuns
+                       ]
                     ++ [ "(declare-const " ++ svName v ++ " " ++ renderSort (svSort v) ++ ")"
                        | v <- vars
                        ]

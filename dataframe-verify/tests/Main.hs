@@ -18,6 +18,7 @@ import Control.Monad (void)
 import Data.Either (isLeft, isRight)
 import Data.Function ((&))
 import Data.Int (Int64, Int8)
+import qualified Data.Map.Strict as M
 import qualified Data.Text as Txt
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
@@ -45,9 +46,21 @@ import qualified DataFrame.Typed.Lazy as TL
 import qualified DataFrame.Typed.Operations as T
 import DataFrame.Typed.Types (TExpr (..), TSortOrder (..), TypedDataFrame)
 import DataFrame.Verify
+import DataFrame.Verify.Liquid (
+    LhContract (..),
+    LhRetSpec (..),
+    lhExprToSmt,
+    parseLhModuleSpecs,
+ )
 import DataFrame.Verify.SMT
 import DataFrame.Verify.Schema (compilePredToTH, parseSchemaBlock)
 import FpExact (SafeTemp, clampTemp)
+import VerifiedUDFs (
+    clampBetween,
+    isRenalCohortEligible,
+    renalDoseFactor,
+    underwritingScore,
+ )
 
 -- Schemas & verified pipelines (checked by -fplugin=DataFrame.Verify!)
 
@@ -91,6 +104,77 @@ adjustClinicalDosing df =
             & T.filter (T.col @"age" .>=. 21 .&&. T.col @"creatinine" .>=. 0.5)
             & T.replaceColumn @"dose_mg" cappedDose
             & T.derive @"years_adult" (T.col @"age" - 18)
+
+[schema|
+RenalAdjustedCohort where
+  patient_id   : Text   where length patient_id >= 4 && length patient_id <= 20
+  age          : Int    where 21 <= age && age <= 90
+  weight_kg    : Double where 30.0 <= weight_kg && weight_kg <= 250.0
+  creatinine   : Double where creatinine >= 0.5
+  dose_mg      : Double where dose_mg > 0.0
+  max_dose_mg  : Double where max_dose_mg > 0.0 && max_dose_mg <= 1000.0
+  renal_factor : Double where 0.25 <= renal_factor && renal_factor <= 1.0
+  years_adult  : Int    where years_adult >= 3
+
+  where
+    dose_mg <= max_dose_mg
+|]
+
+-- Verified at compile time via Hybrid Bridge (LiquidHaskell UDFs + Z3).
+adjustClinicalWithLhUdfs ::
+    TypedDataFrame ClinicalTrial -> TypedDataFrame RenalAdjustedCohort
+adjustClinicalWithLhUdfs df =
+    let factor = T.lift2 renalDoseFactor (T.col @"age") (T.col @"creatinine")
+     in df
+            & T.filter (T.lift2 isRenalCohortEligible (T.col @"age") (T.col @"creatinine"))
+            & T.derive @"renal_factor" factor
+            & T.replaceColumn @"dose_mg" (T.col @"dose_mg" * T.col @"renal_factor")
+            & T.derive @"years_adult" (T.col @"age" - 18)
+
+applyClampedPromoPricing ::
+    TypedDataFrame Catalog -> TypedDataFrame PricedCatalog
+applyClampedPromoPricing df =
+    let safeDiscount = T.lift (clampBetween 0.0 0.12) (T.col @"discount_pct")
+        netPrice = T.col @"list_price" * (1.0 - safeDiscount)
+     in df
+            & T.derive @"net_price" netPrice
+            & T.derive @"margin_pct"
+                ((T.col @"net_price" - T.col @"unit_cost") / T.col @"unit_cost")
+
+[schema|
+ScoredPrimeLoans where
+  applicant_id   : Text   where length applicant_id >= 5 && length applicant_id <= 16
+  age            : Int    where 21 <= age && age <= 85
+  years_employed : Int    where years_employed >= 2
+  annual_income  : Double where annual_income >= 36000.0
+  monthly_debt   : Double where monthly_debt >= 0.0
+  loan_amount    : Double where loan_amount > 0.0
+  monthly_income : Double where monthly_income >= 3000.0
+  dti_ratio      : Double where 0.0 <= dti_ratio && dti_ratio <= 0.43
+  credit_score   : Int    where 600 <= credit_score && credit_score <= 850
+
+  where
+    years_employed <= age - 14
+|]
+
+scorePrimeLoansWithLhUdf ::
+    TypedDataFrame LoanApplications -> TypedDataFrame ScoredPrimeLoans
+scorePrimeLoansWithLhUdf df =
+    df
+        & T.filter
+            ( T.col @"age"
+                .>=. 21
+                .&&. T.col @"years_employed"
+                .>=. 2
+                .&&. T.col @"annual_income"
+                .>=. 36000.0
+                .&&. (T.col @"monthly_debt" * 12.0)
+                .<=. (T.col @"annual_income" * 0.43)
+            )
+        & T.derive @"monthly_income" (T.col @"annual_income" / 12.0)
+        & T.derive @"dti_ratio" ((T.col @"monthly_debt" * 12.0) / T.col @"annual_income")
+        & T.derive @"credit_score"
+            (T.lift2 underwritingScore (T.col @"dti_ratio") (T.col @"years_employed"))
 
 [schema|
 Catalog where
@@ -812,6 +896,84 @@ testLazyParquetNewtypeAgg = withSystemTempDirectory "df-verify-lazy" $ \dir -> d
                 )
             pure False
 
+testHybridLhUdfsEndToEnd :: IO Bool
+testHybridLhUdfsEndToEnd = do
+    let sampleSrc =
+            unlines
+                [ "{-@ type Pos = {v:Double | v > 0.0} @-}"
+                , "{-@ type Btwn Lo Hi = {v:Double | Lo <= v && v <= Hi} @-}"
+                , "{-@ scale :: f:Btwn 0.25 1.0 -> x:Pos -> {v:Double | v > 0.0 && v <= x} @-}"
+                , "{-@ assume rawAssume :: x:Double -> Pos @-}"
+                ]
+        specs = parseLhModuleSpecs "Sample" sampleSrc
+        parserOk =
+            case (M.lookup "scale" specs, M.lookup "rawAssume" specs) of
+                (Just sc, Just ac) ->
+                    not (lhcAssumed sc)
+                        && length (lhcArgs sc) == 2
+                        && lhcAssumed ac
+                        && case lrsPredCheck sc of
+                            Just (_, smt) -> smt == "(and (> res_0 0.0) (<= res_0 x_0))"
+                            Nothing -> False
+                _ -> False
+        clinRaw =
+            D.fromColumns
+                [ ("patient_id", fromVector @Txt.Text (V.fromList ["PT-101", "PT-102", "PT-103"]))
+                , ("age", UnboxedColumn Nothing (VU.fromList [19, 42, 78 :: Int]))
+                , ("weight_kg", UnboxedColumn Nothing (VU.fromList [70.0, 82.0, 64.0 :: Double]))
+                , ("creatinine", UnboxedColumn Nothing (VU.fromList [0.8, 1.6, 3.8 :: Double]))
+                , ("dose_mg", UnboxedColumn Nothing (VU.fromList [200.0, 300.0, 400.0 :: Double]))
+                ,
+                    ( "max_dose_mg"
+                    , UnboxedColumn Nothing (VU.fromList [500.0, 500.0, 500.0 :: Double])
+                    )
+                ]
+        catRaw =
+            D.fromColumns
+                [ ("sku", fromVector @Txt.Text (V.fromList ["SKU-01", "SKU-02"]))
+                , ("customer_age", UnboxedColumn Nothing (VU.fromList [30, 70 :: Int]))
+                , ("unit_cost", UnboxedColumn Nothing (VU.fromList [100.0, 50.0 :: Double]))
+                , ("list_price", UnboxedColumn Nothing (VU.fromList [125.0, 65.0 :: Double]))
+                , ("discount_pct", UnboxedColumn Nothing (VU.fromList [0.05, 0.15 :: Double]))
+                , ("is_enterprise", UnboxedColumn Nothing (VU.fromList [False, True]))
+                ]
+        loanRaw =
+            D.fromColumns
+                [ ("applicant_id", fromVector @Txt.Text (V.fromList ["LN-9001", "LN-9002"]))
+                , ("age", UnboxedColumn Nothing (VU.fromList [35, 52 :: Int]))
+                , ("years_employed", UnboxedColumn Nothing (VU.fromList [8, 20 :: Int]))
+                ,
+                    ( "annual_income"
+                    , UnboxedColumn Nothing (VU.fromList [96000.0, 120000.0 :: Double])
+                    )
+                , ("monthly_debt", UnboxedColumn Nothing (VU.fromList [1500.0, 2200.0 :: Double]))
+                ,
+                    ( "loan_amount"
+                    , UnboxedColumn Nothing (VU.fromList [250000.0, 320000.0 :: Double])
+                    )
+                ]
+        clinOk = case freeze @ClinicalTrial clinRaw of
+            Right df -> isRight (validate @RenalAdjustedCohort (adjustClinicalWithLhUdfs df))
+            Left _ -> False
+        catOk = case freeze @Catalog catRaw of
+            Right df -> isRight (validate @PricedCatalog (applyClampedPromoPricing df))
+            Left _ -> False
+        loanOk = case freeze @LoanApplications loanRaw of
+            Right df -> isRight (validate @ScoredPrimeLoans (scorePrimeLoansWithLhUdf df))
+            Left _ -> False
+    pure (parserOk && clinOk && catOk && loanOk)
+  where
+    lrsPredCheck c = do
+        let env =
+                M.fromList
+                    [ ("f", (SReal, "f_0"))
+                    , ("x", (SReal, "x_0"))
+                    , ("v", (SReal, "res_0"))
+                    , ("_res", (SReal, "res_0"))
+                    ]
+        p <- case lhcRet c of r -> lrsPred r
+        lhExprToSmt env p
+
 -- Test runner
 
 runProp :: (Testable p) => String -> Int -> p -> IO Bool
@@ -876,6 +1038,9 @@ main = do
             , runIO
                 "replay: Z3 counterexample reproduces real runtime violation"
                 testCounterexampleReplay
+            , runIO
+                "hybrid Option 1: LiquidHaskell UDF contracts + Z3 fast path end-to-end"
+                testHybridLhUdfsEndToEnd
             , runProp "fuzz: parseSchemaBlock totality" 200 prop_fuzz_schema_parser
             , runProp "fuzz: compilePredToTH totality" 200 prop_fuzz_pred_parser
             , runProp

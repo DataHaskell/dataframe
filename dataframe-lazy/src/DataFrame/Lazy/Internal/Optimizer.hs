@@ -139,7 +139,7 @@ someExprCols (E.SomeExpr expr) = E.getColumns expr
 
 -- | Drop @Derive@ nodes whose output column is never consumed downstream.
 eliminateDeadColumns :: LogicalPlan -> LogicalPlan
-eliminateDeadColumns plan = go (referencedCols plan) plan
+eliminateDeadColumns = go Nothing
   where
     go needed (Derive name expr child) =
         case needed of

@@ -20,6 +20,12 @@ import qualified DataFrame.Typed.Expr.Extra as TE
 import qualified DataFrame.Typed.Operations as T
 import DataFrame.Typed.Types (TypedDataFrame)
 import DataFrame.Verify
+import VerifiedUDFs (
+    clampBetween,
+    isRenalCohortEligible,
+    renalDoseFactor,
+    underwritingScore,
+ )
 
 -- * Example 1: Clinical Trial Eligibility & Renal-Adjusted Dosing
 
@@ -167,6 +173,86 @@ underwritePrime df =
         & T.derive @"dti_ratio" ((T.col @"monthly_debt" * 12.0) / T.col @"annual_income")
         & T.derive @"lti_ratio" (T.col @"loan_amount" / T.col @"annual_income")
 
+-- * Example 4: Hybrid Liquid Haskell UDFs + Z3 Fast Path (Clinical Renal ADT)
+
+[schema|
+RenalAdjustedCohort where
+  patient_id   : Text   where length patient_id >= 4 && length patient_id <= 20
+  age          : Int    where 21 <= age && age <= 90
+  weight_kg    : Double where 30.0 <= weight_kg && weight_kg <= 250.0
+  creatinine   : Double where creatinine >= 0.5
+  dose_mg      : Double where dose_mg > 0.0
+  max_dose_mg  : Double where max_dose_mg > 0.0 && max_dose_mg <= 1000.0
+  renal_factor : Double where 0.25 <= renal_factor && renal_factor <= 1.0
+  years_adult  : Int    where years_adult >= 3
+
+  where
+    dose_mg <= max_dose_mg
+|]
+
+-- | Uses LiquidHaskell-verified UDFs inside a Z3-verified DataFrame pipeline.
+adjustClinicalWithLhUdfs ::
+    TypedDataFrame ClinicalTrial -> TypedDataFrame RenalAdjustedCohort
+adjustClinicalWithLhUdfs df =
+    let factor = T.lift2 renalDoseFactor (T.col @"age") (T.col @"creatinine")
+     in df
+            -- Filter calls LH-verified Bool UDF: b <=> (age >= 21 && cr >= 0.5)
+            & T.filter (T.lift2 isRenalCohortEligible (T.col @"age") (T.col @"creatinine"))
+            -- Z3 discharges preconditions and imports 0.25 <= factor <= 1.0
+            & T.derive @"renal_factor" factor
+            -- Z3 fast path proves 0 < dose_mg * renal_factor <= max_dose_mg
+            & T.replaceColumn @"dose_mg" (T.col @"dose_mg" * T.col @"renal_factor")
+            & T.derive @"years_adult" (T.col @"age" - 18)
+
+-- * Example 5: Hybrid Dependent Clamping & Recursive Credit Scoring UDFs
+
+-- | Partially applies 3-arg LH UDF @clampBetween 0.0 0.12@ via 'T.lift'.
+applyClampedPromoPricing ::
+    TypedDataFrame Catalog -> TypedDataFrame PricedCatalog
+applyClampedPromoPricing df =
+    let safeDiscount = T.lift (clampBetween 0.0 0.12) (T.col @"discount_pct")
+        netPrice = T.col @"list_price" * (1.0 - safeDiscount)
+     in df
+            & T.derive @"net_price" netPrice
+            & T.derive @"margin_pct"
+                ((T.col @"net_price" - T.col @"unit_cost") / T.col @"unit_cost")
+
+[schema|
+ScoredPrimeLoans where
+  applicant_id   : Text   where length applicant_id >= 5 && length applicant_id <= 16
+  age            : Int    where 21 <= age && age <= 85
+  years_employed : Int    where years_employed >= 2
+  annual_income  : Double where annual_income >= 36000.0
+  monthly_debt   : Double where monthly_debt >= 0.0
+  loan_amount    : Double where loan_amount > 0.0
+  monthly_income : Double where monthly_income >= 3000.0
+  dti_ratio      : Double where 0.0 <= dti_ratio && dti_ratio <= 0.43
+  credit_score   : Int    where 600 <= credit_score && credit_score <= 850
+
+  where
+    years_employed <= age - 14
+|]
+
+-- | Z3 discharges @underwritingScore@ preconditions from schema invariants.
+scorePrimeLoansWithLhUdf ::
+    TypedDataFrame LoanApplications -> TypedDataFrame ScoredPrimeLoans
+scorePrimeLoansWithLhUdf df =
+    df
+        & T.filter
+            ( T.col @"age"
+                .>=. 21
+                .&&. T.col @"years_employed"
+                .>=. 2
+                .&&. T.col @"annual_income"
+                .>=. 36000.0
+                .&&. (T.col @"monthly_debt" * 12.0)
+                .<=. (T.col @"annual_income" * 0.43)
+            )
+        & T.derive @"monthly_income" (T.col @"annual_income" / 12.0)
+        & T.derive @"dti_ratio" ((T.col @"monthly_debt" * 12.0) / T.col @"annual_income")
+        & T.derive @"credit_score"
+            (T.lift2 underwritingScore (T.col @"dti_ratio") (T.col @"years_employed"))
+
 -- * Runner
 
 main :: IO ()
@@ -194,3 +280,17 @@ main = do
     case freeze @LoanApplications rawLoan of
         Left err -> TIO.putStrLn (renderVerifyError err)
         Right df -> print (underwritePrime df)
+
+    putStrLn
+        "\n=== 4. Hybrid Liquid Haskell ADT UDFs + Z3 (Clinical Renal Dosing) ==="
+    case freeze @ClinicalTrial rawClin of
+        Left err -> TIO.putStrLn (renderVerifyError err)
+        Right df -> print (adjustClinicalWithLhUdfs df)
+
+    putStrLn "\n=== 5. Hybrid Dependent Clamping & Recursive LH Credit Scoring ==="
+    case freeze @Catalog rawCat of
+        Left err -> TIO.putStrLn (renderVerifyError err)
+        Right df -> print (applyClampedPromoPricing df)
+    case freeze @LoanApplications rawLoan of
+        Left err -> TIO.putStrLn (renderVerifyError err)
+        Right df -> print (scorePrimeLoansWithLhUdf df)

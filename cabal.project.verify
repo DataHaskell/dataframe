@@ -1,4 +1,4 @@
--- Build and run the Z3 verification plugin prototype:
+-- Build and run the Z3 + Liquid Haskell hybrid verification prototype:
 --
 --   cabal run --project-file=cabal.project.verify verify-examples
 --
@@ -6,9 +6,17 @@
 --
 --   cabal build --project-file=cabal.project.verify -f broken dataframe-verify:lib:broken-examples
 
+with-compiler: ghc-9.12.2
+constraints: network == 3.2.16.0
+
 packages:
     dataframe-core
     dataframe-parsing
     dataframe-operations
     dataframe-csv
+    dataframe-parquet
+    dataframe-lazy
     dataframe-verify
+
+package dataframe-verify
+    tests: True

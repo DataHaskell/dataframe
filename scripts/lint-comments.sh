@@ -76,14 +76,14 @@ check() {
       next
     }
     # Block comment opens on this line (ignore ones that also close on it).
-    /\{-/ {
+    code ~ /\{-/ {
       flush()
-      line = $0
+      line = code
       n = gsub(/\{-/, "&", line); m = gsub(/-\}/, "&", line)
       if (n > m) {
         depth = n - m; bstart = FNR; bfirst = $0
-        bhaddock = ($0 ~ /\{-[ \t]*[|^$*]/); pragma = ($0 ~ /\{-#/)
-      } else if ($0 !~ /\{-#/) {
+        bhaddock = (code ~ /\{-[ \t]*[|^$*]/); pragma = (code ~ /\{-[#@]/)
+      } else if (code !~ /\{-[#@]/) {
         report(FNR, FNR, "Block comment", \
           "{- -} block comment; only one-line -- comments are allowed", \
           $0, "rewrite it as a -- comment (on its own line, or at the end of the line)")
