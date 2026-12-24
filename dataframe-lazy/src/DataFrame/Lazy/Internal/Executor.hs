@@ -1,7 +1,9 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE ExplicitNamespaces #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -20,10 +22,21 @@ import Control.Concurrent (forkFinally, forkIO, getNumCapabilities)
 import Control.Concurrent.Async (mapConcurrently)
 import Control.Concurrent.STM (atomically)
 import Control.Concurrent.STM.TBQueue (newTBQueueIO, readTBQueue, writeTBQueue)
-import Control.Exception (evaluate, finally, throwIO)
-import Control.Monad (filterM, forM, forM_, unless, when)
+import Control.Exception (
+    IOException,
+    SomeException,
+    bracketOnError,
+    evaluate,
+    finally,
+    throw,
+    throwIO,
+    try,
+ )
+import Control.Monad (filterM, forM, forM_, unless, void, when)
+import Control.Monad.ST (runST)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as C8
+import qualified Data.ByteString.Internal as BSI
 import qualified Data.ByteString.Unsafe as BSU
 import Data.IORef
 import qualified Data.List as L
@@ -31,19 +44,31 @@ import qualified Data.Map as M
 import qualified Data.Maybe
 import qualified Data.Set as S
 import qualified Data.Text as T
+import qualified Data.Text.Array as TA
 import Data.Type.Equality (TestEquality (testEquality), type (:~:) (Refl))
 import qualified Data.Vector.Unboxed as VU
+import qualified Data.Vector.Unboxed.Mutable as VUM
 import Data.Word (Word8)
 import DataFrame.IO.CSV (
     CsvBytesReader,
     CsvReader,
     ReadOptions (..),
+    mkSeparator,
     schemaReadOptions,
+    sortColumnSelectionOn,
+    withHeaderNames,
+    withSeparator,
  )
 import qualified DataFrame.IO.Parquet as Parquet
 import DataFrame.IO.Parquet.Thrift (unField)
 import qualified DataFrame.IO.Parquet.Thrift as Thrift
 import qualified DataFrame.Internal.Column as C
+import DataFrame.Internal.Column.Merge (TextChunk (..), packedFromTextChunk)
+import DataFrame.Internal.Data.PackedText (
+    packedLength,
+    packedRowOffsets,
+    packedSlice,
+ )
 import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Internal.Expression as E
 import qualified DataFrame.Lazy.IO.Binary as Bin
@@ -53,6 +78,7 @@ import DataFrame.Lazy.Internal.LogicalPlan (
     DataSource (..),
  )
 import DataFrame.Lazy.Internal.PhysicalPlan
+import qualified DataFrame.Lazy.Internal.StreamingAgg as StreamingAgg
 import qualified DataFrame.Operations.Aggregation as Agg
 import qualified DataFrame.Operations.Core as Core
 import qualified DataFrame.Operations.Join as Join
@@ -63,25 +89,56 @@ import DataFrame.Schema (elements)
 import System.Directory (doesDirectoryExist, removeFile)
 import System.FilePath ((</>))
 import System.FilePath.Glob (glob)
-import System.IO (IOMode (ReadMode), withFile)
+import System.IO (
+    BufferMode (BlockBuffering),
+    IOMode (ReadMode),
+    hFileSize,
+    hSetBuffering,
+    withFile,
+ )
 import System.IO.Temp (emptySystemTempFile)
 import Type.Reflection (typeRep)
+#if !defined(mingw32_HOST_OS)
+import Foreign.C.String (CString, withCString)
+import Foreign.C.Types (CInt (..), CSize (..))
+import Foreign.Concurrent (newForeignPtr)
+import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrBytes, withForeignPtr)
+import Foreign.Ptr (Ptr, nullPtr, plusPtr)
+import System.Posix.Types (COff (..), CSsize (..))
 
--- | A pull-based stream whose action yields the next batch or 'Nothing'.
-newtype Stream = Stream {pullBatch :: IO (Maybe D.DataFrame)}
+foreign import ccall safe "fcntl.h open"
+    c_open :: CString -> CInt -> IO CInt
+
+foreign import ccall safe "unistd.h close"
+    c_close :: CInt -> IO CInt
+
+foreign import ccall safe "unistd.h pread"
+    c_pread :: CInt -> Ptr Word8 -> CSize -> COff -> IO CSsize
+#endif
+
+-- | Coalgebraic pull stream yielding batches in @IO@ until exhaustion.
+newtype StreamF a = Stream {pullBatch :: IO (Maybe a)}
+
+type Stream = StreamF D.DataFrame
+
+instance Functor StreamF where
+    fmap f (Stream pull) = Stream (fmap (fmap f) pull)
 
 -- | Wrap a computed 'DataFrame' as a single-batch stream.
 materialized :: D.DataFrame -> IO Stream
-materialized df = do
-    ref <- newIORef (Just df)
+materialized df = singleBatchStream (Just df)
+
+singleBatchStream :: Maybe D.DataFrame -> IO Stream
+singleBatchStream initial = do
+    ref <- newIORef initial
     return . Stream $ do
         mb <- readIORef ref
         writeIORef ref Nothing
         return mb
 
--- | Apply a function to every batch of a stream.
+-- | Apply a morphism to every batch of a stream.
 mapStream :: (D.DataFrame -> D.DataFrame) -> Stream -> Stream
-mapStream f s = Stream (fmap f <$> pullBatch s)
+mapStream = fmap
 
 -- | Drain a stream and concatenate its batches into one DataFrame.
 collectStream :: Stream -> IO D.DataFrame
@@ -128,6 +185,27 @@ isBounded (PhysicalBarrier2 _ _ l r) = isBounded l && isBounded r
 isBounded (PhysicalHashJoin _ _ l r) = isBounded l && isBounded r
 isBounded (PhysicalSortMergeJoin _ _ l r) = isBounded l && isBounded r
 
+-- | True when a plan streams Parquet row groups.
+hasStreamingParquet :: PhysicalPlan -> Bool
+hasStreamingParquet (PhysicalScan (ParquetSourceStreaming{}) _) = True
+hasStreamingParquet (PhysicalScan _ _) = False
+hasStreamingParquet (PhysicalProject _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalFilter _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalDerive _ _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalLimit _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalSort _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalTopK _ _ _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalHashAggregate _ _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalSpill c _) = hasStreamingParquet c
+hasStreamingParquet (PhysicalSourceDF _ _) = False
+hasStreamingParquet (PhysicalRename _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalOffset _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalMapBatch _ _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalBarrier _ _ c) = hasStreamingParquet c
+hasStreamingParquet (PhysicalBarrier2 _ _ l r) = hasStreamingParquet l || hasStreamingParquet r
+hasStreamingParquet (PhysicalHashJoin _ _ l r) = hasStreamingParquet l || hasStreamingParquet r
+hasStreamingParquet (PhysicalSortMergeJoin _ _ l r) = hasStreamingParquet l || hasStreamingParquet r
+
 -- | Execute a physical plan into a single complete 'DataFrame'.
 execute :: PhysicalPlan -> IO D.DataFrame
 execute plan = buildStream plan >>= collectStream
@@ -164,31 +242,16 @@ buildStream (PhysicalSpill child path) = do
     Bin.spillToDisk path df
     df' <- Bin.readSpilled path
     materialized df'
-buildStream (PhysicalFilter p child) = do
-    childStream <- buildStream child
-    return . Stream $
-        ( do
-            mb <- pullBatch childStream
-            return $ fmap (Sub.filter p) mb
-        )
-buildStream (PhysicalProject cols child) = do
-    childStream <- buildStream child
-    return . Stream $
-        ( do
-            mb <- pullBatch childStream
-            return $ fmap (Sub.select cols) mb
-        )
-buildStream (PhysicalDerive name uexpr child) = do
-    childStream <- buildStream child
-    return . Stream $
-        ( do
-            mb <- pullBatch childStream
-            return $ fmap (Trans.deriveMany [(name, uexpr)]) mb
-        )
+buildStream (PhysicalFilter p child) =
+    fmap (Sub.filter p) <$> buildStream child
+buildStream (PhysicalProject cols child) =
+    fmap (Sub.select cols) <$> buildStream child
+buildStream (PhysicalDerive name uexpr child) =
+    fmap (Trans.deriveMany [(name, uexpr)]) <$> buildStream child
 buildStream (PhysicalRename pairs child) =
-    mapStream (Core.renameMany pairs) <$> buildStream child
+    fmap (Core.renameMany pairs) <$> buildStream child
 buildStream (PhysicalMapBatch _ (BatchFn f) child) =
-    mapStream f <$> buildStream child
+    fmap f <$> buildStream child
 buildStream (PhysicalBarrier _ (BatchFn f) child) =
     execute child >>= materialized . f
 buildStream (PhysicalBarrier2 _ (BatchFn2 f) l r) = do
@@ -280,31 +343,32 @@ buildStream (PhysicalHashAggregate keys aggs child)
         materialized result
 buildStream (PhysicalHashAggregate keys aggs child) = do
     childStream <- buildStream child
-    if all (isStreamableAgg . snd) aggs
-        then do
-            let (partialAggs, mergeAggs, finalizer) = buildAggPlan aggs
-            nCaps <- getNumCapabilities
-            let workers = max 1 nCaps
-            partials <-
-                mapConcurrently
-                    (\_ -> workerLoop childStream keys partialAggs mergeAggs)
-                    [1 .. workers]
-            mFinal <-
-                let nonEmpty = Data.Maybe.catMaybes partials
-                 in case nonEmpty of
-                        [] -> return Nothing
-                        [single] -> return (Just (finalizer single))
-                        (a : rest) -> do
-                            !merged <- mergePartials keys mergeAggs a rest
-                            return (Just (finalizer merged))
-            ref <- newIORef mFinal
-            return . Stream $ do
-                mb <- readIORef ref
-                writeIORef ref Nothing
-                return mb
-        else do
-            df <- collectStream childStream
-            materialized (Agg.aggregate aggs (Agg.groupBy keys df))
+    nCaps <- getNumCapabilities
+    let workers =
+            if hasStreamingParquet child
+                then 1
+                else max 1 nCaps
+    case StreamingAgg.planStreamingAgg keys aggs of
+        Just splan -> do
+            mFinal <- StreamingAgg.runStreamingAgg workers (pullBatch childStream) splan
+            singleBatchStream mFinal
+        Nothing ->
+            if all (isStreamableAgg . snd) aggs
+                then do
+                    let (partialAggs, mergeAggs, finalizer) = buildAggPlan aggs
+                    partials <-
+                        mapConcurrently
+                            (\_ -> workerLoop childStream keys partialAggs mergeAggs)
+                            [1 .. workers]
+                    mFinal <-
+                        case Data.Maybe.catMaybes partials of
+                            [] -> return Nothing
+                            [single] -> return (Just (finalizer single))
+                            (a : rest) -> Just . finalizer <$> mergePartials keys mergeAggs a rest
+                    singleBatchStream mFinal
+                else do
+                    df <- collectStream childStream
+                    materialized (Agg.aggregate aggs (Agg.groupBy keys df))
 buildStream (PhysicalSourceDF bs df) = do
     let total = Core.nRows df
     posRef <- newIORef (0 :: Int)
@@ -366,6 +430,44 @@ buildStream (PhysicalSortMergeJoin jt keyPairs leftPlan rightPlan) = do
     rightDf <- execute rightPlan
     materialized (performJoin jt keyPairs leftDf rightDf)
 
+-- | Compact any selection-backed 'PackedText' columns.
+compactAggregateDF :: D.DataFrame -> D.DataFrame
+compactAggregateDF df =
+    D.fromColumns
+        [ (name, compactCol (D.unsafeGetColumn name df))
+        | name <- D.columnNames df
+        ]
+  where
+    compactCol (C.MergedColumn a b) = compactCol (C.materializeMerged (C.MergedColumn a b))
+    compactCol col@(C.PackedText bm p) = case packedRowOffsets p of
+        Just _ -> col
+        Nothing ->
+            let !chunk = runST $ do
+                    let !n = packedLength p
+                        sumBytes !i !tot
+                            | i >= n = tot
+                            | otherwise =
+                                let (_, _, !l) = packedSlice p i
+                                 in sumBytes (i + 1) (tot + l)
+                        !totalBytes = sumBytes 0 0
+                    arr <- TA.new (max 1 totalBytes)
+                    offs <- VUM.unsafeNew (n + 1)
+                    VUM.unsafeWrite offs 0 0
+                    let fill !pos !i
+                            | i >= n = pure ()
+                            | otherwise = do
+                                let (src, !o, !l) = packedSlice p i
+                                    !endP = pos + l
+                                when (l > 0) $ TA.copyI l arr pos src o
+                                VUM.unsafeWrite offs (i + 1) endP
+                                fill endP (i + 1)
+                    fill 0 0
+                    fArr <- TA.unsafeFreeze arr
+                    fOffs <- VU.unsafeFreeze offs
+                    pure (TextChunk fArr totalBytes fOffs bm)
+             in packedFromTextChunk chunk
+    compactCol col = col
+
 -- | One worker's loop: pull shared batches into a per-worker accumulator.
 workerLoop ::
     Stream ->
@@ -381,13 +483,13 @@ workerLoop childStream keys partialAggs mergeAggs = loop Nothing
             Nothing -> return acc
             Just batch -> do
                 !partial <-
-                    evaluate . D.forceDataFrame $
+                    evaluate . D.forceDataFrame . compactAggregateDF $
                         Agg.aggregate partialAggs (Agg.groupBy keys batch)
                 !next <- case acc of
                     Nothing -> return (Just partial)
                     Just a -> do
                         !merged <-
-                            evaluate . D.forceDataFrame $
+                            evaluate . D.forceDataFrame . compactAggregateDF $
                                 Agg.aggregate mergeAggs (Agg.groupBy keys (a <> partial))
                         return (Just merged)
                 loop next
@@ -525,6 +627,10 @@ buildAggPlan aggs = foldl combine ([], [], id) (map processAgg aggs)
                         ]
                     , id
                     )
+                | Just E.AMean <- E.builtinOf n
+                , Just Refl <- testEquality (typeRep @a) (typeRep @Double)
+                , Just Refl <- testEquality (typeRep @b) (typeRep @Double) ->
+                    decomposeMeanAgg name inner
                 | otherwise ->
                     let partialExpr =
                             E.SomeExpr
@@ -551,6 +657,41 @@ buildAggPlan aggs = foldl combine ([], [], id) (map processAgg aggs)
                         , finalize
                         )
         _ -> ([(name, ue)], [(name, ue)], id)
+
+-- | Factor @AMean@ into colimit-preserving @(ASum, ACount)@ + quotient readout.
+decomposeMeanAgg ::
+    T.Text ->
+    E.Expr Double ->
+    ([(T.Text, E.SomeExpr)], [(T.Text, E.SomeExpr)], D.DataFrame -> D.DataFrame)
+decomposeMeanAgg name inner =
+    ( [(sumName, partialSum), (cntName, partialCnt)]
+    , [(sumName, mergeSum), (cntName, mergeCnt)]
+    , finalize
+    )
+  where
+    sumName = "__mean_sum_" <> name
+    cntName = "__mean_cnt_" <> name
+    partialSum =
+        E.SomeExpr (E.Agg (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) inner)
+    partialCnt =
+        E.SomeExpr
+            (E.Agg (E.MergeAgg (E.Builtin E.ACount) (0 :: Int) (\c _ -> c + 1) (+) id) inner)
+    mergeSum =
+        E.SomeExpr
+            (E.Agg (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) (E.Col @Double sumName))
+    mergeCnt =
+        E.SomeExpr
+            (E.Agg (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) (E.Col @Int cntName))
+    finalize df =
+        case (D.unsafeGetColumn sumName df, D.unsafeGetColumn cntName df) of
+            ( C.UnboxedColumn Nothing (sv :: VU.Vector sd)
+                , C.UnboxedColumn Nothing (cv :: VU.Vector sc)
+                )
+                    | Just Refl <- testEquality (typeRep @sd) (typeRep @Double)
+                    , Just Refl <- testEquality (typeRep @sc) (typeRep @Int) ->
+                        let mv = VU.zipWith (\s c -> if c == 0 then 0 / 0 else s / fromIntegral c) sv cv
+                         in Sub.exclude [sumName, cntName] (D.insertColumn name (C.fromUnboxedVector mv) df)
+            _ -> error "decomposeMeanAgg: unexpected accumulator column type"
 
 -- | Scan a Parquet file, directory or glob; each file becomes one batch.
 executeParquetScan :: FilePath -> ScanConfig -> IO Stream
@@ -656,37 +797,49 @@ executeParquetScanWithMeta path metadata widen cfg = do
 executeParquetScanStreaming ::
     FilePath -> Maybe Parquet.FileMetadata -> Bool -> ScanConfig -> IO Stream
 executeParquetScanStreaming path mMeta widen cfg = do
-    metadata <- maybe (Parquet.readMetadataFromPath path) pure mMeta
-    let names = Parquet.getColumnNames (drop 1 (unField (Thrift.schema metadata)))
-        rgRows =
-            map
-                (fromIntegral . unField . Thrift.rg_num_rows)
-                (unField (Thrift.row_groups metadata))
-        rgStarts = scanl (+) 0 rgRows
-        ranges = zip rgStarts (zipWith (+) rgStarts rgRows)
-        baseOpts =
-            Parquet.defaultParquetReadOptions
-                { Parquet.selectedColumns =
-                    Just (fileOrder names (M.keys (elements (scanSchema cfg))))
-                , Parquet.predicate = scanPushdownPredicate cfg
-                , Parquet.widenIntegers = widen
-                , Parquet.parallel = False
-                }
-    rangesRef <- newIORef ranges
+    files <- case mMeta of
+        Just _ -> pure [path]
+        Nothing -> do
+            isDir <- doesDirectoryExist path
+            let pat = if isDir then path </> "*.parquet" else path
+            matches <- glob pat
+            fs <- filterM (fmap not . doesDirectoryExist) matches
+            when (null fs) $
+                error ("executeParquetScanStreaming: no parquet files found for " ++ path)
+            pure (L.sort fs)
+    workItems <- fmap concat $ forM files $ \f -> do
+        metadata <- maybe (Parquet.readMetadataFromPath f) pure mMeta
+        let names = Parquet.getColumnNames (drop 1 (unField (Thrift.schema metadata)))
+            rgRows =
+                map
+                    (fromIntegral . unField . Thrift.rg_num_rows)
+                    (unField (Thrift.row_groups metadata))
+            rgStarts = scanl (+) 0 rgRows
+            ranges = zip rgStarts (zipWith (+) rgStarts rgRows)
+            baseOpts =
+                Parquet.defaultParquetReadOptions
+                    { Parquet.selectedColumns =
+                        Just (fileOrder names (M.keys (elements (scanSchema cfg))))
+                    , Parquet.predicate = scanPushdownPredicate cfg
+                    , Parquet.widenIntegers = widen
+                    , Parquet.parallel = True
+                    }
+        pure [(f, metadata, baseOpts, rng) | rng <- ranges]
+    rangesRef <- newIORef workItems
     return . Stream $
         let nextBatch = do
-                mRange <- atomicModifyIORef' rangesRef $ \case
+                mItem <- atomicModifyIORef' rangesRef $ \case
                     [] -> ([], Nothing)
                     (r : rs) -> (rs, Just r)
-                case mRange of
+                case mItem of
                     Nothing -> return Nothing
-                    Just rng -> do
+                    Just (f, metadata, baseOpts, rng) -> do
                         df <-
                             Parquet.readParquetWithMetadata
                                 Nothing
                                 metadata
                                 baseOpts{Parquet.rowRange = Just rng}
-                                path
+                                f
                         if Core.nRows df == 0
                             then nextBatch
                             else return (Just df)
@@ -695,7 +848,9 @@ executeParquetScanStreaming path mMeta widen cfg = do
 -- | Read options for a CSV scan: schema gives types, source the separator.
 scanReadOptions :: Char -> ScanConfig -> ReadOptions
 scanReadOptions sep cfg =
-    (schemaReadOptions (scanSchema cfg)){columnSeparator = sep}
+    case mkSeparator sep of
+        Left err -> throw err
+        Right validSep -> withSeparator validSep (schemaReadOptions (scanSchema cfg))
 
 -- | Parallel CSV scan splitting the file at newlines into slices.
 executeCsvScan :: FilePath -> Char -> CsvReader -> ScanConfig -> IO Stream
@@ -738,18 +893,30 @@ headerNames sep =
 
 -- | Read the selected columns in file order, like eager reads do.
 inFileOrder :: [T.Text] -> ReadOptions -> ReadOptions
-inFileOrder names opts = opts{readColumns = fileOrder names <$> readColumns opts}
+inFileOrder names opts =
+    opts
+        { readColumns =
+            sortColumnSelectionOn (fileOrderPosition names) <$> readColumns opts
+        }
 
 -- | Order requested names as they appear in a file (matching by leaf name).
 fileOrder :: [T.Text] -> [T.Text] -> [T.Text]
-fileOrder names = L.sortOn position
+fileOrder names = L.sortOn (fileOrderPosition names)
+
+-- | Position of a requested name in the file header (matching by leaf name).
+fileOrderPosition :: [T.Text] -> T.Text -> Int
+fileOrderPosition names r =
+    Data.Maybe.fromMaybe
+        (length names)
+        (L.findIndex (\n -> n == r || leaf n == r) names)
   where
     leaf = T.takeWhileEnd (/= '.')
-    -- Unknown names trail, so the reader still reports them as missing.
-    position r =
-        Data.Maybe.fromMaybe
-            (length names)
-            (L.findIndex (\n -> n == r || leaf n == r) names)
+
+applyScanPredicate :: ScanConfig -> D.DataFrame -> D.DataFrame
+applyScanPredicate cfg df = maybe df (`Sub.filter` df) (scanPushdownPredicate cfg)
+
+stripUtf8Bom :: BS.ByteString -> BS.ByteString
+stripUtf8Bom bytes = Data.Maybe.fromMaybe bytes (BS.stripPrefix "\xEF\xBB\xBF" bytes)
 
 executeCsvScanStreaming ::
     FilePath -> Char -> CsvReader -> ScanConfig -> IO Stream
@@ -758,8 +925,246 @@ executeCsvScanStreaming path sep reader =
 
 executeCsvScanStreamingBytes ::
     FilePath -> Char -> CsvBytesReader -> ScanConfig -> IO Stream
-executeCsvScanStreamingBytes path sep reader =
-    executeCsvScanStreamingWith path sep (Right reader)
+executeCsvScanStreamingBytes path sep reader cfg = do
+    useFast <- canStreamWithPread path
+    if useFast
+        then executeCsvScanStreamingBytesFast path sep reader cfg
+        else executeCsvScanStreamingBytesQueued path sep reader cfg
+
+canStreamWithPread :: FilePath -> IO Bool
+canStreamWithPread path = do
+    eSize <- try @IOException (withFile path ReadMode hFileSize)
+    case eSize of
+        Right totalLen | totalLen > 68 * 1024 * 1024 -> do
+            withFile path ReadMode $ \h -> do
+                _ <- C8.hGetLine h
+                not . hasQuotedNewline <$> BS.hGet h (64 * 1024)
+        _ -> return False
+
+hasQuotedNewline :: BS.ByteString -> Bool
+hasQuotedNewline bs = go 0 False
+  where
+    !len = BS.length bs
+    go !i !inQ
+        | i >= len = False
+        | otherwise =
+            let !c = BSU.unsafeIndex bs i
+             in if c == 0x22
+                    then go (i + 1) (not inQ)
+                    else (c == 0x0A && inQ) || go (i + 1) inQ
+
+#if defined(mingw32_HOST_OS)
+executeCsvScanStreamingBytesFast ::
+    FilePath -> Char -> CsvBytesReader -> ScanConfig -> IO Stream
+executeCsvScanStreamingBytesFast = executeCsvScanStreamingBytesQueued
+#else
+-- | Lock-free pool of reusable pinned buffers to avoid per-morsel page faults.
+data BufferPool = BufferPool
+    { bpCap :: !Int
+    , bpFree :: !(IORef [ForeignPtr Word8])
+    }
+
+newBufferPool :: Int -> IO BufferPool
+newBufferPool cap = BufferPool cap <$> newIORef []
+
+withPooledBuffer :: BufferPool -> (ForeignPtr Word8 -> IO a) -> IO a
+withPooledBuffer pool action = do
+    buf <- acquire
+    r <- bracketOnError (return buf) release (\_ -> action buf)
+    release buf
+    return r
+  where
+    acquire = do
+        mb <- atomicModifyIORef' (bpFree pool) $ \case
+            [] -> ([], Nothing)
+            (b : bs) -> (bs, Just b)
+        maybe (mallocForeignPtrBytes (bpCap pool)) return mb
+    release b = atomicModifyIORef' (bpFree pool) (\bs -> (b : bs, ()))
+
+-- | Open file descriptor guarded by a GC finalizer for concurrent @pread@s.
+data PreadFile = PreadFile
+    { pfFd :: !CInt
+    , pfKeeper :: !(ForeignPtr Word8)
+    , pfTotalLen :: !Int
+    , pfBodyStart :: !Int
+    }
+
+openPreadFile :: FilePath -> IO (Maybe (BS.ByteString, PreadFile))
+openPreadFile path = do
+    (rawHeader, bodyStart, totalLen) <- withFile path ReadMode $ \h -> do
+        sz <- fromIntegral <$> hFileSize h
+        hdr <- C8.hGetLine h
+        return (hdr, BS.length hdr + 1, sz)
+    fd <- withCString path $ \cpath -> c_open cpath 0
+    if fd < 0
+        then return Nothing
+        else do
+            keeper <- newForeignPtr nullPtr (void (c_close fd))
+            return (Just (rawHeader, PreadFile fd keeper totalLen bodyStart))
+
+preadInto :: PreadFile -> ForeignPtr Word8 -> Int -> Int -> IO BS.ByteString
+preadInto pf bufFP want off = do
+    !nRead <-
+        withForeignPtr (pfKeeper pf) $ \_ ->
+            withForeignPtr bufFP $ \ptr ->
+                go ptr 0
+    return (BSI.fromForeignPtr bufFP 0 nRead)
+  where
+    go !ptr !got
+        | got >= want = return got
+        | otherwise = do
+            r <-
+                c_pread
+                    (pfFd pf)
+                    (ptr `plusPtr` got)
+                    (fromIntegral (want - got))
+                    (fromIntegral (off + got))
+            let !n = fromIntegral r :: Int
+            if n <= 0 then return got else go ptr (got + n)
+
+-- | Parallel @pread@ morsel stream reusing pooled 512 KiB worker buffers.
+executeCsvScanStreamingBytesFast ::
+    FilePath -> Char -> CsvBytesReader -> ScanConfig -> IO Stream
+executeCsvScanStreamingBytesFast path sep reader cfg = do
+    mOpened <- openPreadFile path
+    case mOpened of
+        Nothing -> executeCsvScanStreamingBytesQueued path sep reader cfg
+        Just (rawHeader, pf) -> do
+            let hdrNames = headerNames sep (stripUtf8Bom rawHeader)
+                opts =
+                    (withHeaderNames hdrNames (inFileOrder hdrNames (scanReadOptions sep cfg)))
+                        { compactText = False
+                        }
+                morselBytes = 512 * 1024 :: Int
+                bufCap = morselBytes + 4 * 1024
+                bodyLen = max 0 (pfTotalLen pf - pfBodyStart pf)
+                nSlices =
+                    if bodyLen <= 0
+                        then 0
+                        else (bodyLen + morselBytes - 1) `div` morselBytes
+            idxRef <- newIORef (0 :: Int)
+            pool <- newBufferPool bufCap
+            let decodeSlice slice
+                    | BS.null slice = return Nothing
+                    | otherwise = do
+                        df <- applyScanPredicate cfg <$> reader opts slice
+                        return (if Core.nRows df == 0 then Nothing else Just df)
+                nextBatch = do
+                    !k <- atomicModifyIORef' idxRef (\i -> (i + 1, i))
+                    if k >= nSlices
+                        then return Nothing
+                        else do
+                            mDf <- readPreadMorsel pf pool morselBytes k decodeSlice
+                            maybe nextBatch (return . Just) mDf
+            return (Stream nextBatch)
+
+readPreadMorsel ::
+    PreadFile ->
+    BufferPool ->
+    Int ->
+    Int ->
+    (BS.ByteString -> IO (Maybe D.DataFrame)) ->
+    IO (Maybe D.DataFrame)
+readPreadMorsel pf pool morselBytes k decode =
+    withPooledBuffer pool $ \bufFP -> do
+        let !rawLo = pfBodyStart pf + k * morselBytes
+            !want = min (bpCap pool) (pfTotalLen pf - rawLo)
+        bufBS <- preadInto pf bufFP want rawLo
+        let !nRead = BS.length bufBS
+            !loOff = sliceStartOffset k bufBS nRead
+        case sliceEndOffset pf morselBytes rawLo bufBS nRead of
+            Just hiOff
+                | hiOff > loOff -> decode (BS.take (hiOff - loOff) (BS.drop loOff bufBS))
+                | otherwise -> return Nothing
+            Nothing -> readOversizedMorsel pf morselBytes rawLo loOff (bpCap pool * 4) decode
+
+sliceStartOffset :: Int -> BS.ByteString -> Int -> Int
+sliceStartOffset 0 _ _ = 0
+sliceStartOffset _ bufBS nRead = maybe nRead (+ 1) (BS.elemIndex 0x0A bufBS)
+
+sliceEndOffset :: PreadFile -> Int -> Int -> BS.ByteString -> Int -> Maybe Int
+sliceEndOffset pf morselBytes rawLo bufBS nRead
+    | rawLo + morselBytes >= pfTotalLen pf = Just nRead
+    | otherwise = (\i -> morselBytes + i + 1) <$> BS.elemIndex 0x0A (BS.drop morselBytes bufBS)
+
+readOversizedMorsel ::
+    PreadFile ->
+    Int ->
+    Int ->
+    Int ->
+    Int ->
+    (BS.ByteString -> IO (Maybe D.DataFrame)) ->
+    IO (Maybe D.DataFrame)
+readOversizedMorsel pf morselBytes rawLo loOff cap decode = do
+    let !want = min cap (pfTotalLen pf - rawLo)
+    bigFP <- mallocForeignPtrBytes want
+    bigBS <- preadInto pf bigFP want rawLo
+    let !nR = BS.length bigBS
+    if rawLo + nR >= pfTotalLen pf
+        then decode (BS.drop loOff bigBS)
+        else case BS.elemIndex 0x0A (BS.drop morselBytes bigBS) of
+            Just i ->
+                let !hi = morselBytes + i + 1
+                 in decode (BS.take (hi - loOff) (BS.drop loOff bigBS))
+            Nothing -> readOversizedMorsel pf morselBytes rawLo loOff (cap * 2) decode
+#endif
+
+-- | Sequential producer queue for small or multi-line quoted CSV streams.
+executeCsvScanStreamingBytesQueued ::
+    FilePath -> Char -> CsvBytesReader -> ScanConfig -> IO Stream
+executeCsvScanStreamingBytesQueued path sep reader cfg = do
+    nCaps <- getNumCapabilities
+    let schemaOpts = scanReadOptions sep cfg
+        morselBytes = 4 * 1024 * 1024 :: Int
+        queueDepth = fromIntegral (max 16 (3 * nCaps))
+    queue <- newTBQueueIO queueDepth
+    optsRef <- newIORef schemaOpts
+    _ <-
+        forkFinally
+            ( withFile path ReadMode $ \h -> do
+                hSetBuffering h (BlockBuffering (Just (8 * 1024 * 1024)))
+                rawHeader <- C8.hGetLine h
+                let header = stripUtf8Bom rawHeader
+                    headerPrefix = header <> BS.singleton nl
+                    hdrNames = headerNames sep header
+                    opts = (inFileOrder hdrNames schemaOpts){compactText = False}
+                writeIORef optsRef opts
+                let emit slice =
+                        unless (BS.null slice) $ do
+                            let !morsel = headerPrefix <> slice
+                            atomically (writeTBQueue queue (Right (Just morsel)))
+                    stripTrailingNl b
+                        | not (BS.null b) && BSU.unsafeLast b == nl = BS.init b
+                        | otherwise = b
+                    loop !leftover = do
+                        chunk <- BS.hGet h morselBytes
+                        if BS.null chunk
+                            then emit (stripTrailingNl leftover)
+                            else do
+                                let buf = if BS.null leftover then chunk else leftover <> chunk
+                                case lastCompleteRecordNewline buf of
+                                    Nothing -> loop buf
+                                    Just i -> emit (BS.take i buf) >> loop (BS.drop (i + 1) buf)
+                loop BS.empty
+            )
+            ( atomically
+                . writeTBQueue queue
+                . either (\(err :: SomeException) -> Left err) (const (Right Nothing))
+            )
+    let nextBatch = do
+            item <- atomically (readTBQueue queue)
+            case item of
+                Left err -> throwIO err
+                Right Nothing ->
+                    atomically (writeTBQueue queue (Right Nothing)) >> return Nothing
+                Right (Just morsel) -> do
+                    opts <- readIORef optsRef
+                    df <- applyScanPredicate cfg <$> reader opts morsel
+                    if Core.nRows df == 0 then nextBatch else return (Just df)
+    return (Stream nextBatch)
+  where
+    nl :: Word8
+    nl = 0x0A
 
 executeCsvScanStreamingWith ::
     FilePath ->
@@ -777,13 +1182,15 @@ executeCsvScanStreamingWith path sep reader cfg = do
             ( withFile path ReadMode $ \h -> do
                 rawHeader <- C8.hGetLine h
                 let header = stripUtf8Bom rawHeader
-                    opts = inFileOrder (headerNames sep header) schemaOpts
+                    hdrNames = headerNames sep header
+                    opts = inFileOrder hdrNames schemaOpts
+                    bytesOpts = (withHeaderNames hdrNames opts){compactText = False}
                 let feed bytes =
                         unless (BS.null bytes) $ do
-                            let window = header <> BS.singleton nl <> bytes
                             parsed <- case reader of
-                                Right bytesReader -> bytesReader opts window
+                                Right bytesReader -> bytesReader bytesOpts bytes
                                 Left pathReader -> do
+                                    let window = header <> BS.singleton nl <> bytes
                                     p <- emptySystemTempFile "lazy_csv_win_.csv"
                                     (BS.writeFile p window >> pathReader opts p)
                                         `finally` removeFile p

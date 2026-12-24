@@ -22,9 +22,6 @@ DIRS=(
   "dataframe-core"
   "dataframe-csv"
   "dataframe-csv-th"
-  "dataframe-fastcsv"
-  "dataframe-fusion"
-  "dataframe-hasktorch"
   "dataframe-json"
   "dataframe-lazy"
   "dataframe-learn"
@@ -32,7 +29,7 @@ DIRS=(
   "dataframe-parquet"
   "dataframe-parquet-th"
   "dataframe-parsing"
-  "dataframe-persistent"
+  "dataframe-sql"
   "dataframe-th"
   "dataframe-viz"
 )

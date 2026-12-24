@@ -41,7 +41,6 @@ import DataFrame.DecisionTree (
  )
 import DataFrame.IO.Arrow (dataframeToArrow)
 import DataFrame.IO.CSV (defaultReadOptions, readSeparated, readTsv, writeCsv)
-import DataFrame.IO.CSV.Fast (fastReadCsvWithOpts)
 import DataFrame.IO.JSON (readJSON)
 import qualified DataFrame.IO.Parquet as Parquet
 import DataFrame.IR (IOHandlers (..), PlanNode, executePlan)
@@ -67,7 +66,7 @@ defaultIOHandlers =
         , onWriteCsv = writeCsv
         , onScanCsv = \path pairs -> do
             schema <- buildSchema pairs
-            Lazy.run (Lazy.scanCsvWith fastReadCsvWithOpts schema (T.pack path))
+            Lazy.run (Lazy.scanCsv schema (T.pack path))
         , onScanParquet = \path pairs -> do
             schema <- buildSchema pairs
             Lazy.run (Lazy.scanParquet schema (T.pack path))

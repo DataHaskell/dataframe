@@ -119,17 +119,42 @@ import DataFrame.Display.Terminal.Plot as Plot
 import DataFrame.Errors as Errors
 #ifdef WITH_CSV
 import DataFrame.IO.CSV as CSV (
+    ColumnSelection,
+    CsvParseError (..),
     HeaderSpec (..),
+    InvalidReadOptions (..),
+    RaggedRowPolicy (..),
     ReadOptions (..),
+    Separator,
     TypeSpec (..),
+    UnclosedQuotePolicy (..),
+    columnSelectionFromMap,
+    commaSeparator,
+    decodeCsv,
+    decodeCsvWithOpts,
     defaultReadOptions,
     fromCsv,
     fromCsvBytes,
+    mkColumnSelection,
+    mkSeparator,
+    pipeSeparator,
     readCsv,
     readCsvWithOpts,
     readCsvWithSchema,
     readSeparated,
     readTsv,
+    selectedColumnNames,
+    semicolonSeparator,
+    separatorChar,
+    spaceSeparator,
+    tabSeparator,
+    withColumnNames,
+    withColumns,
+    withHeaderNames,
+    withRowLimit,
+    withSchema,
+    withSeparator,
+    withSeparatorChar,
     writeCsv,
     writeSeparated,
  )
@@ -138,8 +163,6 @@ import DataFrame.IO.JSON as JSON (
     readJSON,
     readJSONEither,
  )
--- Marks the dataframe-expr-serializer dependency as used.
-import DataFrame.Expr.Serialize ()
 #ifdef WITH_PARQUET
 import DataFrame.IO.Parquet as Parquet (
     ParquetReadOptions (..),

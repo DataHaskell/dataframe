@@ -113,7 +113,8 @@ import DataFrame.Internal.Expression (Expr (Col, Lit), normalize)
 import DataFrame.Internal.Interpreter (Ctx (..), eval, interpret, materialize)
 import DataFrame.Operations.Core ()
 import DataFrame.Operations.Transformations (apply)
-import System.Random (RandomGen, SplitGen (..))
+import System.Random (RandomGen)
+import qualified System.Random as R
 import Type.Reflection (
     eqTypeRep,
     typeRep,
@@ -124,15 +125,15 @@ import Type.Reflection (
 import Prelude hiding (drop, filter, take)
 
 #if MIN_VERSION_random(1,3,0)
-type SplittableGen g = (SplitGen g, RandomGen g)
+type SplittableGen g = (R.SplitGen g, RandomGen g)
 
 splitForStratified :: SplittableGen g => g -> (g, g)
-splitForStratified = splitGen
+splitForStratified = R.splitGen
 #else
 type SplittableGen g = RandomGen g
 
 splitForStratified :: SplittableGen g => g -> (g, g)
-splitForStratified = split
+splitForStratified = R.split
 #endif
 
 -- | O(k * n) Take the first n rows of a DataFrame.

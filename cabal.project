@@ -9,19 +9,20 @@ packages:
     dataframe-csv
     dataframe-json
     dataframe-parquet
-    dataframe-huggingface
     dataframe-th
     dataframe-csv-th
     dataframe-parquet-th
     dataframe-viz
     dataframe-learn
-    dataframe-expr-serializer
     dataframe-lazy
     examples
-    dataframe-fastcsv
-    dataframe-hasktorch
-    dataframe-persistent
     dataframe-arrow-bridge
     dataframe-arrow
-    dataframe-fusion
+    dataframe-sql
     dataframe-verify
+
+-- Workaround for GHC 9.12.2 bug #25771 (cmmMachOpFoldM: MO_WF_Bitcast W64)
+-- triggered when compiling geometry-simple (transitive dep of duckdb-simple)
+-- with optimizations enabled.
+package geometry-simple
+    optimization: False

@@ -13,14 +13,16 @@ module DataFrame.Internal.Aggregation.Plan (
     planMoments,
 ) where
 
+import Data.Int (Int16, Int32, Int64, Int8)
 import qualified Data.Map.Strict as M
+import Data.Maybe (isJust)
 import qualified Data.Text as T
 import Data.Type.Equality (TestEquality (..), type (:~:) (Refl))
 import qualified Data.Vector.Unboxed as VU
 
 import DataFrame.Internal.Aggregation.Kernel.Distinct (distinctSupported)
 import DataFrame.Internal.Aggregation.Reduction (Reduction (..))
-import DataFrame.Internal.Column.Base (Column (..), columnBitmap)
+import DataFrame.Internal.Column.Base (Column (..))
 import DataFrame.Internal.DataFrame (
     DataFrame (derivingExpressions),
     GroupedDataFrame (..),
@@ -55,13 +57,21 @@ data AggPlan
       PlanCount !T.Text
     | -- | Lexicographic maximum (True) or minimum (False) of clean PackedText.
       PlanTextExtrema !Bool !T.Text
+    | -- | Fused scatter reduction over @toDouble col@ for unboxed numerics.
+      PlanScatterToDouble !Reduction !T.Text
 
 -- | Plan a named output expression, or 'Nothing' if the shape is unsupported.
 planAgg :: GroupedDataFrame -> SomeExpr -> Maybe AggPlan
 planAgg gdf (SomeExpr (expr :: Expr a)) = case expr of
     Agg (FoldAgg (Builtin tag) _ _) (Col name) -> foldPlan tag name
+    Agg (FoldAgg (Builtin tag) _ _) (Unary op (Col name))
+        | Builtin UToDouble <- unaryId op -> foldToDoublePlan tag name
     Agg (MergeAgg (Builtin tag) _ _ _ _) (Col name) -> mergePlan tag name
+    Agg (MergeAgg (Builtin tag) _ _ _ _) (Unary op (Col name))
+        | Builtin UToDouble <- unaryId op -> mergeToDoublePlan tag name
     Agg (CollectAgg (Builtin tag) _) (Col name) -> collectPlan tag name
+    Agg (CollectAgg (Builtin tag) _) (Unary op (Col name))
+        | Builtin UToDouble <- unaryId op -> collectToDoublePlan tag name
     Binary
         op
         (Agg (FoldAgg (Builtin AMaximum) Nothing _) (Col a))
@@ -84,6 +94,26 @@ planAgg gdf (SomeExpr (expr :: Expr a)) = case expr of
         outputType @T.Text
         PackedText Nothing _ <- getColumn name (fullDataframe gdf)
         Just (PlanTextExtrema isMax name)
+    scatterToDoublePlan red name = do
+        outputType @Double
+        c <- getColumn name (fullDataframe gdf)
+        if isUnboxedAnyNumeric c then Just (PlanScatterToDouble red name) else Nothing
+    foldToDoublePlan tag name = case tag of
+        ASum -> scatterToDoublePlan RSum name
+        AMinimum -> scatterToDoublePlan RMin name
+        AMaximum -> scatterToDoublePlan RMax name
+        _ -> Nothing
+    mergeToDoublePlan tag name = case tag of
+        AMean -> scatterToDoublePlan RMean name
+        ACount -> do
+            outputType @Int
+            _ <- getColumn name (fullDataframe gdf)
+            Just (PlanCount name)
+        _ -> Nothing
+    collectToDoublePlan tag name = case tag of
+        AStddev -> scatterToDoublePlan RStd name
+        AVariance -> scatterToDoublePlan RVar name
+        _ -> Nothing
     mergePlan tag name = case tag of
         AMean -> outputType @Double >> require name (PlanScatter RMean name)
         ACount -> do
@@ -135,6 +165,21 @@ isUnboxedNumeric = \case
             Nothing -> case testEquality (typeRep @a) (typeRep @Double) of
                 Just Refl -> True
                 Nothing -> False
+    _ -> False
+
+-- | Non-null unboxed numeric columns convertible to 'Double' without boxing.
+isUnboxedAnyNumeric :: Column -> Bool
+isUnboxedAnyNumeric = \case
+    UnboxedColumn Nothing (_ :: VU.Vector a) ->
+        or
+            [ isJust (testEquality (typeRep @a) (typeRep @Int))
+            , isJust (testEquality (typeRep @a) (typeRep @Int8))
+            , isJust (testEquality (typeRep @a) (typeRep @Int16))
+            , isJust (testEquality (typeRep @a) (typeRep @Int32))
+            , isJust (testEquality (typeRep @a) (typeRep @Int64))
+            , isJust (testEquality (typeRep @a) (typeRep @Float))
+            , isJust (testEquality (typeRep @a) (typeRep @Double))
+            ]
     _ -> False
 
 -- | A recognised moment aggregate group: six sufficient-statistic columns.

@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-learn
-version:            2.7.0.2
+version:            2.7.0.3
 synopsis:           Interpretable, expression-returning machine learning for DataFrames.
 description:
     A small scikit-learn-style ML library where every model returns both an
@@ -130,7 +130,6 @@ library
                         random >= 1.2 && < 2,
                         dataframe-core >= 2.8.2 && < 2.9,
                         dataframe-operations >= 2.8.2 && < 2.9,
-                        dataframe-expr-serializer >= 1.5 && < 1.6,
                         dataframe-learn:internal,
                         text >= 2.1 && < 3,
                         vector >= 0.13 && < 0.15
@@ -174,7 +173,7 @@ test-suite learn-internal
                         bytestring >= 0.11 && < 0.14,
                         containers >= 0.6.7 && < 0.10,
                         dataframe-core >= 2.8.2 && < 2.9,
-                        dataframe-csv >= 2.3 && < 2.4,
+                        dataframe-csv >= 2.3 && < 2.5,
                         dataframe-learn,
                         dataframe-learn:internal,
                         dataframe-operations >= 2.8.2 && < 2.9,

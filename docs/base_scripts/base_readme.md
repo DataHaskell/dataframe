@@ -37,7 +37,7 @@ Tabular data analysis and symbolic AI in Haskell. Supports eager computation and
 
 ## Features
 
-**I/O**: CSV, TSV, Parquet (Snappy, ZSTD, Gzip), JSON. Read Parquet from Hugging Face datasets (`hf://` URIs) via the `dataframe-huggingface` package. Column projection and predicate pushdown for Parquet reads.
+**I/O**: CSV, TSV, Parquet (Snappy, ZSTD, Gzip), JSON. Column projection and predicate pushdown for Parquet reads.
 
 **Operations**: filter, select, derive, groupBy, aggregate, joins (inner, left, right, full outer), sort, sample, stratified sample, distinct, k-fold splits.
 
@@ -116,10 +116,6 @@ Reading from files works the same way:
 ```haskell
 fileDf <- D.readCsv "./data/housing.csv"
 fileDf <- D.readParquet "./data/mtcars.parquet"
-
--- Hugging Face datasets (needs network access, via the dataframe-huggingface package):
--- import qualified DataFrame.IO.HuggingFace as HF
--- fileDf <- HF.readParquet "hf://datasets/scikit-learn/iris/default/train/0000.parquet"
 
 D.dimensions fileDf
 ```

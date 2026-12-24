@@ -21,6 +21,7 @@ import qualified DataFrame.Internal.Algorithms.Sort as VA
 
 import Control.Monad (when)
 import Control.Monad.ST (runST)
+import Data.Int (Int16, Int32, Int64, Int8)
 import Data.Type.Equality (TestEquality (..), type (:~:) (Refl))
 import DataFrame.Internal.Aggregation.Kernel.Dense (
     denseMaxMinusMinLookup,
@@ -111,7 +112,92 @@ runPlanLookup gdf nRows gl nGroups plan = case plan of
         runAnyCount (col name)
     PlanTextExtrema isMax name ->
         runTextExtrema isMax (col name)
+    PlanScatterToDouble red name ->
+        runScatterToDouble red (col name)
   where
+    runScatterToDouble red c = case c of
+        UnboxedColumn Nothing (v :: VU.Vector t)
+            | Just Refl <- testEquality (typeRep @t) (typeRep @Int32) ->
+                reduceVec red (fromIntegral @Int32 @Double) v
+            | Just Refl <- testEquality (typeRep @t) (typeRep @Int64) ->
+                reduceVec red (fromIntegral @Int64 @Double) v
+            | Just Refl <- testEquality (typeRep @t) (typeRep @Int) ->
+                reduceVec red (fromIntegral @Int @Double) v
+            | Just Refl <- testEquality (typeRep @t) (typeRep @Int16) ->
+                reduceVec red (fromIntegral @Int16 @Double) v
+            | Just Refl <- testEquality (typeRep @t) (typeRep @Int8) ->
+                reduceVec red (fromIntegral @Int8 @Double) v
+            | Just Refl <- testEquality (typeRep @t) (typeRep @Float) ->
+                reduceVec red (realToFrac @Float @Double) v
+            | Just Refl <- testEquality (typeRep @t) (typeRep @Double) ->
+                reduceVec red id v
+        _ -> error "runPlan: PlanScatterToDouble expected clean unboxed numeric column"
+      where
+        reduceVec :: (VU.Unbox t) => Reduction -> (t -> Double) -> VU.Vector t -> Column
+        reduceVec r toD v = case r of
+            RSum ->
+                fromUnboxedVector @Double $
+                    parGenerateUnboxedInline nGroups $ \g ->
+                        let !s = VU.unsafeIndex offs g
+                            !e = VU.unsafeIndex offs (g + 1)
+                            loop !k !acc
+                                | k >= e = acc
+                                | otherwise = loop (k + 1) (acc + toD (VU.unsafeIndex v (VU.unsafeIndex vis k)))
+                         in loop s (0.0 :: Double)
+            RMean ->
+                fromUnboxedVector @Double $
+                    parGenerateUnboxedInline nGroups $ \g ->
+                        let !s = VU.unsafeIndex offs g
+                            !e = VU.unsafeIndex offs (g + 1)
+                            !cnt = e - s
+                            loop !k !acc
+                                | k >= e = if cnt == 0 then 0 / 0 else acc / fromIntegral cnt
+                                | otherwise = loop (k + 1) (acc + toD (VU.unsafeIndex v (VU.unsafeIndex vis k)))
+                         in loop s (0.0 :: Double)
+            RMin ->
+                fromUnboxedVector @Double $
+                    parGenerateUnboxedInline nGroups $ \g ->
+                        let !s = VU.unsafeIndex offs g
+                            !e = VU.unsafeIndex offs (g + 1)
+                            loop !k !acc
+                                | k >= e = acc
+                                | otherwise =
+                                    loop (k + 1) (min acc (toD (VU.unsafeIndex v (VU.unsafeIndex vis k))))
+                         in loop s (1 / 0 :: Double)
+            RMax ->
+                fromUnboxedVector @Double $
+                    parGenerateUnboxedInline nGroups $ \g ->
+                        let !s = VU.unsafeIndex offs g
+                            !e = VU.unsafeIndex offs (g + 1)
+                            loop !k !acc
+                                | k >= e = acc
+                                | otherwise =
+                                    loop (k + 1) (max acc (toD (VU.unsafeIndex v (VU.unsafeIndex vis k))))
+                         in loop s (negate (1 / 0) :: Double)
+            RVar -> varVec False toD v
+            RStd -> varVec True toD v
+            RCount ->
+                fromUnboxedVector @Int $
+                    parGenerateUnboxedInline nGroups $ \g ->
+                        VU.unsafeIndex offs (g + 1) - VU.unsafeIndex offs g
+        varVec :: (VU.Unbox t) => Bool -> (t -> Double) -> VU.Vector t -> Column
+        varVec !takeSqrt toD v =
+            fromUnboxedVector @Double $
+                parGenerateUnboxedInline nGroups $ \g ->
+                    let !s = VU.unsafeIndex offs g
+                        !e = VU.unsafeIndex offs (g + 1)
+                        loop !k !c !mu !mm
+                            | k >= e =
+                                let !var = if c < 2 then 0 else mm / fromIntegral (c - 1)
+                                 in if takeSqrt then sqrt var else var
+                            | otherwise =
+                                let !x = toD (VU.unsafeIndex v (VU.unsafeIndex vis k))
+                                    !c' = c + 1
+                                    !delta = x - mu
+                                    !mu' = mu + delta / fromIntegral c'
+                                    !mm' = mm + delta * (x - mu')
+                                 in loop (k + 1) c' mu' mm'
+                     in loop s (0 :: Int) (0.0 :: Double) (0.0 :: Double)
     vis = valueIndices gdf
     offs = offsets gdf
     runAnyCount c = case columnBitmap c of
