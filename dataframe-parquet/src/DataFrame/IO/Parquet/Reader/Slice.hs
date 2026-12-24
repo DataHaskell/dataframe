@@ -13,6 +13,7 @@ import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Vector as VB
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word8)
+import DataFrame.IO.Parquet.Reader.FFI (parsePageHeader)
 import DataFrame.IO.Parquet.Reader.Types (
     ColumnLayout (..),
     ColumnPlan (..),
@@ -252,6 +253,3 @@ emitSlice slice dictHeader acc =
             , rowCount = acc.rows
             , uncompressedBytes = acc.byteCount
             }
-
-parsePageHeader :: Ptr Word8 -> Int -> IO (Maybe ParsedPageHeader)
-parsePageHeader = undefined

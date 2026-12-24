@@ -20,6 +20,7 @@ module DataFrame.IO.Parquet.Reader.Types (
     BytesLayout (..),
     RepeatedLayout (..),
     WorkerScratch,
+    ByteSlab,
     is64BitInt,
     isBitmapAligned,
     checkedAdd,
@@ -215,6 +216,9 @@ data RepeatedLayout = RepeatedLayout
 
 -- | Opaque per-worker reusable C decompression and dictionary scratchpad.
 data WorkerScratch
+
+-- | Opaque C slab holding decoded UTF-8 bytes and row offsets for one slice.
+data ByteSlab
 
 is64BitInt :: Bool
 is64BitInt = sizeOf (0 :: Int) == 8

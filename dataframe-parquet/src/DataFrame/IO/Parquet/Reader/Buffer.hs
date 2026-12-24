@@ -16,7 +16,7 @@ module DataFrame.IO.Parquet.Reader.Buffer (
 ) where
 
 import Control.Exception (bracket)
-import Control.Monad (forM, when)
+import Control.Monad (forM, unless, when)
 import Control.Monad.ST (RealWorld, ST, runST)
 import Data.Bits (shiftL, shiftR, (.&.))
 import Data.Int (Int32, Int64)
@@ -38,10 +38,18 @@ import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Base as VUB
 import Data.Word (Word8)
 import DataFrame.IO.Parquet.Reader.BytesBuffer (
-    BytesStorage,
+    BytesStorage (..),
+    DirectBytesBuffer (..),
     allocateBytesStorage,
     freezeBytesStorage,
     releaseBytesStorage,
+ )
+import DataFrame.IO.Parquet.Reader.FFI (
+    ValidityTarget (..),
+    decodeBytesDirect,
+    decodeBytesSlabInto,
+    decodeFixedSlice,
+    decodeRepeatedSlice,
  )
 import DataFrame.IO.Parquet.Reader.Types (
     BytesLayout,
@@ -183,13 +191,18 @@ allocateValidity totalRows slices = do
 allocateBitmap :: Int -> IO (MutableByteArray RealWorld)
 allocateBitmap rowCount = do
     let nBytes = checkedAdd "validity bitmap rows" rowCount 7 `shiftR` 3
+    mba <- newPinnedByteArray (max 1 nBytes)
+    initBitmapBytes mba rowCount
+    pure mba
+
+initBitmapBytes :: MutableByteArray RealWorld -> Int -> IO ()
+initBitmapBytes mba rowCount = do
+    let nBytes = checkedAdd "validity bitmap rows" rowCount 7 `shiftR` 3
         lastBits = rowCount .&. 7
         lastByte = if lastBits == 0 then 0xFF else (1 `shiftL` lastBits) - 1 :: Word8
-    mba <- newPinnedByteArray (max 1 nBytes)
     when (nBytes > 0) $ do
         fillByteArray mba 0 nBytes 0xFF
         when (lastBits /= 0) $ writeByteArray mba (nBytes - 1) lastByte
-    pure mba
 
 decodeSliceInto ::
     VS.Vector Word8 ->
@@ -198,7 +211,79 @@ decodeSliceInto ::
     ColumnBuffer ->
     Int ->
     IO ()
-decodeSliceInto = undefined
+decodeSliceInto bytes scratch colPlan buffer sliceIdx =
+    let slice = colPlan.slices VB.! sliceIdx
+        maxDef = fromIntegral colPlan.description.maxDefinitionLevel
+     in case buffer of
+            FixedBuffer spec valuesMba validityBuf ->
+                decodeFixedSlice
+                    bytes
+                    scratch
+                    slice
+                    (fixedDecodeSpec spec)
+                    valuesMba
+                    (validityTargetFor maxDef slice sliceIdx validityBuf)
+            BytesBuffer layout validityBuf storage -> do
+                let mValid = validityTargetFor maxDef slice sliceIdx validityBuf
+                case storage of
+                    DirectBytes directBuf -> do
+                        ok <-
+                            decodeBytesDirect
+                                bytes
+                                scratch
+                                slice
+                                layout
+                                directBuf.bytes
+                                directBuf.capacity
+                                directBuf.offsets
+                                mValid
+                        unless ok $ do
+                            resetValidityForSlice slice.rowCount sliceIdx validityBuf
+                            decodeBytesSlabInto
+                                bytes
+                                scratch
+                                slice
+                                layout
+                                mValid
+                                directBuf.overflowSlab
+                                0
+                    SlicedBytes slabVec ->
+                        decodeBytesSlabInto
+                            bytes
+                            scratch
+                            slice
+                            layout
+                            mValid
+                            slabVec
+                            sliceIdx
+            RepeatedBuffer layout sliceCols -> do
+                col <- decodeRepeatedSlice bytes scratch slice layout
+                VBM.write sliceCols sliceIdx col
+
+validityTargetFor ::
+    Int -> PageSlice -> Int -> Maybe ValidityBuffer -> Maybe ValidityTarget
+validityTargetFor _ _ _ Nothing = Nothing
+validityTargetFor maxDef slice sliceIdx (Just vb) =
+    let (bmMba, rowOff) = case vb.storage of
+            DirectValidity mba -> (mba, slice.destinationRow)
+            SlicedValidity mbas -> (mbas VB.! sliceIdx, 0)
+     in Just
+            ValidityTarget
+                { bitmap = bmMba
+                , rowOffset = rowOff
+                , sliceHasNull = vb.sliceHasNull
+                , sliceIndex = sliceIdx
+                , maxDef = maxDef
+                }
+
+resetValidityForSlice :: Int -> Int -> Maybe ValidityBuffer -> IO ()
+resetValidityForSlice _ _ Nothing = pure ()
+resetValidityForSlice rowCount sliceIdx (Just vb) = do
+    writeByteArray vb.sliceHasNull sliceIdx (0 :: Word8)
+    let bmMba = case vb.storage of
+            DirectValidity mba -> mba
+            SlicedValidity mbas -> mbas VB.! sliceIdx
+    initBitmapBytes bmMba rowCount
 
 -- | Freeze a decoded 'ColumnBuffer' into its final immutable 'Column'.
 freezeIntoColumn :: Bool -> Int -> ColumnPlan -> ColumnBuffer -> IO Column

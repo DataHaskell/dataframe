@@ -20,6 +20,7 @@ import DataFrame.IO.Parquet.Reader.Buffer (
     freezeIntoColumn,
     withColumnBuffers,
  )
+import DataFrame.IO.Parquet.Reader.FFI (withWorkerScratch)
 import DataFrame.IO.Parquet.Reader.Options (
     ParquetReadOptions (..),
     applyPostDecodePlan,
@@ -31,13 +32,11 @@ import DataFrame.IO.Parquet.Reader.Types (
     ColumnPlan (..),
     PageSlice (..),
     ReadPlan (..),
-    WorkerScratch,
  )
 import DataFrame.IO.Parquet.Thrift (FileMetadata)
 import DataFrame.IO.Utils.RandomAccess (runReaderIO, withMMappedFile)
 import DataFrame.Internal.Column (Column)
 import DataFrame.Internal.DataFrame (DataFrame (..))
-import Foreign.Ptr (Ptr)
 
 -- | Map a Parquet file read-only, parse its footer, and decode its columns.
 readParquetFile :: ParquetReadOptions -> FilePath -> IO DataFrame
@@ -117,6 +116,3 @@ runDecodePlan useParallel bytes plan buffers = do
             ]
     runWorkQueue useParallel ($ ()) freezeItems
     VB.unsafeFreeze frozenColumns
-
-withWorkerScratch :: (Ptr WorkerScratch -> IO ()) -> IO ()
-withWorkerScratch = undefined

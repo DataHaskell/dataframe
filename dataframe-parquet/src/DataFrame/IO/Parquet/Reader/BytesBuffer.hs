@@ -29,8 +29,14 @@ import qualified Data.Vector.Mutable as VBM
 import qualified Data.Vector.Primitive as VP
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Base as VUB
+import DataFrame.IO.Parquet.Reader.FFI (
+    byteSlabLength,
+    freeByteSlab,
+    spliceByteSlab,
+ )
 import DataFrame.IO.Parquet.Reader.Scheduler (WorkItem (..), runWorkQueue)
 import DataFrame.IO.Parquet.Reader.Types (
+    ByteSlab,
     BytesLayout (..),
     PageSlice (..),
     checkedAdd,
@@ -45,9 +51,6 @@ import DataFrame.Internal.Data.PackedText (
     mkPackedContiguous32,
  )
 import Foreign.Ptr (Ptr, nullPtr)
-
--- | Opaque C slab holding decoded UTF-8 bytes and row offsets for one slice.
-data ByteSlab
 
 -- | Width of the row offsets in a packed text column.
 data OffsetWidth = Offsets32 | Offsets64 deriving (Eq)
@@ -65,7 +68,6 @@ data BytesStorage
     = DirectBytes !DirectBytesBuffer -- fast path
     -- Multiple row groups or large text columns.
     | SlicedBytes !(VBM.IOVector (Ptr ByteSlab))
-
 
 -- | Allocate pinned direct storage for one small slice, else per-slice slabs.
 allocateBytesStorage ::
@@ -273,19 +275,3 @@ int32MaxVal = fromIntegral (maxBound :: Int32)
 
 parallelSpliceThreshold :: Int
 parallelSpliceThreshold = 16 * 1024 * 1024
-
-byteSlabLength :: Ptr ByteSlab -> IO Int
-byteSlabLength = undefined
-
-spliceByteSlab ::
-    Ptr ByteSlab ->
-    Int ->
-    Int ->
-    MutableByteArray RealWorld ->
-    MutableByteArray RealWorld ->
-    Bool ->
-    IO ()
-spliceByteSlab = undefined
-
-freeByteSlab :: Ptr ByteSlab -> IO ()
-freeByteSlab = undefined
