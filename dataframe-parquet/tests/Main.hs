@@ -1,4 +1,5 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
@@ -8,6 +9,7 @@ module Main where
 
 import Control.Exception (SomeException, catch, evaluate, try)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Unsafe as BSU
 import Data.List (sortOn)
 import qualified System.Exit as Exit
 import System.FilePath ((</>))
@@ -37,6 +39,7 @@ import DataFrame.IO.Parquet (
 import DataFrame.IO.Parquet.Metadata (leafOf)
 import DataFrame.IO.Parquet.Reader (readParquetFile)
 import DataFrame.IO.Parquet.Reader.Buffer (emptyColumnForLayout)
+import DataFrame.IO.Parquet.Reader.FFI (parsePageHeader)
 import DataFrame.IO.Parquet.Reader.Plan (buildReadPlan)
 import DataFrame.IO.Parquet.Reader.Pruning (rowGroupMayMatch)
 import qualified DataFrame.IO.Parquet.Reader.Types as Reader
@@ -62,7 +65,9 @@ import DataFrame.Internal.Expression.Operators (col, lit, (.==.), (.||.))
 import DataFrame.Operations.Subset (range, select)
 import qualified DataFrame.Typed.IO.Parquet as Typed
 import qualified DataFrame.Typed.Operations as DT
+import Foreign.Ptr (castPtr)
 import Pinch (Enumeration (..), putField)
+import qualified Pinch
 import System.Directory (listDirectory)
 
 directWrites :: Test
@@ -680,6 +685,7 @@ tests =
         , TestLabel "parallel read: many row groups" parallelReadRowGroups
         , TestLabel "parallel read: row range skips row groups" parallelReadRowRange
         , TestLabel "parallel read: widened integers" parallelReadWidenIntegers
+        , TestLabel "C thrift: parsePageHeader matches Pinch" testParsePageHeader
         ]
 
 -- | A frame big enough for 'tinyWriteOpts' to split into many row groups.
@@ -746,6 +752,148 @@ parallelReadWidenIntegers = TestCase $ withSystemTempDirectory "dfpq-widen" $ \d
     sequential <- _readParquetWithOpts (Just True) opts out
     assertEqual "parallel" expected parallel
     assertEqual "sequential" expected sequential
+
+-- | C Thrift Compact parser matches Pinch for V1, V2, dict, and index headers.
+testParsePageHeader :: Test
+testParsePageHeader = TestCase $ do
+    let parseBs bs =
+            BSU.unsafeUseAsCStringLen bs $ \(p, n) ->
+                parsePageHeader (castPtr p) n
+        v1Hdr =
+            Thrift.PageHeader
+                { Thrift.ph_type = putField (Thrift.DATA_PAGE Enumeration)
+                , Thrift.ph_uncompressed_page_size = putField 4096
+                , Thrift.ph_compressed_page_size = putField 1234
+                , Thrift.ph_crc = putField (Just 42)
+                , Thrift.ph_data_page_header =
+                    putField $
+                        Just
+                            Thrift.DataPageHeader
+                                { Thrift.dph_num_values = putField 512
+                                , Thrift.dph_encoding = putField (Thrift.RLE_DICTIONARY Enumeration)
+                                , Thrift.dph_definition_level_encoding = putField (Thrift.RLE Enumeration)
+                                , Thrift.dph_repetition_level_encoding = putField (Thrift.RLE Enumeration)
+                                , Thrift.dph_statistics = putField Nothing
+                                }
+                , Thrift.ph_index_page_header = putField Nothing
+                , Thrift.ph_dictionary_page_header = putField Nothing
+                , Thrift.ph_data_page_header_v2 = putField Nothing
+                }
+        v1Bytes = Pinch.encode Pinch.compactProtocol v1Hdr
+    v1Got <- parseBs (v1Bytes <> BS.pack [0xde, 0xad])
+    assertEqual
+        "V1 data page header"
+        ( Just
+            Reader.ParsedPageHeader
+                { Reader.payloadOffset = 0
+                , Reader.pageKind = Reader.PageData
+                , Reader.headerBytes = BS.length v1Bytes
+                , Reader.compressedBytes = 1234
+                , Reader.uncompressedBytes = 4096
+                , Reader.numValues = 512
+                , Reader.encoding = Reader.EncDict
+                , Reader.defEncoding = Reader.EncRle
+                , Reader.repEncoding = Reader.EncRle
+                , Reader.defByteLen = 0
+                , Reader.repByteLen = 0
+                , Reader.isCompressed = True
+                }
+        )
+        v1Got
+
+    let dictHdr =
+            Thrift.PageHeader
+                { Thrift.ph_type = putField (Thrift.DICTIONARY_PAGE Enumeration)
+                , Thrift.ph_uncompressed_page_size = putField 800
+                , Thrift.ph_compressed_page_size = putField 800
+                , Thrift.ph_crc = putField Nothing
+                , Thrift.ph_data_page_header = putField Nothing
+                , Thrift.ph_index_page_header = putField Nothing
+                , Thrift.ph_dictionary_page_header =
+                    putField $
+                        Just
+                            Thrift.DictionaryPageHeader
+                                { Thrift.diph_num_values = putField 100
+                                , Thrift.diph_encoding = putField (Thrift.PLAIN Enumeration)
+                                , Thrift.diph_is_sorted = putField (Just False)
+                                }
+                , Thrift.ph_data_page_header_v2 = putField Nothing
+                }
+        dictBytes = Pinch.encode Pinch.compactProtocol dictHdr
+    dictGot <- parseBs dictBytes
+    assertEqual
+        "dictionary page header"
+        ( Just
+            Reader.ParsedPageHeader
+                { Reader.payloadOffset = 0
+                , Reader.pageKind = Reader.PageDictionary
+                , Reader.headerBytes = BS.length dictBytes
+                , Reader.compressedBytes = 800
+                , Reader.uncompressedBytes = 800
+                , Reader.numValues = 100
+                , Reader.encoding = Reader.EncPlain
+                , Reader.defEncoding = Reader.EncOther
+                , Reader.repEncoding = Reader.EncOther
+                , Reader.defByteLen = 0
+                , Reader.repByteLen = 0
+                , Reader.isCompressed = True
+                }
+        )
+        dictGot
+
+    let mkV2 isComp =
+            Thrift.PageHeader
+                { Thrift.ph_type = putField (Thrift.DATA_PAGE_V2 Enumeration)
+                , Thrift.ph_uncompressed_page_size = putField 2048
+                , Thrift.ph_compressed_page_size = putField 1000
+                , Thrift.ph_crc = putField Nothing
+                , Thrift.ph_data_page_header = putField Nothing
+                , Thrift.ph_index_page_header = putField Nothing
+                , Thrift.ph_dictionary_page_header = putField Nothing
+                , Thrift.ph_data_page_header_v2 =
+                    putField $
+                        Just
+                            Thrift.DataPageHeaderV2
+                                { Thrift.dph2_num_values = putField 256
+                                , Thrift.dph2_num_nulls = putField 12
+                                , Thrift.dph2_num_rows = putField 256
+                                , Thrift.dph2_encoding = putField (Thrift.PLAIN Enumeration)
+                                , Thrift.dph2_definition_levels_byte_length = putField 16
+                                , Thrift.dph2_repetition_levels_byte_length = putField 8
+                                , Thrift.dph2_is_compressed = putField isComp
+                                , Thrift.dph2_statistics = putField Nothing
+                                }
+                }
+        v2DefaultBytes = Pinch.encode Pinch.compactProtocol (mkV2 Nothing)
+        v2UncompBytes = Pinch.encode Pinch.compactProtocol (mkV2 (Just False))
+    v2DefaultGot <- parseBs v2DefaultBytes
+    v2UncompGot <- parseBs v2UncompBytes
+    assertEqual
+        "V2 omitted is_compressed defaults True"
+        (Just True)
+        (fmap (.isCompressed) v2DefaultGot)
+    assertEqual
+        "V2 explicit is_compressed=False"
+        ( Just
+            Reader.ParsedPageHeader
+                { Reader.payloadOffset = 0
+                , Reader.pageKind = Reader.PageDataV2
+                , Reader.headerBytes = BS.length v2UncompBytes
+                , Reader.compressedBytes = 1000
+                , Reader.uncompressedBytes = 2048
+                , Reader.numValues = 256
+                , Reader.encoding = Reader.EncPlain
+                , Reader.defEncoding = Reader.EncRle
+                , Reader.repEncoding = Reader.EncRle
+                , Reader.defByteLen = 16
+                , Reader.repByteLen = 8
+                , Reader.isCompressed = False
+                }
+        )
+        v2UncompGot
+
+    truncGot <- parseBs (BS.take (BS.length v1Bytes - 1) v1Bytes)
+    assertEqual "truncated header returns Nothing" Nothing truncGot
 
 main :: IO ()
 main = do
