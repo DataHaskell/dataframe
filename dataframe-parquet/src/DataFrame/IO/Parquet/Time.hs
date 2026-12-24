@@ -1,9 +1,24 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE NumericUnderscores #-}
 
-module DataFrame.IO.Parquet.Time where
+module DataFrame.IO.Parquet.Time (
+    int96ToUTCTime,
+    julianDayAndNanosToUTCTime,
+    julianDayToDay,
+    utcTimeToInt96,
+    dayToJulianDay,
+    timestampLogical,
+    timestampUnitScale,
+    utcToMicros,
+    epochToUTCTime,
+    unixEpoch,
+    int96At,
+) where
 
+import Data.Bits (shiftL, (.|.))
 import qualified Data.ByteString as BS
 import Data.Int (Int64)
+import Data.Primitive.ByteArray (ByteArray, indexByteArray)
 import Data.Time
 import Data.Word
 import DataFrame.IO.Parquet.Thrift (
@@ -20,6 +35,14 @@ import DataFrame.Internal.Binary (
  )
 import Pinch (putField)
 
+julianDayOffset :: Integer
+julianDayOffset = 2_400_001
+
+unixEpochMjd :: Integer
+unixEpochMjd = 40_587
+
+unixEpoch :: UTCTime
+unixEpoch = UTCTime (ModifiedJulianDay unixEpochMjd) 0
 int96ToUTCTime :: BS.ByteString -> UTCTime
 int96ToUTCTime bytes
     | BS.length bytes /= 12 = error "INT96 must be exactly 12 bytes"
@@ -37,40 +60,19 @@ julianDayAndNanosToUTCTime julianDay nanosSinceMidnight =
      in UTCTime day diffTime
 
 julianDayToDay :: Integer -> Day
-julianDayToDay julianDay =
-    let a = julianDay + 32_044
-        b = (4 * a + 3) `div` 146_097
-        c = a - (146_097 * b) `div` 4
-        d = (4 * c + 3) `div` 1461
-        e = c - (1461 * d) `div` 4
-        m = (5 * e + 2) `div` 153
-        day = e - (153 * m + 2) `div` 5 + 1
-        month = m + 3 - 12 * (m `div` 10)
-        year = 100 * b + d - 4800 + m `div` 10
-     in fromGregorian year (fromIntegral month) (fromIntegral day)
+julianDayToDay jdn = ModifiedJulianDay (jdn - julianDayOffset)
 
 -- Unused for now; kept for the writer since int96 is deprecated.
 utcTimeToInt96 :: UTCTime -> BS.ByteString
 utcTimeToInt96 (UTCTime day diffTime) =
     let julianDay = dayToJulianDay day
-        nanosSinceMidnight = floor (realToFrac diffTime * (1_000_000_000 :: Double))
+        nanosSinceMidnight = fromInteger (diffTimeToPicoseconds diffTime `div` 1_000)
         nanosBytes = word64ToLittleEndian nanosSinceMidnight
         julianBytes = word32ToLittleEndian (fromIntegral julianDay)
      in nanosBytes `BS.append` julianBytes
 
 dayToJulianDay :: Day -> Integer
-dayToJulianDay day =
-    let (year, month, dayOfMonth) = toGregorian day
-        a = (fromIntegral $ (14 - fromIntegral month) `div` (12 :: Integer)) :: Integer
-        y = fromIntegral $ year + 4800 - a
-        m = fromIntegral $ month + 12 * fromIntegral a - 3
-     in fromIntegral dayOfMonth
-            + (153 * m + 2) `div` 5
-            + 365 * y
-            + y `div` 4
-            - y `div` 100
-            + y `div` 400
-            - 32_045
+dayToJulianDay day = toModifiedJulianDay day + julianDayOffset
 
 -- | Default Parquet logical type for UTC microsecond timestamps.
 timestampLogical :: LogicalType
@@ -94,7 +96,7 @@ timestampUnitScale (NANOS _) = (1_000_000_000, 1_000)
 utcToMicros :: UTCTime -> Int64
 utcToMicros (UTCTime day dt) =
     fromIntegral
-        ( (toModifiedJulianDay day - 40_587) * 86_400 * 1_000_000
+        ( (toModifiedJulianDay day - unixEpochMjd) * 86_400 * 1_000_000
             + diffTimeToPicoseconds dt `div` 1_000_000
         )
 {-# INLINE utcToMicros #-}
@@ -106,5 +108,25 @@ epochToUTCTime ticksPerSecond psPerTick v =
         (days, sInDay) = s `divMod` 86_400
         ps = fromIntegral sInDay * 1_000_000_000_000 + fromIntegral subTicks * psPerTick
      in UTCTime
-            (ModifiedJulianDay (40_587 + fromIntegral days))
+            (ModifiedJulianDay (unixEpochMjd + fromIntegral days))
             (picosecondsToDiffTime ps)
+
+int96At :: ByteArray -> Int -> UTCTime
+int96At ba i =
+    let !base = i * 12
+        byte k = fromIntegral (indexByteArray ba (base + k) :: Word8) :: Word64
+        !nanos =
+            byte 0
+                .|. (byte 1 `shiftL` 8)
+                .|. (byte 2 `shiftL` 16)
+                .|. (byte 3 `shiftL` 24)
+                .|. (byte 4 `shiftL` 32)
+                .|. (byte 5 `shiftL` 40)
+                .|. (byte 6 `shiftL` 48)
+                .|. (byte 7 `shiftL` 56)
+        !jday =
+            byte 8
+                .|. (byte 9 `shiftL` 8)
+                .|. (byte 10 `shiftL` 16)
+                .|. (byte 11 `shiftL` 24)
+     in julianDayAndNanosToUTCTime (fromIntegral jday) nanos

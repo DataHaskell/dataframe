@@ -1,5 +1,5 @@
 {-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE MultiWayIf #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 
@@ -9,15 +9,17 @@ module DataFrame.IO.Parquet.Reader.Plan (
 
 import Control.Exception (throw)
 import qualified Data.List as L
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
+import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Vector as VB
 import DataFrame.Errors (DataFrameException (ColumnsNotFoundException))
 import DataFrame.IO.Parquet.Metadata (
+    CatalogColumn (..),
+    ColumnCatalog (..),
     NativeTypeHint (..),
-    columnMatches,
-    leafOf,
-    lookupNativeHint,
-    nativeTypeHints,
+    buildColumnCatalog,
  )
 import DataFrame.IO.Parquet.Reader.Options (ParquetReadOptions (..))
 import DataFrame.IO.Parquet.Reader.Pruning (pruneRowGroups)
@@ -25,12 +27,16 @@ import DataFrame.IO.Parquet.Reader.Types (
     BytesLayout (..),
     ColumnLayout (..),
     ColumnPlan (..),
-    FixedFreeze (..),
-    FixedLayout (..),
-    FixedOutKind (..),
+    FixedColumnSpec (..),
+    NullIntPolicy (..),
     PageSlice (..),
+    PostDecodePlan (..),
     ReadPlan (..),
     RepeatedLayout (..),
+    SlicePages (..),
+    ValidatedRowGroup (..),
+    checkedNonNegInt,
+    checkedNonNegInteger,
  )
 import DataFrame.IO.Parquet.Thrift (
     ColumnChunk (..),
@@ -44,81 +50,146 @@ import DataFrame.IO.Parquet.Thrift (
     unField,
  )
 import DataFrame.IO.Parquet.Time (timestampUnitScale)
-import DataFrame.IO.Parquet.Utils (
-    ColumnDescription (..),
-    generateColumnDescriptions,
-    getColumnNames,
- )
+import DataFrame.IO.Parquet.Utils (ColumnDescription (..))
 import DataFrame.IO.Utils.RandomAccess (Range (Range))
-import DataFrame.Internal.Expression (getColumns)
-import Foreign.Storable (sizeOf)
+import DataFrame.Internal.Expression (Expr (..), getColumns)
 
-is64BitInt :: Bool
-is64BitInt = sizeOf (0 :: Int) == 8
+-- | Column names after resolving aliases in selection and predicate.
+data ResolvedSelection = ResolvedSelection
+    { selectedColumns :: !(Maybe [T.Text])
+    , predicate :: !(Maybe (Expr Bool))
+    , decodeNames :: !(Set.Set T.Text)
+    }
+
+-- | A kept row group paired with its validated destination row offset.
+data KeptRowGroup = KeptRowGroup
+    { destinationRow :: !Int
+    , rowCount :: !Int
+    , chunks :: !(VB.Vector ColumnChunk)
+    }
 
 -- | Build a pure 'ReadPlan' from read options and parsed Parquet metadata.
 buildReadPlan :: ParquetReadOptions -> FileMetadata -> ReadPlan
 buildReadPlan opts metadata =
-    if
-        | Just req <- requestedCols
-        , let missing = [r | r <- req, not (any (columnMatches allNames r) allNames)]
-        , not (null missing) ->
-            throw (ColumnsNotFoundException missing "readParquetWithOpts" knownNames)
-        | Just nCols <- badRowGroupCols ->
+    case resolveSelection opts catalog of
+        Left missing ->
+            throw
+                (ColumnsNotFoundException missing "readParquetWithOpts" catalog.knownNames)
+        Right selection ->
+            let rowGroups = validateRowGroups nDescs (unField metadata.row_groups)
+                (keptGroups, residualRange) = pruneRowGroups opts catalog rowGroups
+                (totalRows, keptRowGroups) = accumulateKeptRows keptGroups
+                postPlan =
+                    PostDecodePlan
+                        { predicate = selection.predicate
+                        , selectedColumns = selection.selectedColumns
+                        , rowRange = residualRange
+                        , safeRead = opts.safeColumns
+                        }
+             in ReadPlan
+                    { totalRows = totalRows
+                    , postDecode = postPlan
+                    , columnPlans = planColumns opts selection catalog keptRowGroups
+                    }
+  where
+    catalog = buildColumnCatalog metadata
+    nDescs = VB.length catalog.columns
+
+resolveSelection ::
+    ParquetReadOptions -> ColumnCatalog -> Either [T.Text] ResolvedSelection
+resolveSelection opts catalog
+    | null missing =
+        let resolved = Map.fromList (zip requested resolvedNames)
+            rename name = Map.findWithDefault name name resolved
+         in Right
+                ResolvedSelection
+                    { selectedColumns = fmap (L.nub . map rename) opts.selectedColumns
+                    , predicate = fmap (renameExprColumns rename) opts.predicate
+                    , decodeNames = Set.fromList resolvedNames
+                    }
+    | otherwise = Left missing
+  where
+    predicateCols = maybe [] getColumns opts.predicate
+    requested = L.nub (fromMaybe [] opts.selectedColumns ++ predicateCols)
+    resolutions = [(name, Map.lookup name catalog.nameToIndex) | name <- requested]
+    missing = [name | (name, Nothing) <- resolutions]
+    resolvedNames =
+        [(catalog.columns VB.! idx).name | (_, Just idx) <- resolutions]
+
+validateRowGroups :: Int -> [RowGroup] -> VB.Vector ValidatedRowGroup
+validateRowGroups nDescs = VB.fromList . map validate
+  where
+    validate rg
+        | nCols /= nDescs =
             error $
                 "Column count mismatch: got "
                     <> show nCols
                     <> " columns but schema implied "
-                    <> show (length descriptions)
+                    <> show nDescs
                     <> " columns"
-        | otherwise ->
-            ReadPlan
-                { totalRows = keptTotalRows
-                , postOptions = postOpts
-                , columnPlans = VB.fromList plannedCols
+        | nRows < 0 = error ("Negative row group row count: " <> show nRows)
+        | otherwise =
+            ValidatedRowGroup
+                { rowCount = nRows
+                , chunks = VB.fromList (unField rg.rg_columns)
                 }
+      where
+        nCols = length (unField rg.rg_columns)
+        nRows = toInteger (unField rg.rg_num_rows)
+
+accumulateKeptRows :: VB.Vector ValidatedRowGroup -> (Int, [KeptRowGroup])
+accumulateKeptRows groups =
+    let totalRows =
+            checkedNonNegInt "total row count" (sum (map (.rowCount) groupList))
+        (_, keptGroups) = totalRows `seq` L.mapAccumL accumulate 0 groupList
+     in (totalRows, keptGroups)
   where
-    schemaElems = unField metadata.schema
-    allNames = getColumnNames (drop 1 schemaElems)
-    knownNames = L.nub (allNames ++ map leafOf allNames)
-    descriptions = generateColumnDescriptions schemaElems
-    rowGroups = unField metadata.row_groups
-    hints = nativeTypeHints metadata
+    groupList = VB.toList groups
 
-    predicateCols = maybe [] (L.nub . getColumns) opts.predicate
-    requestedCols = fmap (\sel -> L.nub (sel ++ predicateCols)) opts.selectedColumns
+    accumulate :: Int -> ValidatedRowGroup -> (Int, KeptRowGroup)
+    accumulate offset group =
+        let nRows = fromInteger group.rowCount
+            nextOffset = offset + nRows
+         in ( nextOffset
+            , KeptRowGroup
+                { destinationRow = offset
+                , rowCount = nRows
+                , chunks = group.chunks
+                }
+            )
 
-    badRowGroupCols =
-        L.find (/= length descriptions) (map (length . unField . rg_columns) rowGroups)
-
-    (keptGroups, postOpts) = pruneRowGroups opts metadata rowGroups
-    keptRgRows =
-        [ checkedNonNegInt
-            "row group row count"
-            (fromIntegral (unField (rowGroups !! g).rg_num_rows))
-        | g <- keptGroups
-        ]
-    keptRgOffsets = scanl (+) 0 keptRgRows
-    keptTotalRows = checkedNonNegInt "total row count" (sum (map toInteger keptRgRows))
-
-    keepColumn name = case requestedCols of
+planColumns ::
+    ParquetReadOptions ->
+    ResolvedSelection ->
+    ColumnCatalog ->
+    [KeptRowGroup] ->
+    VB.Vector ColumnPlan
+planColumns opts selection catalog keptGroups = VB.fromList plannedCols
+  where
+    nDescs = VB.length catalog.columns
+    keepColumn name = case opts.selectedColumns of
         Nothing -> True
-        Just req -> any (\r -> columnMatches allNames r name) req
-
+        Just _ -> Set.member name selection.decodeNames
     keptSchemaCols =
-        filter (\(_, name, _) -> keepColumn name) (zip3 [0 ..] allNames descriptions)
-
+        [ (origIdx, column)
+        | origIdx <- [0 .. nDescs - 1]
+        , let column = catalog.columns VB.! origIdx
+        , keepColumn column.name
+        ]
     plannedCols =
         [ buildColumnPlan
             newIdx
-            name
-            desc
+            column.name
+            column.description
             opts.widenIntegers
-            (lookupNativeHint hints name)
-            [ (off, nRows, unField (rowGroups !! g).rg_columns !! origIdx)
-            | (g, off, nRows) <- zip3 keptGroups keptRgOffsets keptRgRows
+            column.hint
+            [ chunkToSlice
+                group.destinationRow
+                group.rowCount
+                (group.chunks VB.! origIdx)
+            | group <- keptGroups
             ]
-        | (newIdx, (origIdx, name, desc)) <- zip [0 ..] keptSchemaCols
+        | (newIdx, (origIdx, column)) <- zip [0 ..] keptSchemaCols
         ]
 
 buildColumnPlan ::
@@ -127,27 +198,22 @@ buildColumnPlan ::
     ColumnDescription ->
     Bool ->
     NativeTypeHint ->
-    [(Int, Int, ColumnChunk)] ->
+    [PageSlice] ->
     ColumnPlan
-buildColumnPlan colIdx name desc widen hint rgChunks =
+buildColumnPlan colIdx name desc widen hint rgSlices =
     ColumnPlan
         { columnIndex = colIdx
         , columnName = name
         , description = desc
-        , nativeHint = hint
-        , widenIntegers = widen
         , layout = resolveLayout widen hint desc
-        , slices = VB.fromList [chunkToSlice off nRows cc | (off, nRows, cc) <- rgChunks]
+        , slices = VB.fromList rgSlices
         }
 
 -- | Turn one RowGroup 'ColumnChunk' into an initial whole-chunk 'PageSlice'.
 chunkToSlice :: Int -> Int -> ColumnChunk -> PageSlice
 chunkToSlice dstRow nRows cc =
     PageSlice
-        { dictionaryRange = mDictRange
-        , dictionaryHeader = Nothing
-        , dataRange = dataRng
-        , pageHeaders = Nothing
+        { pages = RawSlice mDictRange dataRng
         , codec = unField meta.cmd_codec
         , destinationRow = dstRow
         , rowCount = nRows
@@ -169,81 +235,65 @@ chunkToSlice dstRow nRows cc =
         checkedNonNegInt
             "chunk uncompressed size"
             (fromIntegral (unField meta.cmd_total_uncompressed_size))
-    mDictOff =
-        checkedNonNegInteger "dictionary page offset" . fromIntegral
-            <$> unField meta.cmd_dictionary_page_offset
-    (mDictRange, dataRng) = case mDictOff of
-        Just dictOff
-            | dictOff < dataOff
+    (mDictRange, dataRng) = case unField meta.cmd_dictionary_page_offset of
+        Just rawOffset
+            | let dictOff = toInteger rawOffset
+            , dictOff >= 4
+            , dictOff < dataOff
             , let dictLenI = dataOff - dictOff
             , dictLenI <= toInteger totalComp ->
                 let dictLen = fromInteger dictLenI :: Int
                  in ( Just (Range dictOff dictLen)
                     , Range dataOff (totalComp - dictLen)
                     )
-        Just dictOff ->
-            (Nothing, Range (min dictOff dataOff) totalComp)
-        Nothing ->
-            (Nothing, Range dataOff totalComp)
-
-checkedNonNegInteger :: String -> Integer -> Integer
-checkedNonNegInteger label n
-    | n < 0 = error ("Negative " <> label <> ": " <> show n)
-    | otherwise = n
-
-checkedNonNegInt :: String -> Integer -> Int
-checkedNonNegInt label n
-    | n < 0 || n > toInteger (maxBound :: Int) =
-        error ("Out-of-range " <> label <> ": " <> show n)
-    | otherwise = fromInteger n
+        _ -> (Nothing, Range dataOff totalComp)
 
 -- | Resolve the target C/Haskell decoding layout for one leaf column.
 resolveLayout :: Bool -> NativeTypeHint -> ColumnDescription -> ColumnLayout
 resolveLayout widen hint desc
     | maxRep > 0 = resolveRepeatedLayout maxRep maxDef desc
     | otherwise = case (desc.colElementType, desc.colLogicalType) of
-        (Just phys@(INT64 _), Just (LT_TIMESTAMP f)) ->
+        (Just (INT64 _), Just (LT_TIMESTAMP f)) ->
             let (tps, ps) = timestampUnitScale (unField (unField f).timestamp_unit)
-             in FixedColumn (FixedLayout phys OutRaw64 1.0) (FreezeTimestamp tps ps)
-        (Just phys@(INT96 _), _) ->
-            FixedColumn (FixedLayout phys OutRaw96 1.0) FreezeInt96Timestamp
-        (Just phys@(INT32 _), Just (LT_DECIMAL f))
+             in FixedColumn (FixedTimestamp tps ps)
+        (Just (INT96 _), _) ->
+            FixedColumn FixedInt96Timestamp
+        (Just (INT32 _), Just (LT_DECIMAL f))
             | let dt = unField f
             , unField dt.decimal_precision <= 9 ->
                 let divisor = 10 ** fromIntegral (unField dt.decimal_scale)
-                 in FixedColumn (FixedLayout phys OutDecimal32ToDouble divisor) FreezeDouble
-        (Just phys@(INT64 _), Just (LT_DECIMAL f))
+                 in FixedColumn (FixedDecimal32 divisor)
+        (Just (INT64 _), Just (LT_DECIMAL f))
             | let dt = unField f
             , unField dt.decimal_precision <= 18 ->
                 let divisor = 10 ** fromIntegral (unField dt.decimal_scale)
-                 in FixedColumn (FixedLayout phys OutDecimal64ToDouble divisor) FreezeDouble
-        (Just phys@(INT32 _), _)
-            | widen && not nullable ->
-                let outKind = if is64BitInt then OutWidenInt32To64 else OutRaw32
-                 in FixedColumn (FixedLayout phys outKind 1.0) FreezeInt
+                 in FixedColumn (FixedDecimal64 divisor)
+        (Just (INT32 _), _)
+            | widen && not nullable -> FixedColumn FixedIntFrom32
             | otherwise ->
-                FixedColumn (FixedLayout phys OutRaw32 1.0) FreezeInt32
-        (Just phys@(INT64 _), _) -> case hint of
+                let policy = if widen then WidenIfNoNulls else KeepNarrow
+                 in FixedColumn (FixedInt32 policy)
+        (Just (INT64 _), _) -> case hint of
             NativeInt ->
-                FixedColumn (FixedLayout phys OutRaw64 1.0) FreezeInt
+                FixedColumn FixedIntFrom64
             NativeInteger ->
-                FixedColumn (FixedLayout phys OutRaw64 1.0) FreezeInteger
+                FixedColumn FixedInteger
             NativeDefault
                 | widen && not nullable ->
-                    FixedColumn (FixedLayout phys OutRaw64 1.0) FreezeInt
+                    FixedColumn FixedIntFrom64
                 | otherwise ->
-                    FixedColumn (FixedLayout phys OutRaw64 1.0) FreezeInt64
-        (Just phys@(BOOLEAN _), _) ->
-            FixedColumn (FixedLayout phys OutBoolByte 1.0) FreezeBool
-        (Just phys@(FLOAT _), _) ->
-            FixedColumn (FixedLayout phys OutRaw32 1.0) FreezeFloat
-        (Just phys@(DOUBLE _), _) ->
-            FixedColumn (FixedLayout phys OutRaw64 1.0) FreezeDouble
+                    let policy = if widen then WidenIfNoNulls else KeepNarrow
+                     in FixedColumn (FixedInt64 policy)
+        (Just (BOOLEAN _), _) ->
+            FixedColumn FixedBool
+        (Just (FLOAT _), _) ->
+            FixedColumn FixedFloat
+        (Just (DOUBLE _), _) ->
+            FixedColumn FixedDouble
         (Just phys@(BYTE_ARRAY _), _) ->
             BytesColumn (BytesLayout phys 0)
-        (Just phys@(FIXED_LEN_BYTE_ARRAY _), _) -> case desc.typeLength of
-            Nothing -> error "FIXED_LEN_BYTE_ARRAY requires type_length to be set"
-            Just tl -> BytesColumn (BytesLayout phys (fromIntegral tl))
+        (Just phys@(FIXED_LEN_BYTE_ARRAY _), _) ->
+            BytesColumn (BytesLayout phys (requireFixedByteLength desc))
         (Nothing, _) -> error "Column has no Parquet type"
   where
     maxRep = fromIntegral desc.maxRepetitionLevel :: Int
@@ -255,8 +305,33 @@ resolveRepeatedLayout maxRep maxDef desc
     | maxRep > 3 = error $ "Unsupported nesting depth: " <> show maxRep
     | otherwise = case desc.colElementType of
         Nothing -> error "Column has no Parquet type"
-        Just phys@(FIXED_LEN_BYTE_ARRAY _) -> case desc.typeLength of
-            Nothing -> error "FIXED_LEN_BYTE_ARRAY requires type_length to be set"
-            Just tl -> RepeatedColumn (RepeatedLayout phys (fromIntegral tl) maxRep maxDef)
+        Just phys@(FIXED_LEN_BYTE_ARRAY _) ->
+            RepeatedColumn
+                (RepeatedLayout phys (requireFixedByteLength desc) maxRep maxDef)
         Just phys ->
             RepeatedColumn (RepeatedLayout phys 0 maxRep maxDef)
+
+requireFixedByteLength :: ColumnDescription -> Int
+requireFixedByteLength desc = case desc.typeLength of
+    Nothing -> error "FIXED_LEN_BYTE_ARRAY requires type_length to be set"
+    Just tl
+        | tl <= 0 -> error "FIXED_LEN_BYTE_ARRAY requires positive type_length"
+        | otherwise -> fromIntegral tl
+
+renameExprColumns :: (T.Text -> T.Text) -> Expr a -> Expr a
+renameExprColumns f = go
+  where
+    go :: Expr b -> Expr b
+    go (Col name) = Col (f name)
+    go (CastWith name op g) = CastWith (f name) op g
+    go (CastExprWith op g e) = CastExprWith op g (go e)
+    go e@(Lit _) = e
+    go (Unary op e) = Unary op (go e)
+    go (Binary op l r) = Binary op (go l) (go r)
+    go (If c l r) = If (go c) (go l) (go r)
+    go (Agg s e) = Agg s (go e)
+    go (Over keys e) = Over (map f keys) (go e)
+    go e@(Var _) = e
+    go (Lam body) = Lam (go body)
+    go (App fn arg) = App (go fn) (go arg)
+    go e@(Prim _ _) = e

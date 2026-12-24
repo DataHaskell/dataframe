@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE MonoLocalBinds #-}
 {-# LANGUAGE OverloadedRecordDot #-}
@@ -11,8 +12,12 @@ module DataFrame.IO.Parquet.Metadata (
     parseFileMetadata,
     nativeTypeKeyPrefix,
     NativeTypeHint (..),
+    CatalogColumn (..),
+    ColumnCatalog (..),
+    buildColumnCatalog,
     leafOf,
     columnMatches,
+    resolveColumnName,
     nativeTypeKeyValues,
     nativeTypeHints,
     lookupNativeHint,
@@ -25,13 +30,19 @@ import qualified Data.ByteString as BS
 import Data.Either (fromRight)
 import Data.Int (Int32, Int64)
 import qualified Data.List as L
-import qualified Data.Map as Map
+import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
+import qualified Data.Vector as VB
 import DataFrame.IO.Parquet.Thrift (
     FileMetadata (..),
     KeyValue (..),
     unField,
+ )
+import DataFrame.IO.Parquet.Utils (
+    ColumnDescription,
+    generateColumnDescriptions,
+    getColumnNames,
  )
 import DataFrame.IO.Utils.RandomAccess (RandomAccess (readSuffix))
 import DataFrame.Internal.Column (Column, Columnable, columnTypeString)
@@ -57,13 +68,77 @@ data NativeTypeHint
 
 -- | The last dot-separated segment of a column path.
 leafOf :: T.Text -> T.Text
-leafOf = last . T.splitOn "."
+leafOf = snd . T.breakOnEnd "."
 
 -- | Match a requested column name against a full path or unique leaf name.
 columnMatches :: [T.Text] -> T.Text -> T.Text -> Bool
 columnMatches allNames requested name =
     name == requested
-        || (leafOf name == requested && requested `notElem` allNames)
+        || (leafOf name == requested && uniqueLeafMatch allNames requested == Just name)
+
+-- | Resolve a full path first, then fall back to an unambiguous leaf name.
+resolveColumnName :: [T.Text] -> T.Text -> Maybe T.Text
+resolveColumnName allNames requested
+    | requested `elem` allNames = Just requested
+    | otherwise = uniqueLeafMatch allNames requested
+
+uniqueLeafMatch :: [T.Text] -> T.Text -> Maybe T.Text
+uniqueLeafMatch allNames requested =
+    case filter (\name -> leafOf name == requested) allNames of
+        [name] -> Just name
+        _ -> Nothing
+
+-- | Schema metadata and type hint for one leaf column.
+data CatalogColumn = CatalogColumn
+    { name :: !T.Text
+    , description :: !ColumnDescription
+    , hint :: !NativeTypeHint
+    }
+
+-- | Pre-indexed leaf columns, type hints, and unambiguous name lookups.
+data ColumnCatalog = ColumnCatalog
+    { columns :: !(VB.Vector CatalogColumn)
+    , nameToIndex :: !(Map.Map T.Text Int)
+    , knownNames :: ![T.Text]
+    }
+
+-- | Index a Parquet file's schema, hints, and unambiguous leaf aliases once.
+buildColumnCatalog :: FileMetadata -> ColumnCatalog
+buildColumnCatalog metadata
+    | length allNames /= length descs =
+        error
+            ( "Column schema metadata mismatch: "
+                <> show (length allNames)
+                <> " names but "
+                <> show (length descs)
+                <> " descriptions"
+            )
+    | otherwise =
+        ColumnCatalog
+            { columns =
+                VB.fromList
+                    [ CatalogColumn name desc (lookupNativeHint hintSchema name)
+                    | (name, desc) <- zip allNames descs
+                    ]
+            , nameToIndex = Map.union fullMap leafMap
+            , knownNames = L.nub (allNames ++ map fst uniqueLeafAliases)
+            }
+  where
+    schemaElems = unField metadata.schema
+    allNames = getColumnNames (drop 1 schemaElems)
+    descs = generateColumnDescriptions schemaElems
+    hintSchema = nativeTypeHints metadata
+    fullMap = Map.fromList (reverse (zip allNames [0 ..]))
+    leafCounts = Map.fromListWith (+) [(leafOf name, 1 :: Int) | name <- allNames]
+    uniqueLeafAliases =
+        [ (leaf, idx)
+        | (idx, name) <- zip [0 ..] allNames
+        , let leaf = leafOf name
+        , leaf /= name
+        , Map.findWithDefault 0 leaf leafCounts == 1
+        , Map.notMember leaf fullMap
+        ]
+    leafMap = Map.fromList uniqueLeafAliases
 
 -- | The type stamp for every column of @df@, as footer key-value pairs.
 nativeTypeKeyValues :: [T.Text] -> DataFrame -> [(T.Text, T.Text)]

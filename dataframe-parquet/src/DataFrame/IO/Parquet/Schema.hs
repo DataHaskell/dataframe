@@ -13,7 +13,7 @@ module DataFrame.IO.Parquet.Schema (
     schemaElemToColumn,
     emptyColumnForType,
     emptyNullableColumnForType,
-    emptyColumnForDescription,
+    emptyRepeatedColumn,
 ) where
 
 import Data.Int (Int32, Int64)
@@ -21,10 +21,7 @@ import qualified Data.Maybe as Maybe
 import qualified Data.Set as S
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
-import DataFrame.IO.Parquet.Metadata (NativeTypeHint (..))
 import DataFrame.IO.Parquet.Thrift (
-    DecimalType (..),
-    LogicalType (..),
     SchemaElement,
     ThriftType (..),
     name,
@@ -32,7 +29,6 @@ import DataFrame.IO.Parquet.Thrift (
     schematype,
     unField,
  )
-import DataFrame.IO.Parquet.Utils (ColumnDescription (..))
 import DataFrame.Internal.Column (Column, Columnable, fromList)
 import DataFrame.Internal.DataFrame (DataFrame, fromColumns)
 
@@ -79,40 +75,6 @@ emptyNullableColumnForType = \case
     Just (BYTE_ARRAY _) -> fromList @(Maybe T.Text) []
     Just (FIXED_LEN_BYTE_ARRAY _) -> fromList @(Maybe T.Text) []
     other -> error $ "Unsupported parquet type for column: " <> show other
-
--- | Build an empty 'Column' matching a decoded column's full resolved type.
-emptyColumnForDescription ::
-    Bool -> NativeTypeHint -> ColumnDescription -> Column
-emptyColumnForDescription widen hint desc
-    | maxRep > 0 = emptyRepeatedColumn maxRep (colElementType desc)
-    | otherwise = case (colElementType desc, colLogicalType desc) of
-        (Just (INT64 _), Just (LT_TIMESTAMP _)) -> emptyCol @UTCTime nullable
-        (Just (INT96 _), _) -> emptyCol @UTCTime nullable
-        (Just (INT32 _), Just (LT_DECIMAL f))
-            | unField (unField f).decimal_precision <= 9 -> emptyCol @Double nullable
-        (Just (INT64 _), Just (LT_DECIMAL f))
-            | unField (unField f).decimal_precision <= 18 -> emptyCol @Double nullable
-        (Just (INT32 _), _)
-            | widen && not nullable -> fromList @Int []
-            | otherwise -> emptyCol @Int32 nullable
-        (Just (INT64 _), _) -> case hint of
-            NativeInt -> emptyCol @Int nullable
-            NativeInteger -> emptyCol @Integer nullable
-            NativeDefault
-                | widen && not nullable -> fromList @Int []
-                | otherwise -> emptyCol @Int64 nullable
-        (Just (BOOLEAN _), _) -> emptyCol @Bool nullable
-        (Just (FLOAT _), _) -> emptyCol @Float nullable
-        (Just (DOUBLE _), _) -> emptyCol @Double nullable
-        (Just (BYTE_ARRAY _), _) -> emptyCol @T.Text nullable
-        (Just (FIXED_LEN_BYTE_ARRAY _), _) -> emptyCol @T.Text nullable
-        (other, _) -> error $ "Unsupported parquet type for column: " <> show other
-  where
-    maxRep = fromIntegral (maxRepetitionLevel desc) :: Int
-    nullable = maxDefinitionLevel desc > 0
-    emptyCol :: forall a. (Columnable a, Columnable (Maybe a)) => Bool -> Column
-    emptyCol True = fromList @(Maybe a) []
-    emptyCol False = fromList @a []
 
 emptyRepeatedColumn :: Int -> Maybe ThriftType -> Column
 emptyRepeatedColumn maxRep ty = case ty of

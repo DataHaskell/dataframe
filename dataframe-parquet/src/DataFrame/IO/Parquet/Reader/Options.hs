@@ -1,7 +1,11 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE OverloadedRecordDot #-}
+
 module DataFrame.IO.Parquet.Reader.Options (
     ParquetReadOptions (..),
     defaultParquetReadOptions,
     applyReadOptions,
+    applyPostDecodePlan,
     applyPredicate,
     applySelectedColumns,
     applyRowRange,
@@ -10,6 +14,7 @@ module DataFrame.IO.Parquet.Reader.Options (
 
 import qualified Data.Text as T
 import qualified Data.Vector as Vector
+import DataFrame.IO.Parquet.Reader.Types (PostDecodePlan (..))
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.DataFrame (DataFrame (..))
 import DataFrame.Internal.Expression (Expr)
@@ -26,7 +31,7 @@ data ParquetReadOptions = ParquetReadOptions
     , safeColumns :: Bool
     -- ^ Promote every column to OptionalColumn after read.
     , widenIntegers :: Bool
-    -- ^ Decode INT32 and INT64 columns as 'Int'.
+    -- ^ Widen INT32 and INT64 columns without nulls to 'Int'.
     , parallel :: Bool
     -- ^ Decode row groups concurrently using every RTS capability.
     }
@@ -47,28 +52,41 @@ defaultParquetReadOptions =
 -- | Slice a decoded 'DataFrame' to the configured row range.
 applyRowRange :: ParquetReadOptions -> DataFrame -> DataFrame
 applyRowRange opts df =
-    maybe df (`DS.range` df) (rowRange opts)
+    maybe df (`DS.range` df) opts.rowRange
 
 -- | Project a decoded 'DataFrame' to the configured column list.
 applySelectedColumns :: ParquetReadOptions -> DataFrame -> DataFrame
 applySelectedColumns opts df =
-    maybe df (`DS.select` df) (selectedColumns opts)
+    maybe df (`DS.select` df) opts.selectedColumns
 
 -- | Filter a decoded 'DataFrame' using the configured predicate.
 applyPredicate :: ParquetReadOptions -> DataFrame -> DataFrame
 applyPredicate opts df =
-    maybe df (`DS.filter` df) (predicate opts)
+    maybe df (`DS.filter` df) opts.predicate
 
 -- | Promote every column to 'OptionalColumn' when @safeColumns@ is set.
 applySafeRead :: ParquetReadOptions -> DataFrame -> DataFrame
-applySafeRead opts df
-    | safeColumns opts = df{columns = Vector.map DI.ensureOptional (columns df)}
+applySafeRead opts = promoteSafeColumns opts.safeColumns
+
+promoteSafeColumns :: Bool -> DataFrame -> DataFrame
+promoteSafeColumns enabled df
+    | enabled = df{columns = Vector.map DI.ensureOptional (columns df)}
     | otherwise = df
 
 -- | Apply predicate, projection, row slicing, and safe-column promotion.
 applyReadOptions :: ParquetReadOptions -> DataFrame -> DataFrame
 applyReadOptions opts =
-    applySafeRead opts
-        . applyRowRange opts
-        . applySelectedColumns opts
-        . applyPredicate opts
+    applyPostDecodePlan
+        PostDecodePlan
+            { predicate = opts.predicate
+            , selectedColumns = opts.selectedColumns
+            , rowRange = opts.rowRange
+            , safeRead = opts.safeColumns
+            }
+
+applyPostDecodePlan :: PostDecodePlan -> DataFrame -> DataFrame
+applyPostDecodePlan plan =
+    promoteSafeColumns plan.safeRead
+        . maybe id DS.range plan.rowRange
+        . maybe id DS.select plan.selectedColumns
+        . maybe id DS.filter plan.predicate

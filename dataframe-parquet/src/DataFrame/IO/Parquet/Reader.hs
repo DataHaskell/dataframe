@@ -6,6 +6,7 @@ module DataFrame.IO.Parquet.Reader (
     decodeParquet,
 ) where
 
+import Control.Exception (evaluate)
 import qualified Data.Map as Map
 import qualified Data.Vector as VB
 import qualified Data.Vector.Mutable as VBM
@@ -15,12 +16,13 @@ import DataFrame.IO.Parquet.Metadata (parseFileMetadata)
 import DataFrame.IO.Parquet.Reader.Buffer (
     ColumnBuffer,
     decodeSliceInto,
+    emptyColumnForLayout,
     freezeIntoColumn,
     withColumnBuffers,
  )
 import DataFrame.IO.Parquet.Reader.Options (
     ParquetReadOptions (..),
-    applyReadOptions,
+    applyPostDecodePlan,
  )
 import DataFrame.IO.Parquet.Reader.Plan (buildReadPlan)
 import DataFrame.IO.Parquet.Reader.Scheduler (WorkItem (..), runWorkQueue)
@@ -31,7 +33,6 @@ import DataFrame.IO.Parquet.Reader.Types (
     ReadPlan (..),
     WorkerScratch,
  )
-import DataFrame.IO.Parquet.Schema (emptyColumnForDescription)
 import DataFrame.IO.Parquet.Thrift (FileMetadata)
 import DataFrame.IO.Utils.RandomAccess (runReaderIO, withMMappedFile)
 import DataFrame.Internal.Column (Column)
@@ -43,7 +44,8 @@ readParquetFile :: ParquetReadOptions -> FilePath -> IO DataFrame
 readParquetFile opts path =
     withMMappedFile path $ \bytes -> do
         metadata <- runReaderIO parseFileMetadata bytes
-        decodeParquet opts metadata bytes
+        frame <- decodeParquet opts metadata bytes
+        evaluate frame
 
 -- | Decode a Parquet file from a contiguous byte vector using its metadata.
 decodeParquet ::
@@ -51,7 +53,7 @@ decodeParquet ::
 decodeParquet opts metadata bytes = do
     let basePlan = buildReadPlan opts metadata
     if basePlan.totalRows == 0
-        then pure (applyReadOptions basePlan.postOptions (emptyDataFrame basePlan))
+        then pure (applyPostDecodePlan basePlan.postDecode (emptyDataFrame basePlan))
         else do
             plan <-
                 if opts.parallel
@@ -59,7 +61,8 @@ decodeParquet opts metadata bytes = do
                     else pure basePlan
             withColumnBuffers plan $ \buffers -> do
                 frozenColumns <- runDecodePlan opts.parallel bytes plan buffers
-                pure (applyReadOptions plan.postOptions (assembleDataFrame plan frozenColumns))
+                pure
+                    (applyPostDecodePlan plan.postDecode (assembleDataFrame plan frozenColumns))
 
 -- | Build an empty 'DataFrame' whose columns match every planned output type.
 emptyDataFrame :: ReadPlan -> DataFrame
@@ -67,11 +70,7 @@ emptyDataFrame plan =
     assembleDataFrame plan (VB.map emptyCol plan.columnPlans)
   where
     emptyCol :: ColumnPlan -> Column
-    emptyCol colPlan =
-        emptyColumnForDescription
-            colPlan.widenIntegers
-            colPlan.nativeHint
-            colPlan.description
+    emptyCol colPlan = emptyColumnForLayout colPlan.layout
 
 -- | Wrap decoded column vectors into a 'DataFrame' without copying.
 assembleDataFrame :: ReadPlan -> VB.Vector Column -> DataFrame
@@ -106,11 +105,12 @@ runDecodePlan useParallel bytes plan buffers = do
             ]
     runWorkQueue useParallel withWorkerScratch decodeItems
     frozenColumns <- VBM.new (VB.length plan.columnPlans)
-    let freezeItems =
+    let parFreeze = useParallel && VB.length plan.columnPlans == 1
+        freezeItems =
             [ WorkItem
                 { weight = VB.sum (VB.map (.uncompressedBytes) colPlan.slices)
                 , run = \() -> do
-                    column <- freezeIntoColumn useParallel plan.totalRows colPlan buffer
+                    column <- freezeIntoColumn parFreeze plan.totalRows colPlan buffer
                     VBM.write frozenColumns colPlan.columnIndex column
                 }
             | (colPlan, buffer) <- paired

@@ -1,11 +1,12 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
 
 -- | Tests for the writer-buffer logic in "DataFrame.IO.Utils.RandomAccess".
 module Main where
 
-import Control.Exception (SomeException, catch, evaluate)
+import Control.Exception (SomeException, catch, evaluate, try)
 import qualified Data.ByteString as BS
 import Data.List (sortOn)
 import qualified System.Exit as Exit
@@ -14,18 +15,34 @@ import System.IO.Temp (withSystemTempDirectory)
 import Test.HUnit
 
 import Control.Monad (unless)
+import Control.Monad.IO.Class (liftIO)
 import Control.Monad.ST (stToIO)
+import Data.Foldable (toList)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Int (Int32, Int64)
-import Data.Maybe (fromJust)
+import Data.Maybe (fromJust, listToMaybe)
 import qualified Data.Text as T
+import qualified Data.Text.Array as TA
+import Data.Time.Calendar (fromGregorian)
+import DataFrame.Errors (DataFrameException (ColumnsNotFoundException))
 import DataFrame.IO.Parquet (
     ParquetReadOptions (..),
     defaultParquetReadOptions,
+    readMetadataFromPath,
     readParquet,
     readParquetFiles,
     readParquetWithOpts,
     _readParquetWithOpts,
  )
+import DataFrame.IO.Parquet.Metadata (leafOf)
+import DataFrame.IO.Parquet.Reader (readParquetFile)
+import DataFrame.IO.Parquet.Reader.Buffer (emptyColumnForLayout)
+import DataFrame.IO.Parquet.Reader.Plan (buildReadPlan)
+import DataFrame.IO.Parquet.Reader.Pruning (rowGroupMayMatch)
+import qualified DataFrame.IO.Parquet.Reader.Types as Reader
+import DataFrame.IO.Parquet.Thrift (unField)
+import qualified DataFrame.IO.Parquet.Thrift as Thrift
+import DataFrame.IO.Parquet.Time (dayToJulianDay, julianDayToDay)
 import DataFrame.IO.Parquet.Writer (
     ParquetWriteOptions (..),
     defaultParquetWriteOptions,
@@ -33,16 +50,19 @@ import DataFrame.IO.Parquet.Writer (
     writeParquetWithOptions,
  )
 import DataFrame.IO.Utils.RandomAccess
-import DataFrame.Internal.Column (columnTypeString, fromList)
+import DataFrame.Internal.Column (Column (..), columnTypeString, fromList)
 import DataFrame.Internal.DataFrame (
     DataFrame,
     columnNames,
     fromColumns,
     getColumn,
  )
+import DataFrame.Internal.Expression (getColumns)
+import DataFrame.Internal.Expression.Operators (col, lit, (.==.), (.||.))
 import DataFrame.Operations.Subset (range, select)
 import qualified DataFrame.Typed.IO.Parquet as Typed
 import qualified DataFrame.Typed.Operations as DT
+import Pinch (Enumeration (..), putField)
 import System.Directory (listDirectory)
 
 directWrites :: Test
@@ -276,10 +296,332 @@ dottedColumnNames = TestCase $
             Typed.readParquet @'[ '("sepal.length", Double), '("variety", T.Text)] out
         assertEqual "the typed reader projects a dotted schema" 3 (DT.nRows typed)
 
+modularReaderProjection :: Test
+modularReaderProjection = TestCase $ withSystemTempDirectory "dfpq-projection" $ \dir -> do
+    let out = dir </> "projection.parquet"
+        df =
+            fromColumns
+                [ ("left.unique", fromList [1 :: Int32])
+                , ("left.shared", fromList [2 :: Int32])
+                , ("right.shared", fromList [3 :: Int32])
+                , ("right.exact", fromList [4 :: Int32])
+                , ("exact", fromList [5 :: Int32])
+                ]
+        opts names =
+            defaultParquetReadOptions{selectedColumns = Just names, rowRange = Just (0, 0)}
+    writeParquet out df
+    projected <- readParquetFile (opts ["unique", "exact"]) out
+    assertEqual
+        "leaf aliases resolve to canonical names"
+        ["left.unique", "exact"]
+        (columnNames projected)
+    deduped <- readParquetFile (opts ["unique", "left.unique"]) out
+    assertEqual
+        "alias plus full name deduplicates to one canonical column"
+        ["left.unique"]
+        (columnNames deduped)
+    metadata <- readMetadataFromPath out
+    let predPlan =
+            buildReadPlan
+                defaultParquetReadOptions{predicate = Just (col @Int32 "unique" .==. lit 1)}
+                metadata
+    assertEqual
+        "predicate leaf alias rewrites to canonical column name"
+        (Just ["left.unique"])
+        (fmap getColumns predPlan.postDecode.predicate)
+    badPred <-
+        try @DataFrameException $
+            evaluate $
+                buildReadPlan
+                    defaultParquetReadOptions{predicate = Just (col @Int32 "shared" .==. lit 1)}
+                    metadata
+    case badPred of
+        Left (ColumnsNotFoundException missing _ known) -> do
+            assertEqual "ambiguous predicate leaf rejected" ["shared"] missing
+            assertBool "ambiguous leaf not listed as known" ("shared" `notElem` known)
+        Left err -> assertFailure ("expected ambiguous predicate error, got " <> show err)
+        Right _ -> assertFailure "expected ambiguous predicate error, got ReadPlan"
+    result <- try @DataFrameException (readParquetFile (opts ["shared"]) out)
+    case result of
+        Left (ColumnsNotFoundException missing _ known) -> do
+            assertEqual "ambiguous leaf" ["shared"] missing
+            assertBool "ambiguous leaf excluded from known names" ("shared" `notElem` known)
+        other -> assertFailure ("expected an ambiguous leaf error, got " <> show other)
+
+modularReaderDictionaryOffset :: Test
+modularReaderDictionaryOffset = TestCase $ withSystemTempDirectory "dfpq-dictionary-offset" $ \dir -> do
+    let out = dir </> "dict.parquet"
+    writeParquet out (fromColumns [("x", fromList [1 :: Int32])])
+    metadata <- readMetadataFromPath out
+    let ranges offset =
+            let patched = mapChunkMetadata (patchOffset offset) metadata
+                plan = buildReadPlan defaultParquetReadOptions patched
+             in [ slice.pages
+                | column <- toList plan.columnPlans
+                , slice <- toList column.slices
+                ]
+        patchOffset offset chunk =
+            chunk
+                { Thrift.cmd_dictionary_page_offset = putField (Just offset)
+                , Thrift.cmd_data_page_offset = putField 24
+                , Thrift.cmd_total_compressed_size = putField 100
+                }
+    assertEqual
+        "zero offset is not a dictionary"
+        [Reader.RawSlice Nothing (Range 24 100)]
+        (ranges 0)
+    assertEqual
+        "offset inside magic is not a dictionary"
+        [Reader.RawSlice Nothing (Range 24 100)]
+        (ranges 3)
+    assertEqual
+        "offset after magic is a dictionary"
+        [Reader.RawSlice (Just (Range 4 20)) (Range 24 80)]
+        (ranges 4)
+
+modularReaderDisjunction :: Test
+modularReaderDisjunction = TestCase $ withSystemTempDirectory "dfpq-disjunction" $ \dir -> do
+    let out = dir </> "stats.parquet"
+    writeParquet out $
+        fromColumns [("i32", fromList [1 :: Int32]), ("i64", fromList [-1 :: Int64])]
+    metadata <- mapChunkMetadata setBounds <$> readMetadataFromPath out
+    let i32 = col @Int32 "i32"
+        i64 = col @Int64 "i64"
+        mayMatch expr =
+            any
+                (\group -> rowGroupMayMatch metadata group expr)
+                (unField metadata.row_groups)
+    assertBool
+        "both branches rule out the group"
+        (not (mayMatch ((i32 .==. lit 2) .||. (lit 2 .==. i64))))
+    assertBool
+        "signed Int64 bounds retain the group"
+        (mayMatch ((i32 .==. lit 2) .||. (lit (-1) .==. i64)))
+    assertBool
+        "Int32 bounds retain the group"
+        (mayMatch ((i32 .==. lit 1) .||. (lit 2 .==. i64)))
+  where
+    setBounds chunk = case unField chunk.cmd_type of
+        Thrift.INT32 _ -> withBounds (BS.pack [1, 0, 0, 0])
+        Thrift.INT64 _ -> withBounds (BS.replicate 8 255)
+        _ -> chunk
+      where
+        withBounds bytes =
+            let stats =
+                    Thrift.Statistics
+                        { Thrift.stats_max = putField Nothing
+                        , Thrift.stats_min = putField Nothing
+                        , Thrift.stats_null_count = putField Nothing
+                        , Thrift.stats_distinct_count = putField Nothing
+                        , Thrift.stats_max_value = putField (Just bytes)
+                        , Thrift.stats_min_value = putField (Just bytes)
+                        , Thrift.stats_is_max_value_exact = putField Nothing
+                        , Thrift.stats_is_min_value_exact = putField Nothing
+                        }
+             in chunk{Thrift.cmd_statistics = putField (Just stats)}
+
+mapChunkMetadata ::
+    (Thrift.ColumnMetaData -> Thrift.ColumnMetaData) ->
+    Thrift.FileMetadata ->
+    Thrift.FileMetadata
+mapChunkMetadata f metadata =
+    metadata
+        { Thrift.row_groups = putField (map updateGroup (unField metadata.row_groups))
+        }
+  where
+    updateGroup group =
+        group{Thrift.rg_columns = putField (map updateChunk (unField group.rg_columns))}
+    updateChunk chunk =
+        chunk{Thrift.cc_meta_data = putField (fmap f (unField chunk.cc_meta_data))}
+
+readerIOApplicativeOrder :: Test
+readerIOApplicativeOrder = TestCase $ do
+    events <- newIORef []
+    let record event = liftIO $ modifyIORef' events (<> [event])
+    _ <- runReaderIO ((,) <$> record "function" <*> record "argument") ()
+    assertEqual "applicative effects run left to right" ["function", "argument"]
+        =<< readIORef events
+
+readerValidation :: Test
+readerValidation = TestCase $ withSystemTempDirectory "dfpq-validation" $ \dir -> do
+    let out = dir </> "validation.parquet"
+    writeParquet out (fromColumns [("x", fromList [1 :: Int32])])
+    metadata <- readMetadataFromPath out
+    let group = fromJust (listToMaybe (unField metadata.row_groups))
+        totalRows opts = Reader.totalRows (buildReadPlan opts metadata)
+    mapM_
+        ( \rowRange ->
+            assertEqual
+                ("empty range " <> show rowRange)
+                0
+                (totalRows defaultParquetReadOptions{rowRange = Just rowRange})
+        )
+        [(-5, -1), (2, 1), (0, 0)]
+    let withZero =
+            metadata
+                { Thrift.row_groups =
+                    putField [group{Thrift.rg_num_rows = putField 0}, group]
+                }
+        zeroPlan = buildReadPlan defaultParquetReadOptions withZero
+    assertEqual "zero-row groups do not add rows" 1 zeroPlan.totalRows
+    assertEqual
+        "zero-row groups do not add slices"
+        [1]
+        [Prelude.length column.slices | column <- toList zeroPlan.columnPlans]
+    let negative =
+            metadata
+                { Thrift.row_groups =
+                    putField [group{Thrift.rg_num_rows = putField (-1)}]
+                }
+    negativeResult <-
+        try @SomeException $
+            evaluate (Reader.totalRows (buildReadPlan defaultParquetReadOptions negative))
+    assertBool "negative row counts are rejected" $
+        case negativeResult of
+            Left _ -> True
+            Right _ -> False
+    let fixedLenMetadata repeated typeLength =
+            metadata
+                { Thrift.schema = putField (map patch (unField metadata.schema))
+                }
+          where
+            patch element = case unField element.schematype of
+                Just (Thrift.INT32 _) ->
+                    element
+                        { Thrift.schematype =
+                            putField (Just (Thrift.FIXED_LEN_BYTE_ARRAY Enumeration))
+                        , Thrift.type_length = putField (Just typeLength)
+                        , Thrift.repetition_type =
+                            if repeated
+                                then putField (Just (Thrift.REPEATED Enumeration))
+                                else element.repetition_type
+                        }
+                _ -> element
+        forceLayouts patched =
+            evaluate $
+                foldr
+                    (seq . Reader.layout)
+                    ()
+                    (buildReadPlan defaultParquetReadOptions patched).columnPlans
+    mapM_
+        ( \(repeated, typeLength) -> do
+            result <-
+                try @SomeException $
+                    forceLayouts (fixedLenMetadata repeated typeLength)
+            assertBool
+                ("fixed byte length rejected: " <> show (repeated, typeLength))
+                (case result of Left _ -> True; Right _ -> False)
+        )
+        [(False, 0), (False, -1), (True, 0), (True, -1)]
+
+chunkBufferRejectsOutOfBounds :: Test
+chunkBufferRejectsOutOfBounds = TestCase $ do
+    let buffer = ChunkBuffer 10 (BS.pack [1, 2, 3, 4])
+        readRange range = runReaderIO (readBytes range) buffer >>= evaluate
+    valid <- readRange (Range 10 4)
+    assertEqual "valid chunk read" (BS.pack [1, 2, 3, 4]) valid
+    mapM_
+        ( \range -> do
+            result <- try @SomeException (readRange range)
+            assertBool ("out-of-bounds range rejected: " <> show range) $
+                case result of
+                    Left _ -> True
+                    Right _ -> False
+        )
+        [Range 9 0, Range 10 (-1), Range 14 1, Range 15 0]
+
+emptyColumnsUseObservedNullability :: Test
+emptyColumnsUseObservedNullability = TestCase $ do
+    let bytesLayout =
+            Reader.BytesColumn
+                (Reader.BytesLayout (Thrift.BYTE_ARRAY Enumeration) 0)
+        textColumn = emptyColumnForLayout bytesLayout
+    case textColumn of
+        PackedText Nothing _ -> pure ()
+        _ -> assertFailure "empty byte-array column is not non-null PackedText"
+    assertEqual "empty text type" "Text" (columnTypeString textColumn)
+    assertEqual
+        "empty narrow integer type"
+        "Int32"
+        ( columnTypeString $
+            emptyColumnForLayout $
+                Reader.FixedColumn (Reader.FixedInt32 Reader.KeepNarrow)
+        )
+    assertEqual
+        "empty widened integer type"
+        "Int"
+        ( columnTypeString $
+            emptyColumnForLayout $
+                Reader.FixedColumn (Reader.FixedInt32 Reader.WidenIfNoNulls)
+        )
+
+memoryBufferRejectsNegativePositions :: Test
+memoryBufferRejectsNegativePositions = TestCase $ do
+    buffer <- stToIO (mallocBuffer 0)
+    negativeCapacity <- try @SomeException (stToIO (ensureCapacity buffer (-1)))
+    assertBool "negative capacity rejected" $
+        case negativeCapacity of
+            Left _ -> True
+            Right _ -> False
+    mapM_
+        ( \writeAt -> do
+            result <- try @SomeException writeAt
+            assertBool "negative write position rejected" $
+                case result of
+                    Left _ -> True
+                    Right _ -> False
+        )
+        [stToIO (writeWord32At buffer (-1) 0), stToIO (writeWord64At buffer (-1) 0)]
+    let source = TA.run (TA.new 1)
+    negativeOffset <-
+        try @SomeException (stToIO (appendTextArraySlice buffer source (-1) 0))
+    assertBool "negative text array offset rejected" $
+        case negativeOffset of
+            Left _ -> True
+            Right _ -> False
+
+julianDayRoundTrip :: Test
+julianDayRoundTrip = TestCase $ do
+    let days =
+            [ fromGregorian 1850 1 1
+            , fromGregorian 1899 12 31
+            , fromGregorian 1970 1 1
+            , fromGregorian 2000 2 29
+            , fromGregorian 2024 6 15
+            ]
+    mapM_
+        (\day -> assertEqual (show day) day (julianDayToDay (dayToJulianDay day)))
+        days
+
+leafOfEdgeCases :: Test
+leafOfEdgeCases = TestCase $ do
+    assertEqual "nested path" "c" (leafOf "a.b.c")
+    assertEqual "plain name" "plain" (leafOf "plain")
+    assertEqual "empty name" "" (leafOf "")
+    assertEqual "trailing separator" "" (leafOf "a.")
+
 tests :: Test
 tests =
     TestList
         [ TestLabel "dotted column names project by full name" dottedColumnNames
+        , TestLabel "leaf names handle separator edge cases" leafOfEdgeCases
+        , TestLabel "modular reader resolves projection aliases" modularReaderProjection
+        , TestLabel
+            "modular reader ignores dictionary sentinels"
+            modularReaderDictionaryOffset
+        , TestLabel
+            "modular reader prunes signed integer disjunctions"
+            modularReaderDisjunction
+        , TestLabel "ReaderIO applicative sequencing" readerIOApplicativeOrder
+        , TestLabel "reader validates plans and ranges" readerValidation
+        , TestLabel "ChunkBuffer rejects invalid ranges" chunkBufferRejectsOutOfBounds
+        , TestLabel
+            "empty columns use observed nullability"
+            emptyColumnsUseObservedNullability
+        , TestLabel
+            "MemoryBuffer rejects negative positions"
+            memoryBufferRejectsNegativePositions
+        , TestLabel "Julian day conversion round-trips" julianDayRoundTrip
         , TestLabel "direct buffer writes" directWrites
         , TestLabel "direct buffer-to-buffer flush" directBufferFlush
         , TestLabel "direct buffer-to-file flush" directFileFlush

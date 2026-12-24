@@ -10,20 +10,24 @@ module DataFrame.IO.Parquet.Reader.Pruning (
 
 import qualified Data.ByteString as BS
 import Data.Int (Int32, Int64)
-import qualified Data.List as L
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import Data.Type.Equality (testEquality, (:~:) (Refl))
+import qualified Data.Vector as VB
 import DataFrame.IO.Parquet.Dictionary (word32At, word64At)
 import DataFrame.IO.Parquet.Metadata (
+    CatalogColumn (..),
+    ColumnCatalog (..),
     NativeTypeHint (..),
-    columnMatches,
-    lookupNativeHint,
-    nativeTypeHints,
+    buildColumnCatalog,
  )
 import DataFrame.IO.Parquet.Reader.Options (ParquetReadOptions (..))
+import DataFrame.IO.Parquet.Reader.Types (ValidatedRowGroup (..))
 import DataFrame.IO.Parquet.Thrift (
     ColumnChunk (..),
     ColumnMetaData (..),
+    ConvertedType (..),
     FileMetadata (..),
     IntType (..),
     LogicalType (..),
@@ -32,74 +36,93 @@ import DataFrame.IO.Parquet.Thrift (
     ThriftType (..),
     unField,
  )
-import DataFrame.IO.Parquet.Utils (
-    ColumnDescription (..),
-    generateColumnDescriptions,
-    getColumnNames,
- )
+import DataFrame.IO.Parquet.Utils (ColumnDescription (..))
 import DataFrame.Internal.Expression (
     BinOpId (..),
     BinaryOp (binaryId),
     Expr (..),
     builtinOf,
  )
-import Type.Reflection (typeRep)
+import Type.Reflection (TypeRep, typeRep)
 
 -- | Prune row groups by predicate statistics and (without predicate) rowRange.
 pruneRowGroups ::
-    ParquetReadOptions -> FileMetadata -> [RowGroup] -> ([Int], ParquetReadOptions)
-pruneRowGroups opts metadata rowGroups =
-    case (opts.predicate, opts.rowRange) of
-        (Nothing, Nothing) ->
-            ([0 .. length rowGroups - 1], opts)
-        (Nothing, Just (startRow, endRow)) ->
-            let allRows = map (fromIntegral . unField . rg_num_rows) rowGroups
-                allOffsets = scanl (+) 0 allRows
+    ParquetReadOptions ->
+    ColumnCatalog ->
+    VB.Vector ValidatedRowGroup ->
+    (VB.Vector ValidatedRowGroup, Maybe (Int, Int))
+pruneRowGroups opts catalog rowGroups = case (opts.predicate, opts.rowRange) of
+    (Nothing, Nothing) ->
+        ( select [g | g <- indices, allRows VB.! g > 0]
+        , Nothing
+        )
+    (Nothing, Just (startRow, endRow))
+        | startRow >= endRow || endRow <= 0 -> (VB.empty, Nothing)
+        | otherwise ->
+            let s = max 0 startRow
+                allOffsets = VB.prescanl' (+) 0 allRows
                 groups =
                     [ g
-                    | (g, off, n) <- zip3 [0 ..] allOffsets allRows
-                    , off < endRow
-                    , off + n > startRow
+                    | g <- indices
+                    , let off = allOffsets VB.! g
+                    , let n = allRows VB.! g
+                    , n > 0
+                    , off < toInteger endRow
+                    , off + n > toInteger s
                     ]
                 base = case groups of
                     [] -> 0
-                    (g : _) -> allOffsets !! g
-             in (groups, opts{rowRange = Just (startRow - base, endRow - base)})
-        -- With a predicate, rowRange indexes filtered rows so only stats prune.
-        (Just expr, _) ->
-            let groups =
-                    [ g
-                    | (g, rg) <- zip [0 ..] rowGroups
-                    , rowGroupMayMatch metadata rg expr
-                    ]
-             in (groups, opts)
+                    (g : _) -> allOffsets VB.! g
+                rebased =
+                    ( fromInteger (toInteger s - base)
+                    , fromInteger (toInteger endRow - base)
+                    )
+             in (select groups, Just rebased)
+    -- With a predicate, rowRange indexes filtered rows so only stats prune.
+    (Just expr, range) ->
+        let groups =
+                [ g
+                | g <- indices
+                , allRows VB.! g > 0
+                , rowGroupMayMatchWithCatalog catalog (rowGroups VB.! g).chunks expr
+                ]
+         in (select groups, range)
+  where
+    indices = [0 .. VB.length rowGroups - 1]
+    allRows = VB.map (.rowCount) rowGroups
+    select = VB.map (rowGroups VB.!) . VB.fromList
 
 -- | Conservative check: False only when row-group stats rule out the predicate.
 rowGroupMayMatch :: FileMetadata -> RowGroup -> Expr Bool -> Bool
-rowGroupMayMatch metadata rg = go
-  where
-    allNames = getColumnNames (drop 1 (unField metadata.schema))
-    chunks = unField rg.rg_columns
+rowGroupMayMatch metadata rg =
+    rowGroupMayMatchWithCatalog
+        (buildColumnCatalog metadata)
+        (VB.fromList (unField rg.rg_columns))
 
+rowGroupMayMatchWithCatalog ::
+    ColumnCatalog -> VB.Vector ColumnChunk -> Expr Bool -> Bool
+rowGroupMayMatchWithCatalog catalog chunks = go
+  where
     go :: Expr Bool -> Bool
     go (Binary op l r)
-        | Just tag <- builtinOf (binaryId op)
-        , tag `elem` [BAnd, BNullAnd] = case (l, r) of
-            (l' :: Expr lt, r' :: Expr rt)
-                | Just Refl <- testEquality (typeRep @lt) (typeRep @Bool)
-                , Just Refl <- testEquality (typeRep @rt) (typeRep @Bool) ->
-                    go l' && go r'
-            _ -> True
-        | otherwise = case (l, r) of
-            (Col name :: Expr lt, Lit (v :: rt))
-                | Just Refl <- testEquality (typeRep @lt) (typeRep @Int)
-                , Just Refl <- testEquality (typeRep @rt) (typeRep @Int) ->
-                    maybe True (\t -> decide name t v) (builtinOf (binaryId op))
-            (Lit (v :: lt), Col name :: Expr rt)
-                | Just Refl <- testEquality (typeRep @lt) (typeRep @Int)
-                , Just Refl <- testEquality (typeRep @rt) (typeRep @Int) ->
-                    maybe True (\t -> decide name (flipped t) v) (builtinOf (binaryId op))
-            _ -> True
+        | Just tag <- builtinOf (binaryId op) =
+            case (l, r) of
+                (l' :: Expr lt, r' :: Expr rt)
+                    | Just Refl <- testEquality (typeRep @lt) (typeRep @Bool)
+                    , Just Refl <- testEquality (typeRep @rt) (typeRep @Bool) ->
+                        case tag of
+                            BAnd -> go l' && go r'
+                            BNullAnd -> go l' && go r'
+                            BOr -> go l' || go r'
+                            BNullOr -> go l' || go r'
+                            _ -> True
+                (Col name :: Expr lt, Lit (v :: rt))
+                    | Just Refl <- testEquality (typeRep @lt) (typeRep @rt) ->
+                        compareLiteral (typeRep @rt) name tag v
+                (Lit (v :: lt), Col name :: Expr rt)
+                    | Just Refl <- testEquality (typeRep @lt) (typeRep @rt) ->
+                        compareLiteral (typeRep @lt) name (flipped tag) v
+                _ -> True
     go _ = True
 
     flipped :: BinOpId -> BinOpId
@@ -109,10 +132,23 @@ rowGroupMayMatch metadata rg = go
     flipped BGeq = BLeq
     flipped other = other
 
-    decide :: T.Text -> BinOpId -> Int -> Bool
-    decide name cmp v = case columnRange name of
-        Nothing -> True
-        Just (lo, hi) -> case cmp of
+    compareLiteral :: TypeRep a -> T.Text -> BinOpId -> a -> Bool
+    compareLiteral ty name cmp value = fromMaybe True $ do
+        (phys, lo, hi) <- columnRange name
+        v <- case phys of
+            INT32 _
+                | Just Refl <- testEquality ty (typeRep @Int32) ->
+                    Just (fromIntegral value)
+            INT64 _
+                | Just Refl <- testEquality ty (typeRep @Int64) ->
+                    Just value
+            _
+                | Just Refl <- testEquality ty (typeRep @Int)
+                , lo >= fromIntegral (minBound :: Int)
+                , hi <= fromIntegral (maxBound :: Int) ->
+                    Just (fromIntegral value)
+            _ -> Nothing
+        pure $ case cmp of
             BEq -> lo <= v && v <= hi
             BNeq -> not (lo == v && hi == v)
             BLt -> lo < v
@@ -121,30 +157,41 @@ rowGroupMayMatch metadata rg = go
             BGeq -> hi >= v
             _ -> True
 
-    descriptions = generateColumnDescriptions (unField metadata.schema)
-    hints = nativeTypeHints metadata
-
-    columnRange :: T.Text -> Maybe (Int, Int)
+    columnRange :: T.Text -> Maybe (ThriftType, Int64, Int64)
     columnRange name = do
-        i <- L.findIndex (columnMatches allNames name) allNames
-        desc <- atMay descriptions i
+        i <- Map.lookup name catalog.nameToIndex
+        column <- catalog.columns VB.!? i
+        let desc = column.description
+            hint = column.hint
         if desc.maxRepetitionLevel /= 0
-            || lookupNativeHint hints name == NativeInteger
+            || hint == NativeInteger
             || not (isSignedPlainInt desc.colLogicalType)
+            || not (isSignedConvertedType desc.colConvertedType)
             then Nothing
             else do
-                cc <- atMay chunks i
+                cc <- chunks VB.!? i
                 meta <- unField cc.cc_meta_data
                 stats <- unField meta.cmd_statistics
                 (loBs, hiBs) <- statsBounds stats
-                lo <- decodeInt (unField meta.cmd_type) loBs
-                hi <- decodeInt (unField meta.cmd_type) hiBs
-                pure (lo, hi)
+                let phys = unField meta.cmd_type
+                lo <- decodeInt phys loBs
+                hi <- decodeInt phys hiBs
+                if lo <= hi && desc.colElementType == Just phys
+                    then Just (phys, lo, hi)
+                    else Nothing
 
     isSignedPlainInt :: Maybe LogicalType -> Bool
     isSignedPlainInt Nothing = True
     isSignedPlainInt (Just (LT_INTEGER f)) = unField (unField f).int_isSigned
     isSignedPlainInt _ = False
+
+    isSignedConvertedType :: Maybe ConvertedType -> Bool
+    isSignedConvertedType Nothing = True
+    isSignedConvertedType (Just (INT_8 _)) = True
+    isSignedConvertedType (Just (INT_16 _)) = True
+    isSignedConvertedType (Just (INT_32 _)) = True
+    isSignedConvertedType (Just (INT_64 _)) = True
+    isSignedConvertedType _ = False
 
     statsBounds :: Statistics -> Maybe (BS.ByteString, BS.ByteString)
     statsBounds stats =
@@ -152,17 +199,10 @@ rowGroupMayMatch metadata rg = go
             (Just loB, Just hiB) -> Just (loB, hiB)
             _ -> (,) <$> unField stats.stats_min <*> unField stats.stats_max
 
-    decodeInt :: ThriftType -> BS.ByteString -> Maybe Int
+    decodeInt :: ThriftType -> BS.ByteString -> Maybe Int64
     decodeInt (INT32 _) bs
         | BS.length bs == 4 =
             Just (fromIntegral (fromIntegral (word32At bs 0) :: Int32))
     decodeInt (INT64 _) bs
-        | BS.length bs == 8 =
-            let v64 = fromIntegral (word64At bs 0) :: Int64
-                vI = toInteger v64
-             in if vI >= toInteger (minBound :: Int) && vI <= toInteger (maxBound :: Int)
-                    then Just (fromIntegral v64)
-                    else Nothing
+        | BS.length bs == 8 = Just (fromIntegral (word64At bs 0))
     decodeInt _ _ = Nothing
-
-    atMay xs i = if i >= 0 && i < length xs then Just (xs !! i) else Nothing

@@ -8,7 +8,7 @@ module DataFrame.IO.Parquet.Reader.Slice (
     maxSlicesPerChunk,
 ) where
 
-import Control.Monad (foldM)
+import Control.Monad (guard)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Vector as VB
 import qualified Data.Vector.Storable as VS
@@ -21,6 +21,8 @@ import DataFrame.IO.Parquet.Reader.Types (
     PageSlice (..),
     ParsedPageHeader (..),
     ReadPlan (..),
+    SlicePages (..),
+    isBitmapAligned,
  )
 import DataFrame.IO.Parquet.Utils (ColumnDescription (..))
 import DataFrame.IO.Utils.RandomAccess (Range (Range))
@@ -33,27 +35,6 @@ sliceTargetBytes = 4 * 1024 * 1024
 -- | Upper bound on page slices emitted from a single column chunk.
 maxSlicesPerChunk :: Int
 maxSlicesPerChunk = 64
-
-data PageEntry
-    = DictPage !Int !Int !ParsedPageHeader
-    | DataPage !Int !Int !Int !ParsedPageHeader
-    | OtherPage !Int !Int
-
-data SliceAcc = SliceAcc
-    { dictRange :: !(Maybe Range)
-    , dictHeader :: !(Maybe ParsedPageHeader)
-    , seenData :: !Bool
-    , curStart :: !Int
-    , curLen :: !Int
-    , curUncomp :: !Int
-    , curRowOff :: !Int
-    , curRows :: !Int
-    , totalRows :: !Int
-    , curNeedsDict :: !Bool
-    , curHeaders :: ![ParsedPageHeader]
-    , emittedCount :: !Int
-    , emitted :: ![PageSlice]
-    }
 
 -- | Split large non-repeated column chunks at Parquet page boundaries.
 splitLargeChunksAtPages :: VS.Vector Word8 -> ReadPlan -> IO ReadPlan
@@ -69,200 +50,208 @@ splitColumnSlices filePtr fileLen colPlan = case colPlan.layout of
     _
         | VB.all (not . needsSplit) colPlan.slices -> pure colPlan
         | otherwise -> do
-            let maxDef = fromIntegral colPlan.description.maxDefinitionLevel :: Int
-            parts <- VB.mapM (splitSlice filePtr fileLen maxDef) colPlan.slices
+            let isNullable = colPlan.description.maxDefinitionLevel > 0
+            parts <- VB.mapM (splitSlice filePtr fileLen isNullable) colPlan.slices
             pure colPlan{slices = VB.concat (VB.toList parts)}
 
 needsSplit :: PageSlice -> Bool
 needsSplit slice =
     slice.uncompressedBytes >= sliceTargetBytes && slice.rowCount > 0
 
-splitSlice :: Ptr Word8 -> Int -> Int -> PageSlice -> IO (VB.Vector PageSlice)
-splitSlice filePtr fileLen maxDef slice
-    | not (needsSplit slice) = pure (VB.singleton slice)
-    | otherwise = do
-        mDictPage <- parseDictionaryHeader filePtr fileLen slice.dictionaryRange
-        mPages <- scanPages filePtr fileLen maxDef slice.rowCount slice.dataRange
-        let sliceWithDict = slice{dictionaryHeader = mDictPage}
-        pure (fromMaybe (VB.singleton slice) (mPages >>= groupPages sliceWithDict))
+splitSlice :: Ptr Word8 -> Int -> Bool -> PageSlice -> IO (VB.Vector PageSlice)
+splitSlice filePtr fileLen isNullable slice =
+    fromMaybe (VB.singleton slice)
+        <$> trySplitSlice filePtr fileLen isNullable slice
 
-parseDictionaryHeader ::
-    Ptr Word8 -> Int -> Maybe Range -> IO (Maybe ParsedPageHeader)
-parseDictionaryHeader _ _ Nothing = pure Nothing
-parseDictionaryHeader filePtr fileLen (Just (Range startOff dictLen))
-    | startOff < 0 || dictLen <= 0 || startOff + toInteger dictLen > toInteger fileLen =
-        pure Nothing
-    | otherwise = do
-        let !startInt = fromInteger startOff :: Int
-        mHdr <- parsePageHeader (filePtr `plusPtr` startInt) dictLen
-        pure $ do
-            hdr <- mHdr
-            if hdr.pageKind == PageDictionary
-                && hdr.headerBytes > 0
-                && hdr.compressedBytes >= 0
-                && hdr.uncompressedBytes >= 0
-                && hdr.headerBytes <= dictLen
-                && hdr.compressedBytes <= dictLen - hdr.headerBytes
-                then Just hdr{payloadOffset = fromIntegral (startInt + hdr.headerBytes)}
-                else Nothing
-
--- | Scan Parquet page headers via C Thrift parsing without decompressing pages.
-scanPages :: Ptr Word8 -> Int -> Int -> Int -> Range -> IO (Maybe [PageEntry])
-scanPages filePtr fileLen maxDef expectedRows (Range startOff dataLen)
-    | startOff < 0 || dataLen <= 0 || startOff + toInteger dataLen > toInteger fileLen =
-        pure Nothing
-    | otherwise = go startInt expectedRows []
+trySplitSlice ::
+    Ptr Word8 -> Int -> Bool -> PageSlice -> IO (Maybe (VB.Vector PageSlice))
+trySplitSlice filePtr fileLen isNullable slice
+    | not (needsSplit slice) = pure Nothing
+    | otherwise = case slice.pages of
+        ParsedSlice _ _ -> pure Nothing
+        RawSlice mDictRange dataRng -> case mDictRange of
+            Nothing -> splitWith Nothing dataRng
+            Just range -> do
+                mHeader <- parseDictRange filePtr fileLen range
+                maybe
+                    (pure Nothing)
+                    (\header -> splitWith (Just header) dataRng)
+                    mHeader
   where
-    startInt = fromInteger startOff :: Int
-    dataEnd = startInt + dataLen
+    splitWith dictHeader dataRng = do
+        mPages <- scanPages filePtr fileLen dataRng
+        pure (mPages >>= chunkHeaders isNullable slice dictHeader)
 
-    go :: Int -> Int -> [PageEntry] -> IO (Maybe [PageEntry])
-    go !pos !remRows !acc
-        | pos >= dataEnd = pure (Just (reverse acc))
+parseDictRange :: Ptr Word8 -> Int -> Range -> IO (Maybe ParsedPageHeader)
+parseDictRange filePtr fileLen range@(Range _ len) = case boundedStart fileLen range of
+    Nothing -> pure Nothing
+    Just start -> do
+        mHeader <- readBoundedHeader filePtr start len
+        pure
+            (mHeader >>= \header -> header <$ guard (isValidDictHeader header))
+
+boundedStart :: Int -> Range -> Maybe Int
+boundedStart fileLen (Range start len)
+    | len > 0 && len <= fileLen && start >= 0 && start <= toInteger (fileLen - len) =
+        Just (fromInteger start)
+    | otherwise = Nothing
+
+-- | Parse a header only if its header and payload fit in the remaining range.
+readBoundedHeader :: Ptr Word8 -> Int -> Int -> IO (Maybe ParsedPageHeader)
+readBoundedHeader filePtr pos remaining = do
+    mHeader <- parsePageHeader (filePtr `plusPtr` pos) remaining
+    pure $ do
+        header <- mHeader
+        guard (header.headerBytes > 0 && header.headerBytes <= remaining)
+        guard
+            ( header.compressedBytes >= 0
+                && header.compressedBytes <= remaining - header.headerBytes
+            )
+        guard (header.uncompressedBytes >= 0)
+        guard $
+            header.pageKind /= PageDataV2
+                || ( header.repByteLen >= 0
+                        && header.defByteLen >= 0
+                        && header.repByteLen <= header.compressedBytes
+                        && header.defByteLen <= header.compressedBytes - header.repByteLen
+                        && header.repByteLen <= header.uncompressedBytes
+                        && header.defByteLen <= header.uncompressedBytes - header.repByteLen
+                   )
+        pure header{payloadOffset = fromIntegral (pos + header.headerBytes)}
+
+scanPages :: Ptr Word8 -> Int -> Range -> IO (Maybe [ParsedPageHeader])
+scanPages filePtr fileLen range@(Range _ dataLen) =
+    case boundedStart fileLen range of
+        Just start -> go (start + dataLen) start []
+        Nothing -> pure Nothing
+  where
+    go end !pos !headers
+        | pos == end = pure (Just (reverse headers))
         | otherwise = do
-            let !remLen = dataEnd - pos
-            mHdr <- parsePageHeader (filePtr `plusPtr` pos) remLen
-            case mHdr >>= validateAndClassify maxDef pos remLen remRows of
+            mHeader <- readBoundedHeader filePtr pos (end - pos)
+            case mHeader of
+                Just header ->
+                    go end (nextPagePos pos header) (header : headers)
                 Nothing -> pure Nothing
-                Just (entry, spanBytes, consumedRows) ->
-                    go (pos + spanBytes) (remRows - consumedRows) (entry : acc)
+nextPagePos :: Int -> ParsedPageHeader -> Int
+nextPagePos pos header = pos + header.headerBytes + header.compressedBytes
 
-validateAndClassify ::
-    Int -> Int -> Int -> Int -> ParsedPageHeader -> Maybe (PageEntry, Int, Int)
-validateAndClassify maxDef !pos !remLen !remRows rawHdr
-    | rawHdr.headerBytes <= 0
-        || rawHdr.compressedBytes < 0
-        || rawHdr.uncompressedBytes < 0
-        || rawHdr.headerBytes > remLen
-        || rawHdr.compressedBytes > remLen - rawHdr.headerBytes =
-        Nothing
-    | otherwise = case hdr.pageKind of
-        PageDictionary -> Just (DictPage pos spanBytes hdr, spanBytes, 0)
-        PageIndex -> Just (OtherPage pos spanBytes, spanBytes, 0)
-        PageData
-            | maxDef > 0 && hdr.defEncoding /= EncRle -> Nothing
-            | otherwise -> mkDataPage pos spanBytes remRows hdr
-        PageDataV2
-            | hdr.defByteLen < 0
-                || hdr.repByteLen < 0
-                || hdr.repByteLen > hdr.compressedBytes
-                || hdr.defByteLen > hdr.compressedBytes - hdr.repByteLen
-                || hdr.repByteLen > hdr.uncompressedBytes
-                || hdr.defByteLen > hdr.uncompressedBytes - hdr.repByteLen ->
-                Nothing
-            | otherwise -> mkDataPage pos spanBytes remRows hdr
-  where
-    !spanBytes = rawHdr.headerBytes + rawHdr.compressedBytes
-    !hdr = rawHdr{payloadOffset = fromIntegral (pos + rawHdr.headerBytes)}
+-- | Immutable partitioning state while gathering contiguous data pages.
+data SliceAcc = SliceAcc
+    { rowOffset :: !Int
+    , sliceNumber :: !Int
+    , rows :: !Int
+    , byteCount :: !Int
+    , reversedHeaders :: ![ParsedPageHeader]
+    }
 
-mkDataPage ::
-    Int -> Int -> Int -> ParsedPageHeader -> Maybe (PageEntry, Int, Int)
-mkDataPage !pos !spanBytes !remRows hdr
-    | hdr.numValues < 0 || hdr.numValues > remRows = Nothing
-    | hdr.encoding /= EncPlain && hdr.encoding /= EncDict = Nothing
-    | otherwise =
-        let !n = hdr.numValues
-         in Just (DataPage pos spanBytes n hdr, spanBytes, n)
+-- | Partition data headers into contiguous slices near the byte budget.
+chunkHeaders ::
+    Bool ->
+    PageSlice ->
+    Maybe ParsedPageHeader ->
+    [ParsedPageHeader] ->
+    Maybe (VB.Vector PageSlice)
+chunkHeaders isNullable slice initDictHeader headers = do
+    (dictHeader, pages) <- peelDictHeader initDictHeader headers
+    VB.fromList
+        <$> gatherHeaders isNullable slice dictHeader (SliceAcc 0 1 0 0 []) pages
 
--- | Fold scanned pages into balanced 'PageSlice's carrying parsed headers.
-groupPages :: PageSlice -> [PageEntry] -> Maybe (VB.Vector PageSlice)
-groupPages slice pages = do
-    acc <- foldM step initAcc pages
-    finish acc
-  where
-    Range startOff _ = slice.dataRange
-    startInt = fromInteger startOff :: Int
+peelDictHeader ::
+    Maybe ParsedPageHeader ->
+    [ParsedPageHeader] ->
+    Maybe (Maybe ParsedPageHeader, [ParsedPageHeader])
+peelDictHeader initDictHeader headers =
+    case filter ((/= PageIndex) . (.pageKind)) headers of
+        header : rest | isValidDictHeader header -> do
+            guard (isNothing initDictHeader)
+            pure (Just header, rest)
+        pages -> pure (initDictHeader, pages)
 
-    initAcc =
-        SliceAcc
-            { dictRange = slice.dictionaryRange
-            , dictHeader = slice.dictionaryHeader
-            , seenData = False
-            , curStart = startInt
-            , curLen = 0
-            , curUncomp = 0
-            , curRowOff = 0
-            , curRows = 0
-            , totalRows = 0
-            , curNeedsDict = False
-            , curHeaders = []
-            , emittedCount = 0
-            , emitted = []
-            }
-
-    emitSlice :: SliceAcc -> PageSlice
-    emitSlice acc =
-        PageSlice
-            { dictionaryRange = if acc.curNeedsDict then acc.dictRange else Nothing
-            , dictionaryHeader = if acc.curNeedsDict then acc.dictHeader else Nothing
-            , dataRange = Range (toInteger acc.curStart) acc.curLen
-            , pageHeaders = Just (VB.fromList (reverse acc.curHeaders))
-            , codec = slice.codec
-            , destinationRow = slice.destinationRow + acc.curRowOff
-            , rowCount = acc.curRows
-            , uncompressedBytes = acc.curUncomp
-            }
-
-    step :: SliceAcc -> PageEntry -> Maybe SliceAcc
-    step !acc (DictPage pos spanBytes hdr)
-        | acc.seenData || isJust acc.dictRange = Nothing
-        | otherwise =
-            Just
-                acc
-                    { dictRange = Just (Range (toInteger pos) spanBytes)
-                    , dictHeader = Just hdr
-                    , curStart = pos + spanBytes
+isValidDictHeader :: ParsedPageHeader -> Bool
+isValidDictHeader header =
+    header.pageKind == PageDictionary && header.numValues >= 0
+gatherHeaders ::
+    Bool ->
+    PageSlice ->
+    Maybe ParsedPageHeader ->
+    SliceAcc ->
+    [ParsedPageHeader] ->
+    Maybe [PageSlice]
+gatherHeaders isNullable slice dictHeader acc remaining = case remaining of
+    []
+        | acc.rowOffset + acc.rows == slice.rowCount && acc.rows > 0 ->
+            pure [emitSlice slice dictHeader acc]
+        | otherwise -> Nothing
+    header : rest -> do
+        validateDataPage isNullable dictHeader slice acc header
+        let newAcc =
+                SliceAcc
+                    { rowOffset = acc.rowOffset
+                    , sliceNumber = acc.sliceNumber
+                    , rows = acc.rows + header.numValues
+                    , byteCount = acc.byteCount + header.uncompressedBytes
+                    , reversedHeaders = header : acc.reversedHeaders
                     }
-    step !acc (OtherPage pos spanBytes)
-        | not acc.seenData = Just acc{curStart = pos + spanBytes}
-        | otherwise = Just acc{curLen = acc.curLen + spanBytes}
-    step !acc (DataPage pos spanBytes n hdr)
-        | usesDict && isNothing acc.dictRange = Nothing
-        | otherwise =
-            let !curStart' = if acc.seenData then acc.curStart else pos
-                !curLen' = acc.curLen + spanBytes
-                !curUncomp' = acc.curUncomp + hdr.uncompressedBytes
-                !curRows' = acc.curRows + n
-                !totalRows' = acc.totalRows + n
-                !curNeedsDict' = acc.curNeedsDict || usesDict
-                !acc' =
-                    acc
-                        { seenData = True
-                        , curStart = curStart'
-                        , curLen = curLen'
-                        , curUncomp = curUncomp'
-                        , curRows = curRows'
-                        , totalRows = totalRows'
-                        , curNeedsDict = curNeedsDict'
-                        , curHeaders = hdr : acc.curHeaders
-                        }
-             in if curUncomp' >= sliceTargetBytes
-                    && curRows' > 0
-                    && acc.emittedCount + 1 < maxSlicesPerChunk
-                    && totalRows' < slice.rowCount
-                    then
-                        Just
-                            acc'
-                                { curStart = pos + spanBytes
-                                , curLen = 0
-                                , curUncomp = 0
-                                , curRowOff = totalRows'
-                                , curRows = 0
-                                , curNeedsDict = False
-                                , curHeaders = []
-                                , emittedCount = acc.emittedCount + 1
-                                , emitted = emitSlice acc' : acc.emitted
-                                }
-                    else Just acc'
-      where
-        usesDict = hdr.encoding == EncDict
+        if shouldSplitHere isNullable slice newAcc
+            then
+                (emitSlice slice dictHeader newAcc :)
+                    <$> gatherHeaders
+                        isNullable
+                        slice
+                        dictHeader
+                        SliceAcc
+                            { rowOffset = newAcc.rowOffset + newAcc.rows
+                            , sliceNumber = newAcc.sliceNumber + 1
+                            , rows = 0
+                            , byteCount = 0
+                            , reversedHeaders = []
+                            }
+                        rest
+            else gatherHeaders isNullable slice dictHeader newAcc rest
 
-    finish :: SliceAcc -> Maybe (VB.Vector PageSlice)
-    finish !acc
-        | acc.totalRows /= slice.rowCount = Nothing
-        | acc.curRows > 0 = Just (VB.fromList (reverse (emitSlice acc : acc.emitted)))
-        | null acc.emitted = Nothing
-        | otherwise = Just (VB.fromList (reverse acc.emitted))
+validateDataPage ::
+    Bool ->
+    Maybe ParsedPageHeader ->
+    PageSlice ->
+    SliceAcc ->
+    ParsedPageHeader ->
+    Maybe ()
+validateDataPage isNullable dictHeader slice acc header = do
+    guard (header.pageKind == PageData || header.pageKind == PageDataV2)
+    guard
+        (header.pageKind /= PageData || not isNullable || header.defEncoding == EncRle)
+    guard
+        (header.encoding == EncPlain || (header.encoding == EncDict && isJust dictHeader))
+    guard
+        ( header.numValues >= 0
+            && header.numValues <= slice.rowCount - acc.rowOffset - acc.rows
+        )
+    guard (header.uncompressedBytes <= maxBound - acc.byteCount)
+
+shouldSplitHere :: Bool -> PageSlice -> SliceAcc -> Bool
+shouldSplitHere isNullable slice acc =
+    let totalRows = acc.rowOffset + acc.rows
+        aligned = isBitmapAligned (slice.destinationRow + totalRows)
+        oversized = acc.byteCount >= 2 * sliceTargetBytes
+        canSplit = not isNullable || aligned || oversized
+     in acc.byteCount >= sliceTargetBytes
+            && canSplit
+            && acc.rows > 0
+            && acc.sliceNumber < maxSlicesPerChunk
+            && totalRows < slice.rowCount
+
+emitSlice :: PageSlice -> Maybe ParsedPageHeader -> SliceAcc -> PageSlice
+emitSlice slice dictHeader acc =
+    let headersInOrder = reverse acc.reversedHeaders
+        usesDict = any ((== EncDict) . (.encoding)) headersInOrder
+        mDict = if usesDict then dictHeader else Nothing
+     in slice
+            { pages = ParsedSlice mDict (VB.fromList headersInOrder)
+            , destinationRow = slice.destinationRow + acc.rowOffset
+            , rowCount = acc.rows
+            , uncompressedBytes = acc.byteCount
+            }
 
 parsePageHeader :: Ptr Word8 -> Int -> IO (Maybe ParsedPageHeader)
 parsePageHeader = undefined
