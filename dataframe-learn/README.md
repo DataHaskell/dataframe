@@ -28,7 +28,7 @@ For a linear regression `fit` returns a record (with `regCoef`/`regIntercept` fo
 and `predict` compiles it to an `Expr Double`.
 
 ```haskell
--- cabal: packages: .., ., ../dataframe-core, ../dataframe-parsing, ../dataframe-operations, ../dataframe-csv, ../dataframe-json, ../dataframe-parquet, ../dataframe-lazy, ../dataframe-viz, ../dataframe-expr-serializer, ../dataframe-th, ../dataframe-csv-th, ../dataframe-parquet-th, ../dataframe-huggingface
+-- cabal: packages: .., ., ../dataframe-core, ../dataframe-parsing, ../dataframe-operations, ../dataframe-csv, ../dataframe-json, ../dataframe-parquet, ../dataframe-lazy, ../dataframe-viz, ../dataframe-th, ../dataframe-csv-th, ../dataframe-parquet-th
 -- cabal: build-depends: dataframe, dataframe-learn, text, random
 -- cabal: default-extensions: OverloadedStrings, TypeApplications, DataKinds, TypeOperators, FlexibleContexts
 -- cabal: ghc-options: -w

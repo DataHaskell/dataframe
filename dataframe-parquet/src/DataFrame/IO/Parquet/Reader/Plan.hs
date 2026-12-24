@@ -78,13 +78,15 @@ buildReadPlan opts metadata =
                 (ColumnsNotFoundException missing "readParquetWithOpts" catalog.knownNames)
         Right selection ->
             let rowGroups = validateRowGroups nDescs (unField metadata.row_groups)
-                (keptGroups, residualRange) = pruneRowGroups opts catalog rowGroups
+                (keptGroups, residualRange, residualRows) =
+                    pruneRowGroups opts catalog rowGroups
                 (totalRows, keptRowGroups) = accumulateKeptRows keptGroups
                 postPlan =
                     PostDecodePlan
                         { predicate = selection.predicate
                         , selectedColumns = selection.selectedColumns
                         , rowRange = residualRange
+                        , selectedRows = residualRows
                         , safeRead = opts.safeColumns
                         }
              in ReadPlan

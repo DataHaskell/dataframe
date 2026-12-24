@@ -27,6 +27,8 @@ data PhysicalPlan
     | PhysicalSortMergeJoin JoinType [(T.Text, T.Text)] PhysicalPlan PhysicalPlan
     | PhysicalHashAggregate [T.Text] [(T.Text, E.SomeExpr)] PhysicalPlan
     | PhysicalSort [SortOrder] PhysicalPlan
+    | -- | Sort, offset and limit: @PhysicalTopK offset count orders child@.
+      PhysicalTopK !Int !Int [SortOrder] PhysicalPlan
     | PhysicalLimit Int PhysicalPlan
     | PhysicalRename [(T.Text, T.Text)] PhysicalPlan
     | PhysicalOffset Int PhysicalPlan

@@ -38,6 +38,7 @@ module DataFrame.IO.Parquet (
     applyPredicate,
     applySelectedColumns,
     applyRowRange,
+    applySelectedRows,
     applySafeRead,
 
     -- * Data sources
@@ -70,6 +71,7 @@ import DataFrame.IO.Parquet.Reader.Options (
     applyRowRange,
     applySafeRead,
     applySelectedColumns,
+    applySelectedRows,
     defaultParquetReadOptions,
  )
 import DataFrame.IO.Parquet.Seeking (
@@ -152,9 +154,9 @@ readParquetFilesWithOpts opts path = do
     case files of
         [] -> error ("readParquetFiles: no parquet files found for " <> path)
         _ -> do
-            let optsWithoutRowRange = opts{rowRange = Nothing}
-            dfs <- mapM (readParquetWithOpts optsWithoutRowRange) files
-            pure (applyRowRange opts (mconcat dfs))
+            let optsPerFile = opts{rowRange = Nothing, selectedRows = Nothing}
+            dfs <- mapM (readParquetWithOpts optsPerFile) files
+            pure (applySelectedRows opts (applyRowRange opts (mconcat dfs)))
 
 -- | Parse a Parquet file via the 'RandomAccess' handle.
 parseParquetWithOpts ::

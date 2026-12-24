@@ -23,9 +23,7 @@ jobs:
           ghc-version: ${{ matrix.ghc }}
           cabal-version: latest
 
-      # hasktorch-0.2.2.0 requires template-haskell < 2.24, which excludes
-      # GHC 9.14.1 (template-haskell-2.24). Use cabal.project.ci on 9.14.1
-      # until hasktorch supports GHC 9.14.
+      # Use cabal.project.ci on GHC 9.14.1; cabal.project on earlier GHCs.
       - name: Select project file
         run: |
           if [ "${{ matrix.ghc }}" = "9.14.1" ]; then
@@ -43,17 +41,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libbz2-dev liblzma-dev zlib1g-dev
 
-      - name: Set LIBTORCH_HOME
-        if: matrix.ghc != '9.14.1'
-        run: echo "LIBTORCH_HOME=$HOME/.cache/libtorch" >> $GITHUB_ENV
-
       # The repo's cabal.project already lists every satellite
       # (dataframe-core, dataframe-parsing, dataframe-operations,
       # dataframe-csv, dataframe-json, dataframe-parquet,
-      # dataframe-huggingface, dataframe-th, dataframe-csv-th,
-      # dataframe-parquet-th, dataframe-viz, dataframe-learn,
-      # dataframe-lazy) plus the meta package, examples, and the
-      # pre-existing satellites. No regeneration needed.
+      # dataframe-th, dataframe-csv-th, dataframe-parquet-th,
+      # dataframe-viz, dataframe-learn, dataframe-lazy) plus the meta
+      # package, examples, and the pre-existing satellites. No
+      # regeneration needed.
 
       - name: Freeze
         run: cabal freeze --project-file=${{ env.PROJECT_FILE }}
@@ -63,16 +57,11 @@ jobs:
         with:
           path: |
             ${{ steps.setup.outputs.cabal-store }}
-            ${{ env.LIBTORCH_HOME }}
           key: ${{ runner.os }}-ghc-${{ matrix.ghc }}-${{ hashFiles('cabal.project.freeze', 'cabal.project.ci.freeze') }}
           restore-keys: ${{ runner.os }}-ghc-${{ matrix.ghc }}-
 
       - name: Build all packages
-        run: |
-          if [ "${{ matrix.ghc }}" != "9.14.1" ]; then
-            ./examples/setup_torch.sh
-          fi
-          cabal build all --project-file=${{ env.PROJECT_FILE }}
+        run: cabal build all --project-file=${{ env.PROJECT_FILE }}
 
       - name: Test all packages
         run: cabal test all --project-file=${{ env.PROJECT_FILE }}

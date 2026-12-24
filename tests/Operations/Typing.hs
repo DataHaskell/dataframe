@@ -160,7 +160,7 @@ parseTexts = TestCase $ do
         expected
         actual
 
---- 2. COMBINATION CASES
+-- - 2. COMBINATION CASES
 parseBoolsAndIntsAsTexts :: Test
 parseBoolsAndIntsAsTexts =
     let afterParse :: [T.Text]

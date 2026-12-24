@@ -30,7 +30,7 @@ testData =
         , ("y", DI.fromVector (V.fromList [Just 10, Nothing, Just 30 :: Maybe Int]))
         ]
 
--- | col @Int .+ col @(Maybe Int)  should give Maybe Int column
+-- | col @Int .+ col @(Maybe Int) should give Maybe Int column
 addIntMaybeInt :: Test
 addIntMaybeInt =
     TestCase
@@ -45,7 +45,7 @@ addIntMaybeInt =
             )
         )
 
--- | col @(Maybe Int) .+ col @Int  should give Maybe Int column
+-- | col @(Maybe Int) .+ col @Int should give Maybe Int column
 addMaybeIntInt :: Test
 addMaybeIntInt =
     TestCase
@@ -60,7 +60,7 @@ addMaybeIntInt =
             )
         )
 
--- | col @Int .+ col @Int  (same-type non-nullable) should give Int column
+-- | col @Int .+ col @Int (same-type non-nullable) should give Int column
 addIntInt :: Test
 addIntInt =
     TestCase
@@ -75,7 +75,7 @@ addIntInt =
             )
         )
 
--- | col @(Maybe Int) .+ col @(Maybe Int)  should give Maybe Int column
+-- | col @(Maybe Int) .+ col @(Maybe Int) should give Maybe Int column
 addMaybeMaybe :: Test
 addMaybeMaybe =
     TestCase
@@ -124,7 +124,7 @@ eqIntMaybeInt =
             )
         )
 
--- | Comparison: Int .== Int  gives plain Bool (backwards compatible)
+-- | Comparison: Int .== Int gives plain Bool (backwards compatible)
 eqIntInt :: Test
 eqIntInt =
     TestCase
@@ -529,7 +529,7 @@ typedCrossData =
     either (error . show) id $
         DT.freezeWithError @CrossSchema crossData
 
--- | Typed: col @"x" .+ col @"d"  → Double
+-- | Typed: col @"x" .+ col @"d" → Double
 typedAddIntDouble :: Test
 typedAddIntDouble =
     TestCase
@@ -541,7 +541,7 @@ typedAddIntDouble =
             )
         )
 
--- | Typed: col @"y" .+ col @"d"  → Maybe Double
+-- | Typed: col @"y" .+ col @"d" → Maybe Double
 typedAddMaybeIntDouble :: Test
 typedAddMaybeIntDouble =
     TestCase
@@ -553,7 +553,7 @@ typedAddMaybeIntDouble =
             )
         )
 
--- | Typed: col @"x" .+ col @"md"  → Maybe Double
+-- | Typed: col @"x" .+ col @"md" → Maybe Double
 typedAddIntMaybeDouble :: Test
 typedAddIntMaybeDouble =
     TestCase
@@ -565,7 +565,7 @@ typedAddIntMaybeDouble =
             )
         )
 
--- | Typed: col @"y" .+ col @"md"  → Maybe Double
+-- | Typed: col @"y" .+ col @"md" → Maybe Double
 typedAddMaybeIntMaybeDouble :: Test
 typedAddMaybeIntMaybeDouble =
     TestCase
@@ -577,7 +577,7 @@ typedAddMaybeIntMaybeDouble =
             )
         )
 
--- | Typed: col @"x" .- col @"d"  → Double
+-- | Typed: col @"x" .- col @"d" → Double
 typedSubIntDouble :: Test
 typedSubIntDouble =
     TestCase
@@ -589,7 +589,7 @@ typedSubIntDouble =
             )
         )
 
--- | Typed: col @"x" .* col @"d"  → Double
+-- | Typed: col @"x" .* col @"d" → Double
 typedMulIntDouble :: Test
 typedMulIntDouble =
     TestCase
@@ -608,7 +608,7 @@ typedTestData =
     either (error . show) id $
         DT.freezeWithError @TestSchema testData
 
--- | Typed: col @"x" .+ col @"y"  should give Maybe Int column
+-- | Typed: col @"x" .+ col @"y" should give Maybe Int column
 typedAddIntMaybeInt :: Test
 typedAddIntMaybeInt =
     TestCase
@@ -668,7 +668,7 @@ typedNullLift2IntMaybeInt =
             )
         )
 
--- | Typed: col @"y" .== col @"y"  should give Maybe Bool column
+-- | Typed: col @"y" .== col @"y" should give Maybe Bool column
 typedEqMaybeMaybe :: Test
 typedEqMaybeMaybe =
     TestCase

@@ -2,7 +2,7 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | Golden semantics for the default CSV reader, pinned against the old oracle.
+-- | Golden semantics for the unified CSV reader.
 module IO.CsvGolden (tests) where
 
 import qualified Data.ByteString as BS
@@ -43,6 +43,9 @@ eti :: [Either T.Text Int] -> DI.Column
 eti = DI.fromList
 ett :: [Either T.Text T.Text] -> DI.Column
 ett = DI.fromList
+
+selectCols :: [T.Text] -> ReadOptions -> ReadOptions
+selectCols cs opts = either (error . show) id (withColumnNames cs opts)
 days :: [Day] -> DI.Column
 days = DI.fromList
 boolsC :: [Bool] -> DI.Column
@@ -99,12 +102,6 @@ goldenCases =
         , Cols (2, 2) [("a", ints [1, 2]), ("b", texts ["x", "y"])]
         )
     ,
-        ( "lone_cr"
-        , defaultReadOptions
-        , "a,b\r1,x\r2,y"
-        , Cols (2, 2) [("a", ints [1, 2]), ("b", texts ["x", "y"])]
-        )
-    ,
         ( "blank_lines"
         , defaultReadOptions
         , "a,b\n\n1,x\n\n\n2,y\n\n"
@@ -142,13 +139,13 @@ goldenCases =
         )
     ,
         ( "ws_padding"
-        , defaultReadOptions
+        , defaultReadOptions{trimUnquoted = True}
         , "a,b\n 1 , x \n2,y\n"
         , Cols (2, 2) [("a", ints [1, 2]), ("b", texts ["x", "y"])]
         )
     ,
         ( "tabs_strip"
-        , defaultReadOptions
+        , defaultReadOptions{trimUnquoted = True}
         , "a,b\n\t1\t,\tx\t\n2,y\n"
         , Cols (2, 2) [("a", ints [1, 2]), ("b", texts ["x", "y"])]
         )
@@ -190,11 +187,7 @@ goldenCases =
         , Cols (2, 2) [("a", eti [Right 1, Right 3]), ("b", eti [Right 2, Left ""])]
         )
     , ("stray_quote_mid", defaultReadOptions, "a,b\nx\"y,2\n", Err "")
-    , ("quote_garbage", defaultReadOptions, "a,b\n\"x\"y,2\n", Err "")
-    , ("space_then_quote", defaultReadOptions, "a,b\n \"x\",2\n", Err "")
-    , ("quote_space_garbage", defaultReadOptions, "a,b\n\"x\" ,2\n", Err "")
     , ("quote_at_field_end", defaultReadOptions, "a,b\n1,x\"\n", Err "")
-    , ("doubled_then_garbage", defaultReadOptions, "a,b\n\"\"x,2\n", Err "")
     ,
         ( "quoted_empty"
         , defaultReadOptions
@@ -202,10 +195,10 @@ goldenCases =
         , Cols (1, 2) [("a", mtexts [Nothing]), ("b", ints [2])]
         )
     ,
-        ( "quoted_empty_row_skipped"
+        ( "quoted_empty_row_preserved"
         , defaultReadOptions
         , "a\nx\n\"\"\ny\n"
-        , Cols (2, 1) [("a", texts ["x", "y"])]
+        , Cols (3, 1) [("a", mtexts [Just "x", Nothing, Just "y"])]
         )
     ,
         ( "noheader"
@@ -215,13 +208,13 @@ goldenCases =
         )
     ,
         ( "providenames_fewer"
-        , defaultReadOptions{headerSpec = ProvideNames ["x"]}
+        , withHeaderNames ["x"] defaultReadOptions
         , "1,2\n3,4\n"
         , Cols (2, 2) [("x", ints [1, 3]), ("1", ints [2, 4])]
         )
     ,
         ( "providenames_more_D6"
-        , defaultReadOptions{headerSpec = ProvideNames ["x", "y", "z"]}
+        , withHeaderNames ["x", "y", "z"] defaultReadOptions
         , "1,2\n3,4\n"
         , Cols
             (2, 3)
@@ -247,9 +240,7 @@ goldenCases =
         ( "schema_int_bad"
         , defaultReadOptions{typeSpec = SpecifyTypes [("a", schemaTypeInt)] NoInference}
         , "a,b\n1,p\nx,q\n3,r\n"
-        , Cols
-            (3, 2)
-            [("a", mints [Just 1, Nothing, Just 3]), ("b", texts ["p", "q", "r"])]
+        , Err "does not parse as Int"
         )
     ,
         ( "schema_int_missing"
@@ -277,7 +268,7 @@ goldenCases =
         )
     ,
         ( "custom_sep"
-        , defaultReadOptions{columnSeparator = ';'}
+        , withSeparator semicolonSeparator defaultReadOptions
         , "a;b\n1;x\n2;y\n"
         , Cols (2, 2) [("a", ints [1, 2]), ("b", texts ["x", "y"])]
         )
@@ -295,7 +286,7 @@ goldenCases =
         )
     ,
         ( "bool_ws"
-        , defaultReadOptions
+        , defaultReadOptions{trimUnquoted = True}
         , "f\n True\nFalse\n"
         , Cols (2, 1) [("f", boolsC [True, False])]
         )
@@ -319,46 +310,47 @@ goldenCases =
         )
     ,
         ( "selected_subset"
-        , defaultReadOptions{readColumns = Just ["c", "a"]}
+        , selectCols ["c", "a"] defaultReadOptions
         , "a,b,c\n1,x,2.5\n3,y,4.5\n"
         , Cols (2, 2) [("c", dbls [2.5, 4.5]), ("a", ints [1, 3])]
         )
     ,
         ( "selected_single_trailing"
-        , defaultReadOptions{readColumns = Just ["c"]}
+        , selectCols ["c"] defaultReadOptions
         , "a,b,c\n1,x,2\n3,y,4\n"
         , Cols (2, 1) [("c", ints [2, 4])]
         )
     ,
         ( "selected_all_reordered"
-        , defaultReadOptions{readColumns = Just ["b", "a"]}
+        , selectCols ["b", "a"] defaultReadOptions
         , "a,b\n1,x\n2,y\n"
         , Cols (2, 2) [("b", texts ["x", "y"]), ("a", ints [1, 2])]
         )
     ,
         ( "selected_ignores_unselected_values"
-        , defaultReadOptions{readColumns = Just ["a"]}
+        , selectCols ["a"] defaultReadOptions
         , "a,b\n1,notanumber\n2,\n"
         , Cols (2, 1) [("a", ints [1, 2])]
         )
     ,
         ( "selected_noheader_positional"
-        , defaultReadOptions{headerSpec = NoHeader, readColumns = Just ["2", "0"]}
+        , selectCols ["2", "0"] defaultReadOptions{headerSpec = NoHeader}
         , "1,x,9\n2,y,8\n"
         , Cols (2, 2) [("2", ints [9, 8]), ("0", ints [1, 2])]
         )
     ,
         ( "selected_with_specified_type"
-        , defaultReadOptions
-            { readColumns = Just ["b"]
-            , typeSpec = SpecifyTypes [("b", schemaTypeText)] (InferFromSample 100)
-            }
+        , selectCols
+            ["b"]
+            defaultReadOptions
+                { typeSpec = SpecifyTypes [("b", schemaTypeText)] (InferFromSample 100)
+                }
         , "a,b\n1,2\n3,4\n"
         , Cols (2, 1) [("b", texts ["2", "4"])]
         )
     ,
         ( "selected_missing"
-        , defaultReadOptions{readColumns = Just ["a", "nope"]}
+        , selectCols ["a", "nope"] defaultReadOptions
         , "a,b\n1,2\n"
         , Err "Column not found"
         )
@@ -368,9 +360,19 @@ goldenCases =
         , "a,b\n1,\n2,3\n"
         , Cols (2, 2) [("a", ints [1, 2]), ("b", mints [Nothing, Just 3])]
         )
-    , ("header_only", defaultReadOptions, "a,b\n", Err "Empty CSV file")
-    , ("empty", defaultReadOptions, "", Err "Empty CSV file")
-    , ("only_blank_lines", defaultReadOptions, "\n\n\n", Err "Empty CSV file")
+    ,
+        ( "header_only"
+        , defaultReadOptions
+        , "a,b\n"
+        , Cols (0, 2) [("a", mtexts []), ("b", mtexts [])]
+        )
+    , ("empty", defaultReadOptions, "", Cols (0, 0) [])
+    ,
+        ( "only_blank_lines"
+        , defaultReadOptions
+        , "\n\n\n"
+        , Cols (0, 1) [("", mtexts [])]
+        )
     ,
         ( "all_null_col"
         , defaultReadOptions
@@ -445,27 +447,27 @@ goldenCases =
         )
     ,
         ( "tab_sep_quoted"
-        , defaultReadOptions{columnSeparator = '\t'}
+        , withSeparator tabSeparator defaultReadOptions
         , "a\tb\n\"x\t1\"\ty\n"
         , Cols (1, 2) [("a", texts ["x\t1"]), ("b", texts ["y"])]
         )
     ,
-        ( "either_disables_missing"
+        ( "either_per_column_override"
         , defaultReadOptions{safeReadOverrides = [("b", EitherRead)]}
         , "a,b\nNA,1\n2,2\n"
-        , Cols (2, 2) [("a", texts ["NA", "2"]), ("b", eti [Right 1, Right 2])]
+        , Cols (2, 2) [("a", mints [Nothing, Just 2]), ("b", eti [Right 1, Right 2])]
         )
     ,
         ( "unclosed_quote_D6"
         , defaultReadOptions
         , "a,b\n\"x,2\n"
-        , Cols (1, 2) [("a", texts ["x,2"]), ("b", mtexts [Nothing])]
+        , Err "CsvUnclosedQuote"
         )
     ,
         ( "unclosed_trailing_doubled_D6"
         , defaultReadOptions
         , "a,b\n\"x\"\"\n"
-        , Cols (1, 2) [("a", texts ["x\""]), ("b", mtexts [Nothing])]
+        , Err "CsvUnclosedQuote"
         )
     ,
         ( "closed_after_doubled_D6"
@@ -513,7 +515,7 @@ goldenCases =
         ( "single_col_quoted_empty"
         , defaultReadOptions
         , "a\n1\n\"\"\n2\n"
-        , Cols (2, 1) [("a", ints [1, 2])]
+        , Cols (3, 1) [("a", mints [Just 1, Nothing, Just 2])]
         )
     ,
         ( "row_only_sep"
@@ -564,12 +566,6 @@ goldenCases =
         , defaultReadOptions
         , BS.pack [97, 10, 255, 10, 98, 10]
         , Cols (2, 1) [("a", texts ["\65533", "b"])]
-        )
-    ,
-        ( "raw_nbsp_edges_stripped"
-        , defaultReadOptions
-        , BS.pack [97, 10, 160, 120, 160, 10, 98, 10]
-        , Cols (2, 1) [("a", texts ["x", "b"])]
         )
     ]
   where

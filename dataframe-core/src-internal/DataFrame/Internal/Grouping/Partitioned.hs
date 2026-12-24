@@ -45,7 +45,7 @@ import DataFrame.Internal.Data.HashTable (
     htInsert,
     newHashTable,
  )
-import DataFrame.Internal.Row.RowHash (hashRowRange)
+import DataFrame.Internal.Row.RowHash (hashPreparedRange, prepareHashCols)
 
 -- | Sign-preserving unsigned remap of a hash, ordering like signed 'Int'.
 key :: Int -> Word64
@@ -119,14 +119,15 @@ parallelAssignGroupsCols ::
     (Int -> Int -> Bool) ->
     (VU.Vector Int, VU.Vector Int)
 parallelAssignGroupsCols n cols =
-    parallelAssignGroupsWith
-        n
-        ( \ !lo !hi ->
-            VU.create $ do
-                mv <- VUM.unsafeNew (hi - lo)
-                hashRowRange True mv lo hi cols
-                pure mv
-        )
+    let !prepped = prepareHashCols True n cols
+     in parallelAssignGroupsWith
+            n
+            ( \ !lo !hi ->
+                VU.create $ do
+                    mv <- VUM.unsafeNew (hi - lo)
+                    hashPreparedRange True mv lo hi prepped
+                    pure mv
+            )
 
 parallelAssignGroupsWith ::
     Int ->

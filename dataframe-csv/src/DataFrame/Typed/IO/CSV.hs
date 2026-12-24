@@ -32,7 +32,7 @@ schemaOptions :: forall cols. (RuntimeSchema cols) => ReadOptions -> ReadOptions
 schemaOptions opts =
     opts
         { typeSpec = SpecifyTypes (M.toList declared) (typeSpec opts)
-        , readColumns = readColumns opts <|> Just (M.keys declared)
+        , readColumns = readColumns opts <|> CSV.columnSelectionFromMap declared
         }
   where
     declared = elements (runtimeSchema @cols)
@@ -61,7 +61,7 @@ readTsv ::
     forall cols.
     (KnownSchema cols, RuntimeSchema cols) =>
     FilePath -> IO (TypedDataFrame cols)
-readTsv = readCsvWithOpts @cols defaultReadOptions{columnSeparator = '\t'}
+readTsv = readCsvWithOpts @cols (CSV.withSeparator CSV.tabSeparator defaultReadOptions)
 
 -- | Read a CSV with custom options, throwing on schema mismatch.
 readCsvWithOpts ::

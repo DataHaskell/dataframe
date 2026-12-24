@@ -2,30 +2,106 @@
 
 -- | Configuration types for the CSV readers.
 module DataFrame.IO.CSV.Internal.Options (
+    Separator,
+    separatorChar,
+    mkSeparator,
+    commaSeparator,
+    tabSeparator,
+    pipeSeparator,
+    semicolonSeparator,
+    spaceSeparator,
+    ColumnSelection,
+    selectedColumnNames,
+    mkColumnSelection,
+    columnSelectionFromMap,
+    sortColumnSelectionOn,
     HeaderSpec (..),
     TypeSpec (..),
     RaggedRowPolicy (..),
     UnclosedQuotePolicy (..),
     ReadOptions (..),
     defaultReadOptions,
+    withSchema,
+    withColumns,
+    withColumnNames,
+    withSeparator,
+    withSeparatorChar,
+    withRowLimit,
+    withHeaderNames,
     shouldInferFromSample,
     schemaTypeMap,
     typeInferenceSampleSize,
     resolveSelection,
     InvalidReadOptions (..),
-    readOptionsErrors,
-    validateReadOptions,
 ) where
 
 import qualified Data.List as L
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 
-import Control.Exception (Exception, throw, throwIO)
-import Control.Monad (unless)
+import Control.Exception (Exception, throw)
 import DataFrame.Errors (DataFrameException (ColumnsNotFoundException))
 import DataFrame.Operations.Typing (SafeReadMode (..))
-import DataFrame.Schema (SchemaType)
+import DataFrame.Schema (Schema (..), SchemaType)
+import Numeric.Natural (Natural)
+
+-- | A valid single-character field delimiter (cannot be '\"', '\\n', or '\\r').
+newtype Separator = Separator {separatorChar :: Char}
+    deriving (Eq, Show)
+
+commaSeparator
+    , tabSeparator
+    , pipeSeparator
+    , semicolonSeparator
+    , spaceSeparator ::
+        Separator
+commaSeparator = Separator ','
+tabSeparator = Separator '\t'
+pipeSeparator = Separator '|'
+semicolonSeparator = Separator ';'
+spaceSeparator = Separator ' '
+
+-- | Construct a 'Separator', rejecting characters that cannot delimit fields.
+mkSeparator :: Char -> Either InvalidReadOptions Separator
+mkSeparator c
+    | c `elem` ['"', '\n', '\r'] =
+        Left $
+            InvalidReadOptions
+                ["columnSeparator is " <> T.pack (show c) <> ", which cannot delimit fields"]
+    | otherwise = Right (Separator c)
+
+-- | A non-empty, duplicate-free ordered list of column names to read.
+newtype ColumnSelection = ColumnSelection
+    { selectedColumnNames :: NonEmpty T.Text
+    }
+    deriving (Eq, Show)
+
+-- | Construct a 'ColumnSelection', rejecting empty or duplicate lists.
+mkColumnSelection :: [T.Text] -> Either InvalidReadOptions ColumnSelection
+mkColumnSelection [] =
+    Left $
+        InvalidReadOptions
+            ["readColumns is an empty selection; omit it to read every column"]
+mkColumnSelection cs@(x : xs)
+    | not (null dups) =
+        Left $
+            InvalidReadOptions
+                ["readColumns names " <> T.intercalate ", " dups <> " more than once"]
+    | otherwise = Right (ColumnSelection (x :| xs))
+  where
+    dups = L.nub (cs L.\\ L.nub cs)
+
+-- | Build a 'ColumnSelection' from a 'M.Map's keys, or 'Nothing' if empty.
+columnSelectionFromMap :: M.Map T.Text a -> Maybe ColumnSelection
+columnSelectionFromMap m = ColumnSelection <$> NE.nonEmpty (M.keys m)
+
+-- | Reorder a 'ColumnSelection' by a key function, preserving uniqueness.
+sortColumnSelectionOn ::
+    (Ord b) => (T.Text -> b) -> ColumnSelection -> ColumnSelection
+sortColumnSelectionOn f (ColumnSelection ne) =
+    ColumnSelection (NE.sortWith f ne)
 
 -- | Where a reader's column names come from.
 data HeaderSpec
@@ -33,7 +109,7 @@ data HeaderSpec
     | -- | Take names from the first row (the default).
       UseFirstRow
     | -- | Name the leading columns; any beyond the given list are numbered.
-      ProvideNames [T.Text]
+      ProvideNames (NonEmpty T.Text)
     deriving (Eq, Show)
 
 -- | How a reader decides each column's type.
@@ -45,7 +121,7 @@ data TypeSpec
     | -- | Every column is read as 'Data.Text.Text', no inference at all.
       NoInference
 
--- | How the fast reader treats a row with the wrong field count.
+-- | How the reader treats a row with the wrong field count.
 data RaggedRowPolicy
     = -- | Fill missing cells with nulls and silently drop extras.
       PadWithNull
@@ -55,15 +131,15 @@ data RaggedRowPolicy
       RaiseOnRagged
     deriving (Eq, Show)
 
--- | How the fast reader should treat an unclosed quoted field at EOF.
+-- | How the reader treats an unclosed quoted field at EOF.
 data UnclosedQuotePolicy
-    = -- | Raise a 'DataFrame.IO.CSV.Fast.CsvParseError'.  Default.
+    = -- | Raise a 'CsvParseError'.  Default.
       RaiseOnUnclosedQuote
     | -- | Return the rows parsed before the stray quote; drop the rest.
       BestEffort
     deriving (Eq, Show)
 
--- | CSV read parameters.
+-- | CSV read parameters (valid by construction).
 data ReadOptions = ReadOptions
     { headerSpec :: HeaderSpec
     -- ^ Where to get the headers from. (default: UseFirstRow)
@@ -75,21 +151,55 @@ data ReadOptions = ReadOptions
     -- ^ Per-column 'SafeReadMode' overrides; takes precedence over 'safeRead'.
     , dateFormat :: String
     -- ^ Format of date fields, as recognized by Data.Time.Format.
-    , columnSeparator :: Char
+    , columnSeparator :: Separator
     -- ^ Character that separates column values.
-    , numRowsToRead :: Maybe Int
+    , numRowsToRead :: Maybe Natural
     -- ^ Maximum number of data rows to read ('Nothing' = all).
-    , readColumns :: Maybe [T.Text]
+    , readColumns :: Maybe ColumnSelection
     -- ^ Columns to read ('Nothing' = all); unselected ones are never decoded.
     , missingIndicators :: [T.Text]
     -- ^ Values that should be read as `Nothing`.
-    , fastCsvOnRaggedRow :: RaggedRowPolicy
-    -- ^ @dataframe-fastcsv@: how to treat rows with a non-header field count.
-    , fastCsvOnUnclosedQuote :: UnclosedQuotePolicy
-    -- ^ @dataframe-fastcsv@: how to treat an unclosed quoted field at EOF.
-    , fastCsvTrimUnquoted :: Bool
-    -- ^ @dataframe-fastcsv@: strip whitespace from unquoted fields if True.
+    , onRaggedRow :: RaggedRowPolicy
+    -- ^ How to treat rows with a non-header field count.
+    , onUnclosedQuote :: UnclosedQuotePolicy
+    -- ^ How to treat an unclosed quoted field at EOF.
+    , trimUnquoted :: Bool
+    -- ^ Strip whitespace from unquoted fields if True.
+    , compactText :: Bool
+    -- ^ Dictionary-compact low-cardinality text columns.
     }
+
+-- | Pin column types from a 'Schema' while preserving the existing fallback.
+withSchema :: Schema -> ReadOptions -> ReadOptions
+withSchema schema opts =
+    opts{typeSpec = SpecifyTypes (M.toList (elements schema)) (typeSpec opts)}
+
+-- | Restrict reading to the selected columns, in the given order.
+withColumns :: ColumnSelection -> ReadOptions -> ReadOptions
+withColumns cols opts = opts{readColumns = Just cols}
+
+-- | Fallible convenience builder for 'withColumns' from a plain list of names.
+withColumnNames ::
+    [T.Text] -> ReadOptions -> Either InvalidReadOptions ReadOptions
+withColumnNames cols opts = (`withColumns` opts) <$> mkColumnSelection cols
+
+-- | Override the field separator.
+withSeparator :: Separator -> ReadOptions -> ReadOptions
+withSeparator sep opts = opts{columnSeparator = sep}
+
+-- | Fallible convenience builder for 'withSeparator' from a raw 'Char'.
+withSeparatorChar ::
+    Char -> ReadOptions -> Either InvalidReadOptions ReadOptions
+withSeparatorChar sep opts = (`withSeparator` opts) <$> mkSeparator sep
+
+-- | Cap the number of data rows read.
+withRowLimit :: Natural -> ReadOptions -> ReadOptions
+withRowLimit n opts = opts{numRowsToRead = Just n}
+
+-- | Supply header names for a headerless file (empty list selects 'NoHeader').
+withHeaderNames :: [T.Text] -> ReadOptions -> ReadOptions
+withHeaderNames [] opts = opts{headerSpec = NoHeader}
+withHeaderNames (n : ns) opts = opts{headerSpec = ProvideNames (n :| ns)}
 
 -- | Whether a 'TypeSpec' still infers types from a sample.
 shouldInferFromSample :: TypeSpec -> Bool
@@ -102,8 +212,9 @@ schemaTypeMap :: TypeSpec -> M.Map T.Text SchemaType
 schemaTypeMap (SpecifyTypes xs _) = M.fromList xs
 schemaTypeMap _ = M.empty
 
--- | A 'ReadOptions' value that contradicts itself, listing every problem.
+-- | Reported when constructing an invalid 'Separator' or 'ColumnSelection'.
 newtype InvalidReadOptions = InvalidReadOptions [T.Text]
+    deriving (Eq)
 
 instance Show InvalidReadOptions where
     show (InvalidReadOptions problems) =
@@ -112,47 +223,15 @@ instance Show InvalidReadOptions where
 
 instance Exception InvalidReadOptions
 
--- | Everything self-contradictory about @opts@, judged without a file.
-readOptionsErrors :: ReadOptions -> [T.Text]
-readOptionsErrors opts =
-    concat
-        [ [ "readColumns is an empty selection; omit it to read every column"
-          | Just [] <- [readColumns opts]
-          ]
-        , [ "readColumns names "
-                <> T.intercalate ", " dups
-                <> " more than once"
-          | not (null dups)
-          ]
-        , [ "numRowsToRead is negative: " <> T.pack (show n)
-          | Just n <- [numRowsToRead opts]
-          , n < 0
-          ]
-        , [ "headerSpec is ProvideNames with no names"
-          | ProvideNames [] <- [headerSpec opts]
-          ]
-        , [ "columnSeparator is " <> T.pack (show sep) <> ", which cannot delimit fields"
-          | let sep = columnSeparator opts
-          , sep `elem` ['"', '\n', '\r']
-          ]
-        ]
-  where
-    dups = maybe [] (\cs -> L.nub (cs L.\\ L.nub cs)) (readColumns opts)
-
--- | Throw 'InvalidReadOptions' if @opts@ contradicts itself.
-validateReadOptions :: ReadOptions -> IO ()
-validateReadOptions opts =
-    unless (null problems) (throwIO (InvalidReadOptions problems))
-  where
-    problems = readOptionsErrors opts
-
 -- | Resolve 'readColumns' against header names to (name, field index) pairs.
 resolveSelection :: ReadOptions -> [T.Text] -> [(T.Text, Int)]
 resolveSelection opts names = case readColumns opts of
     Nothing -> indexed
-    Just requested -> case filter (`M.notMember` fieldIndex) requested of
-        [] -> [(n, fieldIndex M.! n) | n <- requested]
-        missing -> throw (ColumnsNotFoundException missing "readCsvWithOpts" names)
+    Just sel ->
+        let requested = NE.toList (selectedColumnNames sel)
+         in case filter (`M.notMember` fieldIndex) requested of
+                [] -> [(n, fieldIndex M.! n) | n <- requested]
+                missing -> throw (ColumnsNotFoundException missing "readCsvWithOpts" names)
   where
     indexed = zip names [0 ..]
     fieldIndex = M.fromList indexed
@@ -172,12 +251,13 @@ defaultReadOptions =
         , safeRead = NoSafeRead
         , safeReadOverrides = []
         , dateFormat = "%Y-%m-%d"
-        , columnSeparator = ','
+        , columnSeparator = commaSeparator
         , numRowsToRead = Nothing
         , readColumns = Nothing
         , missingIndicators =
             ["Nothing", "NULL", "", " ", "nan", "null", "N/A", "NaN", "NAN", "NA"]
-        , fastCsvOnRaggedRow = PadWithNull
-        , fastCsvOnUnclosedQuote = RaiseOnUnclosedQuote
-        , fastCsvTrimUnquoted = False
+        , onRaggedRow = PadWithNull
+        , onUnclosedQuote = RaiseOnUnclosedQuote
+        , trimUnquoted = False
+        , compactText = True
         }

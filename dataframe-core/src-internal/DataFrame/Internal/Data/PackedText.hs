@@ -1,4 +1,5 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE MagicHash #-}
 
 -- | Packed-text payload and byte-slice primitives over one shared buffer.
 module DataFrame.Internal.Data.PackedText (
@@ -30,8 +31,8 @@ import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
 import Control.Monad.ST (ST)
+import Data.Array.Byte (ByteArray (..))
 import Data.Int (Int32)
-import Data.Ord (comparing)
 import Data.Text.Internal (Text (Text))
 import DataFrame.Internal.Control.Parallel (
     parGenerateUnboxedST,
@@ -41,6 +42,7 @@ import DataFrame.Internal.Data.PackedText.Utf8 (
     isValidUtf8Slice,
     lenientDecodeSlice,
  )
+import GHC.Exts (Int (I#), compareByteArrays#, isTrue#, (<#), (==#), (>#))
 
 -- | Row byte-offsets, 'Int32' when every value fits and 'Int' otherwise.
 data PackedOffsets
@@ -486,24 +488,27 @@ decodeField arr o l
 
 -- | Byte-wise equality of two slices, agreeing with 'Text' equality.
 sliceEqBytes :: A.Array -> Int -> Int -> A.Array -> Int -> Int -> Bool
-sliceEqBytes a ao al b bo bl
+sliceEqBytes (ByteArray a#) (I# ao#) al (ByteArray b#) (I# bo#) bl
     | al /= bl = False
-    | otherwise = go 0
-  where
-    go !k
-        | k >= al = True
-        | A.unsafeIndex a (ao + k) == A.unsafeIndex b (bo + k) = go (k + 1)
-        | otherwise = False
+    | al <= 0 = True
+    | otherwise =
+        let !(I# n#) = al
+         in isTrue# (compareByteArrays# a# ao# b# bo# n# ==# 0#)
 {-# INLINE sliceEqBytes #-}
 
 -- | Unsigned byte-lexicographic comparison of two slices (memcmp semantics).
 sliceCmpBytes :: A.Array -> Int -> Int -> A.Array -> Int -> Int -> Ordering
-sliceCmpBytes a ao al b bo bl = go 0
+sliceCmpBytes (ByteArray a#) (I# ao#) al (ByteArray b#) (I# bo#) bl
+    | m <= 0 = compare al bl
+    | otherwise =
+        let !(I# m#) = m
+            c# = compareByteArrays# a# ao# b# bo# m#
+         in if isTrue# (c# <# 0#)
+                then LT
+                else
+                    if isTrue# (c# ># 0#)
+                        then GT
+                        else compare al bl
   where
     !m = min al bl
-    go !k
-        | k >= m = compare al bl
-        | otherwise = case comparing id (A.unsafeIndex a (ao + k)) (A.unsafeIndex b (bo + k)) of
-            EQ -> go (k + 1)
-            r -> r
 {-# INLINE sliceCmpBytes #-}

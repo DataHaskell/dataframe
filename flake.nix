@@ -36,13 +36,7 @@
             dataframe-core = self.callCabal2nix "dataframe-core" ./dataframe-core { };
             dataframe-csv = self.callCabal2nix "dataframe-csv" ./dataframe-csv { };
             dataframe-csv-th = self.callCabal2nix "dataframe-csv-th" ./dataframe-csv-th { };
-            dataframe-expr-serializer =
-              self.callCabal2nix "dataframe-expr-serializer" ./dataframe-expr-serializer
-                { };
-            dataframe-fastcsv = self.callCabal2nix "dataframe-fastcsv" ./dataframe-fastcsv { };
             # dataframe-fusion = self.callCabal2nix "dataframe-fusion" ./dataframe-fusion { };
-            dataframe-hasktorch = self.callCabal2nix "dataframe-hasktorch" ./dataframe-hasktorch { };
-            dataframe-huggingface = self.callCabal2nix "dataframe-huggingface" ./dataframe-huggingface { };
             dataframe-json = self.callCabal2nix "dataframe-json" ./dataframe-json { };
             dataframe-lazy = self.callCabal2nix "dataframe-lazy" ./dataframe-lazy { };
             dataframe-learn = self.callCabal2nix "dataframe-learn" ./dataframe-learn {
@@ -54,7 +48,6 @@
             };
             dataframe-parquet-th = self.callCabal2nix "dataframe-parquet-th" ./dataframe-parquet-th { };
             dataframe-parsing = self.callCabal2nix "dataframe-parsing" ./dataframe-parsing { };
-            dataframe-persistent = self.callCabal2nix "dataframe-persistent" ./dataframe-persistent { };
             dataframe-th = self.callCabal2nix "dataframe-th" ./dataframe-th { };
             dataframe-viz = self.callCabal2nix "dataframe-viz" ./dataframe-viz {
               granite = self.callCabal2nix "granite" inputs.granite { };
@@ -71,9 +64,7 @@
           dataframe-core = hsPkgs.dataframe-core;
           dataframe-csv = hsPkgs.dataframe-csv;
           dataframe-csv-th = hsPkgs.dataframe-csv-th;
-          dataframe-fastcsv = hsPkgs.dataframe-fastcsv;
           # dataframe-fusion = hsPkgs.dataframe-fusion;
-          dataframe-hasktorch = hsPkgs.dataframe-hasktorch;
           dataframe-json = hsPkgs.dataframe-json;
           dataframe-lazy = hsPkgs.dataframe-lazy;
           dataframe-learn = hsPkgs.dataframe-learn;
@@ -81,7 +72,6 @@
           dataframe-parquet = hsPkgs.dataframe-parquet;
           dataframe-parquet-th = hsPkgs.dataframe-parquet-th;
           dataframe-parsing = hsPkgs.dataframe-parsing;
-          dataframe-persistent = hsPkgs.dataframe-persistent;
           dataframe-th = hsPkgs.dataframe-th;
           dataframe-viz = hsPkgs.dataframe-viz;
         };
@@ -93,11 +83,7 @@
             ps.dataframe-core
             ps.dataframe-csv
             ps.dataframe-csv-th
-            ps.dataframe-expr-serializer
-            ps.dataframe-fastcsv
             # ps.dataframe-fusion
-            ps.dataframe-hasktorch
-            ps.dataframe-huggingface
             ps.dataframe-json
             ps.dataframe-lazy
             ps.dataframe-learn
@@ -105,7 +91,6 @@
             ps.dataframe-parquet
             ps.dataframe-parquet-th
             ps.dataframe-parsing
-            ps.dataframe-persistent
             ps.dataframe-th
             ps.dataframe-viz
           ];

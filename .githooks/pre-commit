@@ -1,7 +1,82 @@
 #!/usr/bin/env bash
-# Pre-commit gate: fast (<0.2s, offline) cabal coherence check.
+# Pre-commit gate:
+#   1. Auto-fix staged .hs files (HLint refactor, comment lint, fourmolu) and
+#      re-stage files that had no unstaged edits.
+#   2. Verify staged .hs files pass comment lint, fourmolu, and HLint.
+#   3. Fast (<0.2s, offline) cabal coherence check.
 # Enable via: git config core.hooksPath .githooks
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
+
+# Ensure ghcup/cabal-installed tools are on PATH even in GUI git clients.
+for d in "$HOME/.ghcup/bin" "$HOME/.cabal/bin"; do
+    [[ -d "$d" ]] && PATH="$d:$PATH"
+done
+export PATH
+
+# Collect staged Haskell files (added, copied, modified, renamed).
+STAGED_HS=()
+while IFS= read -r f; do
+    [[ -n "$f" && -f "$f" ]] && STAGED_HS+=("$f")
+done < <(git diff --cached --name-only --diff-filter=ACMR -- '*.hs')
+
+if [[ "${#STAGED_HS[@]}" -gt 0 ]]; then
+    # Track which staged files have NO unstaged edits so we only auto-stage those.
+    CLEAN_STAGED=()
+    DIRTY_STAGED=()
+    for f in "${STAGED_HS[@]}"; do
+        if git diff --quiet -- "$f"; then
+            CLEAN_STAGED+=("$f")
+        else
+            DIRTY_STAGED+=("$f")
+        fi
+    done
+
+    # Filter out .fourmolu-ignore files for formatting.
+    FMT_FILES=()
+    for f in "${STAGED_HS[@]}"; do
+        if ! grep -qxF "$f" .fourmolu-ignore 2>/dev/null; then
+            FMT_FILES+=("$f")
+        fi
+    done
+
+    # 1a. HLint auto-refactor (requires both hlint and apply-refact's `refactor`).
+    if command -v hlint >/dev/null 2>&1 && command -v refactor >/dev/null 2>&1; then
+        for f in "${STAGED_HS[@]}"; do
+            hlint "$f" --refactor --refactor-options="--inplace" >/dev/null 2>&1 || true
+        done
+    fi
+
+    # 1b. Comment lint auto-fix.
+    ./scripts/lint-comments.sh --fix "${STAGED_HS[@]}" >/dev/null 2>&1 || true
+
+    # 1c. Fourmolu auto-format (run last so refactored code is cleanly formatted).
+    if [[ "${#FMT_FILES[@]}" -gt 0 ]] && command -v fourmolu >/dev/null 2>&1; then
+        fourmolu --mode inplace "${FMT_FILES[@]}"
+    fi
+
+    # Re-stage files that had no prior unstaged edits.
+    if [[ "${#CLEAN_STAGED[@]}" -gt 0 ]]; then
+        git add -- "${CLEAN_STAGED[@]}"
+    fi
+    if [[ "${#DIRTY_STAGED[@]}" -gt 0 ]]; then
+        for f in "${DIRTY_STAGED[@]}"; do
+            if ! git diff --quiet -- "$f"; then
+                echo "note: auto-fixed $f (partially staged; review and stage changes if needed)" >&2
+            fi
+        done
+    fi
+
+    # 2. Verify no un-auto-fixable lint/format/comment issues remain.
+    ./scripts/lint-comments.sh "${STAGED_HS[@]}"
+    if [[ "${#FMT_FILES[@]}" -gt 0 ]] && command -v fourmolu >/dev/null 2>&1; then
+        fourmolu --mode check "${FMT_FILES[@]}"
+    fi
+    if command -v hlint >/dev/null 2>&1; then
+        hlint "${STAGED_HS[@]}"
+    fi
+fi
+
+# 3. Cabal coherence check (bounds, reexported-modules, upload-hackage.sh).
 ./scripts/check-cabal.sh

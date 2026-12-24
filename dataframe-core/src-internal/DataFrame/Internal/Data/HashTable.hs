@@ -11,16 +11,16 @@ module DataFrame.Internal.Data.HashTable (
 ) where
 
 import Control.Monad.Primitive (PrimMonad, PrimState)
-import Data.Bits (popCount, unsafeShiftR, (.&.))
+import Data.Bits (popCount, unsafeShiftL, unsafeShiftR, (.&.), (.|.))
 import qualified Data.Vector.Unboxed.Mutable as VUM
 import Data.Word (Word64)
 
--- | An open-addressing linear-probe table with a power-of-two capacity.
+-- | Linear probing packs the group ID and representative row into 'htMeta'.
 data HashTable s = HashTable
     { htHash :: !(VUM.MVector s Int)
-    , htGroup :: !(VUM.MVector s Int)
-    , htRep :: !(VUM.MVector s Int)
+    , htMeta :: !(VUM.MVector s Int)
     , htMask :: !Int
+    , htShift :: !Int
     }
 
 -- | Smallest power of two strictly greater than @n@, at least 2.
@@ -36,10 +36,11 @@ nextPow2Above n = go 2
 newHashTable :: (PrimMonad m) => Int -> m (HashTable (PrimState m))
 newHashTable n = do
     let !cap = nextPow2Above (2 * max 1 n)
+        !mask = cap - 1
+        !shift = 64 - popCount mask
     h <- VUM.unsafeNew cap
-    g <- VUM.replicate cap (-1)
-    r <- VUM.unsafeNew cap
-    pure (HashTable h g r (cap - 1))
+    m <- VUM.replicate cap (-1)
+    pure (HashTable h m mask shift)
 {-# INLINE newHashTable #-}
 
 -- | Look up @row@ by hash and return its group id, adding one if new.
@@ -55,36 +56,38 @@ htInsert ::
     -- | Precomputed hash of the row's key.
     Int ->
     m (Int, Bool)
-htInsert ht eqRow nextGroup row hash = go (homeSlot mask hash)
+htInsert ht eqRow !nextGroup !row !hash = go (homeSlot shift hash)
   where
     !mask = htMask ht
+    !shift = htShift ht
     !hs = htHash ht
-    !gs = htGroup ht
-    !rs = htRep ht
+    !ms = htMeta ht
     go !slot = do
-        g <- VUM.unsafeRead gs slot
-        if g < 0
+        !meta <- VUM.unsafeRead ms slot
+        if meta < 0
             then do
+                let !packed =
+                        ((nextGroup .&. 0x7FFFFFFF) `unsafeShiftL` 32)
+                            .|. (row .&. 0x7FFFFFFF)
+                VUM.unsafeWrite ms slot packed
                 VUM.unsafeWrite hs slot hash
-                VUM.unsafeWrite gs slot nextGroup
-                VUM.unsafeWrite rs slot row
                 pure (nextGroup, True)
             else do
-                h <- VUM.unsafeRead hs slot
+                !h <- VUM.unsafeRead hs slot
                 if h == hash
                     then do
-                        rep <- VUM.unsafeRead rs slot
+                        let !rep = meta .&. 0x7FFFFFFF
                         if eqRow rep row
-                            then pure (g, False)
+                            then pure (meta `unsafeShiftR` 32, False)
                             else go ((slot + 1) .&. mask)
                     else go ((slot + 1) .&. mask)
 {-# INLINE htInsert #-}
 
 -- | Home slot of a hash: the top bits of a Fibonacci multiply.
 homeSlot :: Int -> Int -> Int
-homeSlot !mask !hash =
+homeSlot !shift !hash =
     fromIntegral
         ( (fromIntegral hash * (0x9E3779B97F4A7C15 :: Word64))
-            `unsafeShiftR` (64 - popCount mask)
+            `unsafeShiftR` shift
         )
 {-# INLINE homeSlot #-}

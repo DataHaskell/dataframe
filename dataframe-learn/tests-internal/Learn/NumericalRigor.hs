@@ -24,11 +24,11 @@ import qualified Data.Vector.Unboxed as VU
 import System.Random (mkStdGen)
 import Test.HUnit
 
--- | @½ (z - y)²@  (squaredLoss).
+-- | @½ (z - y)²@ (squaredLoss).
 squaredValue :: Double -> Double -> Double
 squaredValue y z = 0.5 * (z - y) * (z - y)
 
--- | @log (1 + exp (-y z))@  (logisticLoss). softplus form, numerically stable.
+-- | @log (1 + exp (-y z))@ (logisticLoss). softplus form, numerically stable.
 logisticValue :: Double -> Double -> Double
 logisticValue y z =
     let m = negate (y * z)
@@ -36,7 +36,7 @@ logisticValue y z =
   where
     log1pExp x = log (1 + exp x)
 
--- | @(max 0 (1 - y z))²@  (sqHingeLoss).
+-- | @(max 0 (1 - y z))²@ (sqHingeLoss).
 sqHingeValue :: Double -> Double -> Double
 sqHingeValue y z = let m = 1 - y * z in if m > 0 then m * m else 0
 

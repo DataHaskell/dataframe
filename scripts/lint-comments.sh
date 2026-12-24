@@ -3,15 +3,17 @@ set -euo pipefail
 
 # Fail if a `--` comment runs longer than MAX_LINES, any comment is wider than
 # WIDTH, or a {- -} block comment (Haddock included) is used.
-# Usage: ./scripts/lint-comments.sh [--max-lines N] [--width W] [paths...]
+# Usage: ./scripts/lint-comments.sh [--fix] [--max-lines N] [--width W] [paths...]
 # Haddock counts like any comment. Only pragmas and `-- *` headings are
 # exempt. Section banners (`-- -----` rulers, `-- Title -----`) are errors.
 
 MAX_LINES=1
 WIDTH=80
+FIX_MODE=false
 PATHS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --fix) FIX_MODE=true; shift ;;
     --max-lines) MAX_LINES="$2"; shift 2 ;;
     --width) WIDTH="$2"; shift 2 ;;
     *) PATHS+=("$1"); shift ;;
@@ -108,6 +110,204 @@ check() {
     }
   ' "$@"
 }
+
+fix_files() {
+  python3 - "$MAX_LINES" "$WIDTH" "$@" <<'PY'
+import re, sys
+
+max_lines = int(sys.argv[1])
+width = int(sys.argv[2])
+files = sys.argv[3:]
+
+BANNER_RULER = re.compile(r'^[ \t]*--[ \t]*[-=]{4,}[ \t]*$')
+BANNER_TITLE = re.compile(r'^([ \t]*--[ \t]+)(.+?)[ \t]+[-=]{4,}[ \t]*$')
+COMMENT_ONLY = re.compile(r'^([ \t]*)--(.*)$')
+HADDOCK_HEAD = re.compile(r'^[ \t]*--[ \t]*\*')
+
+def trim_to_width(prefix, text, limit):
+    text = re.sub(r'\s+', ' ', text).strip()
+    if not text:
+        return prefix.rstrip()
+    full = prefix + text
+    if len(full) <= limit:
+        return full
+    avail = limit - len(prefix)
+    if avail <= 0:
+        return prefix.rstrip()
+    cut = text[:avail].rstrip()
+    if ' ' in cut and len(text) > avail and text[avail] != ' ':
+        cand = cut.rsplit(' ', 1)[0].rstrip(' ,;:-')
+        if cand:
+            cut = cand
+    return prefix + cut
+
+def strip_strings(s):
+    return re.sub(r'"([^"\\]|\\.)*"', lambda m: '"' + ' ' * (len(m.group(0)) - 2) + '"', s)
+
+def find_inline_comment(line):
+    masked = strip_strings(line)
+    idx = masked.find('--')
+    return idx if idx >= 0 else None
+
+def fix_one(path):
+    with open(path, 'r', encoding='utf-8') as f:
+        orig = f.read()
+    lines = orig.splitlines()
+    out = []
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+
+        # 1. Section banners
+        if BANNER_RULER.match(line):
+            i += 1
+            continue
+        m_title = BANNER_TITLE.match(line)
+        if m_title:
+            out.append(trim_to_width(m_title.group(1), m_title.group(2), width))
+            i += 1
+            continue
+
+        # 2. Block comments {- ... -} (skip pragmas {-# ... #-})
+        masked = strip_strings(line)
+        if '{-' in masked and '{-#' not in masked:
+            opens = masked.count('{-')
+            closes = masked.count('-}')
+            if opens > closes:
+                depth = opens - closes
+                start_line = line
+                indent = re.match(r'^([ \t]*)', start_line).group(1)
+                bhaddock = bool(re.search(r'\{-[ \t]*[|^$*]', start_line))
+                hprefix = '-- | ' if bhaddock else '-- '
+                chunks = [re.sub(r'^.*?\{-[ \t]*[|^$*]?', '', start_line)]
+                i += 1
+                while i < n and depth > 0:
+                    cur = lines[i]
+                    cm = strip_strings(cur)
+                    depth += cm.count('{-') - cm.count('-}')
+                    if depth <= 0:
+                        chunks.append(re.sub(r'-\}.*$', '', cur))
+                    else:
+                        chunks.append(cur)
+                    i += 1
+                body = ' '.join(c.strip().lstrip('*- ').strip() for c in chunks if c.strip())
+                if body:
+                    out.append(trim_to_width(indent + hprefix, body, width))
+                continue
+            else:
+                # Single-line {- ... -}
+                m_sole = re.match(r'^([ \t]*)\{-[ \t]*([|^$*]?)[ \t]*(.*?)[ \t]*-\}[ \t]*$', line)
+                if m_sole:
+                    indent, hmark, body = m_sole.groups()
+                    pref = f"{indent}-- {hmark} " if hmark else f"{indent}-- "
+                    out.append(trim_to_width(pref, body, width))
+                else:
+                    # Inline {- ... -}: move to trailing -- if at end, else remove
+                    m_end = re.match(r'^(.*?)[ \t]*\{-[ \t]*(.*?)[ \t]*-\}[ \t]*$', line)
+                    if m_end and '{-' not in strip_strings(m_end.group(1)):
+                        code_part, body = m_end.group(1).rstrip(), m_end.group(2)
+                        if len(code_part) + 4 <= width:
+                            out.append(trim_to_width(code_part + ' -- ', body, width))
+                        else:
+                            out.append(code_part)
+                    else:
+                        cleaned = re.sub(r'[ \t]*\{-.*?-\}[ \t]*', ' ', line).rstrip()
+                        out.append(cleaned)
+                i += 1
+                continue
+
+        # 3. Consecutive standalone `--` comment lines
+        m_comm = COMMENT_ONLY.match(line)
+        if m_comm:
+            if HADDOCK_HEAD.match(line):
+                # Separate from any preceding non-heading `--` comment line so
+                # the checker doesn't merge them into a multi-line comment.
+                if out and COMMENT_ONLY.match(out[-1]) and not HADDOCK_HEAD.match(out[-1]):
+                    out.append('')
+                # Exempt heading, still enforce width
+                if len(line) > width:
+                    m_h = re.match(r'^([ \t]*--[ \t]*\*+[ \t]*)(.*)$', line)
+                    out.append(trim_to_width(m_h.group(1), m_h.group(2), width) if m_h else line[:width].rstrip())
+                else:
+                    out.append(line)
+                i += 1
+                continue
+
+            indent = m_comm.group(1)
+            block = []
+            while i < n and COMMENT_ONLY.match(lines[i]) and not HADDOCK_HEAD.match(lines[i]):
+                if BANNER_RULER.match(lines[i]):
+                    i += 1
+                    continue
+                m_bt = BANNER_TITLE.match(lines[i])
+                if m_bt:
+                    block.append(m_bt.group(2).strip())
+                else:
+                    block.append(COMMENT_ONLY.match(lines[i]).group(2))
+                i += 1
+
+            non_empty = [b for b in block if b.strip() and not re.match(r'^[-= \t]+$', b)]
+            if not non_empty:
+                continue
+
+            if len(non_empty) <= max_lines:
+                for raw_body in non_empty:
+                    m_pref = re.match(r'^([ \t]*[|^$][ \t]+|[ \t]*)(.*)$', raw_body)
+                    sub_pref, body = m_pref.group(1), m_pref.group(2)
+                    full_pref = indent + '--' + (sub_pref if sub_pref else ' ')
+                    out.append(trim_to_width(full_pref, body, width))
+            else:
+                first = non_empty[0]
+                m_h = re.match(r'^[ \t]*([|^$])[ \t]*(.*)$', first)
+                if m_h:
+                    pref = f"{indent}-- {m_h.group(1)} "
+                    parts = [m_h.group(2).strip()] + [b.strip() for b in non_empty[1:]]
+                else:
+                    pref = f"{indent}-- "
+                    parts = [b.strip() for b in non_empty]
+                joined = ' '.join(p for p in parts if p)
+                out.append(trim_to_width(pref, joined, width))
+            continue
+
+        # 4. Inline `--` comment on a code line exceeding width
+        if len(line) > width and '{-#' not in masked:
+            idx = find_inline_comment(line)
+            if idx is not None:
+                code_part = line[:idx].rstrip()
+                body = line[idx + 2:].strip()
+                if len(code_part) + 4 <= width:
+                    out.append(trim_to_width(code_part + ' -- ', body, width))
+                else:
+                    out.append(code_part)
+                i += 1
+                continue
+
+        out.append(line)
+        i += 1
+
+    new_text = '\n'.join(out) + ('\n' if orig.endswith('\n') else '')
+    if new_text != orig:
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(new_text)
+        return True
+    return False
+
+changed = 0
+for p in files:
+    if fix_one(p):
+        changed += 1
+        print(f"  fixed comments: {p}")
+print(f"Comment auto-fix updated {changed} file(s).")
+PY
+}
+
+if [[ "$FIX_MODE" == true ]]; then
+  if [[ ${#files[@]} -gt 0 ]]; then
+    fix_files "${files[@]}"
+  fi
+fi
 
 rc=0
 check "${files[@]}" || rc=$?

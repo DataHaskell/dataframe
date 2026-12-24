@@ -182,11 +182,14 @@ topBy offset count sortOrds df
     | otherwise =
         let
             (sortOrds', df') = prepareSortColumns sortOrds df
-            comparators = map (`sortOrderComparator` df') sortOrds'
-            -- Ties keep their original order, as in the stable full sort.
-            cmp i j = mconcat [c i j | c <- comparators] <> compare i j
-            leading = smallestIndices cmp k nRows
-            window = VU.slice offset' (k - offset') (sortIndicesOf cmp leading)
+            window = case sortOrds' of
+                [ord] | Just w <- tryUnboxedTopBy offset' k nRows ord df' -> w
+                _ ->
+                    let comparators = map (`sortOrderComparator` df') sortOrds'
+                        -- Preserve input order for ties.
+                        cmp i j = mconcat [c i j | c <- comparators] <> compare i j
+                        leading = smallestIndices cmp k nRows
+                     in VU.slice offset' (k - offset') (sortIndicesOf cmp leading)
          in
             df
                 { columns = gatherColumnsPar window (columns df)
@@ -198,6 +201,157 @@ topBy offset count sortOrds df
     offset' = min k (max 0 offset)
     referenced = L.nub (concatMap sortOrderColumns sortOrds)
     missing = referenced L.\\ columnNames df
+
+-- | Zero-allocation parallel top-K over a single clean unboxed numeric column.
+tryUnboxedTopBy ::
+    Int -> Int -> Int -> SortOrder -> DataFrame -> Maybe (VU.Vector Int)
+tryUnboxedTopBy !offset' !k !nRows ord df
+    | k <= 0 || k > 4096 = Nothing
+    | otherwise = case ord of
+        Asc (Col name :: Expr a) -> dispatch @a False name
+        Desc (Col name :: Expr a) -> dispatch @a True name
+        _ -> Nothing
+  where
+    dispatch :: forall a. (Typeable a) => Bool -> T.Text -> Maybe (VU.Vector Int)
+    dispatch isDesc name = case unsafeGetColumn name df of
+        UnboxedColumn Nothing (v :: VU.Vector b)
+            | Just Refl <- testEquality (typeRep @a) (typeRep @b) ->
+                ifInt v
+                    `orTry` ifDouble v
+                    `orTry` ifInt64 v
+                    `orTry` ifInt32 v
+        _ -> Nothing
+      where
+        orTry (Just x) _ = Just x
+        orTry Nothing y = y
+        ifInt ::
+            forall b. (Typeable b, VU.Unbox b) => VU.Vector b -> Maybe (VU.Vector Int)
+        ifInt v
+            | Just Refl <- testEquality (typeRep @b) (typeRep @Int) =
+                Just (unboxedTopK isDesc offset' k nRows v)
+            | otherwise = Nothing
+        ifDouble ::
+            forall b. (Typeable b, VU.Unbox b) => VU.Vector b -> Maybe (VU.Vector Int)
+        ifDouble v
+            | Just Refl <- testEquality (typeRep @b) (typeRep @Double) =
+                Just (unboxedTopK isDesc offset' k nRows v)
+            | otherwise = Nothing
+        ifInt64 ::
+            forall b. (Typeable b, VU.Unbox b) => VU.Vector b -> Maybe (VU.Vector Int)
+        ifInt64 v
+            | Just Refl <- testEquality (typeRep @b) (typeRep @Int64) =
+                Just (unboxedTopK isDesc offset' k nRows v)
+            | otherwise = Nothing
+        ifInt32 ::
+            forall b. (Typeable b, VU.Unbox b) => VU.Vector b -> Maybe (VU.Vector Int)
+        ifInt32 v
+            | Just Refl <- testEquality (typeRep @b) (typeRep @Int32) =
+                Just (unboxedTopK isDesc offset' k nRows v)
+            | otherwise = Nothing
+
+unboxedTopK ::
+    forall a.
+    (VU.Unbox a, Ord a) =>
+    Bool -> Int -> Int -> Int -> VU.Vector a -> VU.Vector Int
+unboxedTopK !isDesc !offset' !k !nRows v =
+    let better !va !ia !vb !ib
+            | isDesc = va > vb || (va == vb && ia < ib)
+            | otherwise = va < vb || (va == vb && ia < ib)
+        {-# INLINE better #-}
+        strictBeatsRoot !va !rootVal
+            | isDesc = va > rootVal
+            | otherwise = va < rootVal
+        {-# INLINE strictBeatsRoot #-}
+
+        -- Bounded worst-at-root heap over [lo .. hi).
+        chunkTopK !lo !hi
+            | hi - lo <= k = VU.enumFromN lo (hi - lo)
+            | otherwise = runST $ do
+                hVals <- VUM.unsafeNew k
+                hIdxs <- VUM.unsafeNew k
+                let initHeap !j
+                        | j >= k = pure ()
+                        | otherwise = do
+                            let !idx = lo + j
+                            VUM.unsafeWrite hVals j (VU.unsafeIndex v idx)
+                            VUM.unsafeWrite hIdxs j idx
+                            initHeap (j + 1)
+                    siftDown !i = do
+                        let !l = 2 * i + 1
+                            !r = l + 1
+                        if l >= k
+                            then pure ()
+                            else do
+                                !vi <- VUM.unsafeRead hVals i
+                                !ii <- VUM.unsafeRead hIdxs i
+                                !vl <- VUM.unsafeRead hVals l
+                                !il <- VUM.unsafeRead hIdxs l
+                                (!c, !vc, !ic) <-
+                                    if r < k
+                                        then do
+                                            !vr <- VUM.unsafeRead hVals r
+                                            !ir <- VUM.unsafeRead hIdxs r
+                                            if better vl il vr ir
+                                                then pure (r, vr, ir)
+                                                else pure (l, vl, il)
+                                        else pure (l, vl, il)
+                                when (better vi ii vc ic) $ do
+                                    VUM.unsafeWrite hVals i vc
+                                    VUM.unsafeWrite hIdxs i ic
+                                    VUM.unsafeWrite hVals c vi
+                                    VUM.unsafeWrite hIdxs c ii
+                                    siftDown c
+                    heapify !j
+                        | j < 0 = pure ()
+                        | otherwise = siftDown j >> heapify (j - 1)
+                initHeap 0
+                heapify (k `div` 2 - 1)
+                !r0 <- VUM.unsafeRead hVals 0
+                let scan !rootV !i
+                        | i >= hi = pure ()
+                        | otherwise = do
+                            let !x = VU.unsafeIndex v i
+                            if strictBeatsRoot x rootV
+                                then do
+                                    VUM.unsafeWrite hVals 0 x
+                                    VUM.unsafeWrite hIdxs 0 i
+                                    siftDown 0
+                                    !newRoot <- VUM.unsafeRead hVals 0
+                                    scan newRoot (i + 1)
+                                else scan rootV (i + 1)
+                scan r0 (lo + k)
+                VU.unsafeFreeze hIdxs
+
+        candidates
+            | shouldParallelize parThreshold nRows && nRows > 4 * k =
+                concatUnboxed
+                    ( parChunksWith
+                        (`seq` ())
+                        (chunksFor parThreshold nRows)
+                        chunkTopK
+                    )
+            | otherwise = chunkTopK 0 nRows
+
+        cmpIdx !i !j =
+            let !vi = VU.unsafeIndex v i
+                !vj = VU.unsafeIndex v j
+             in if better vi i vj j
+                    then LT
+                    else if better vj j vi i then GT else EQ
+        sortedCands = sortIndicesOf cmpIdx candidates
+     in VU.slice offset' (k - offset') sortedCands
+{-# SPECIALIZE unboxedTopK ::
+    Bool -> Int -> Int -> Int -> VU.Vector Int -> VU.Vector Int
+    #-}
+{-# SPECIALIZE unboxedTopK ::
+    Bool -> Int -> Int -> Int -> VU.Vector Double -> VU.Vector Int
+    #-}
+{-# SPECIALIZE unboxedTopK ::
+    Bool -> Int -> Int -> Int -> VU.Vector Int64 -> VU.Vector Int
+    #-}
+{-# SPECIALIZE unboxedTopK ::
+    Bool -> Int -> Int -> Int -> VU.Vector Int32 -> VU.Vector Int
+    #-}
 
 -- | The @k@ smallest of @[0, n)@ under @cmp@, unordered (a bounded max-heap).
 smallestIndices :: (Int -> Int -> Ordering) -> Int -> Int -> VU.Vector Int

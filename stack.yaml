@@ -7,15 +7,12 @@ packages:
   - dataframe-csv
   - dataframe-json
   - dataframe-parquet
-  - dataframe-huggingface
   - dataframe-th
   - dataframe-csv-th
   - dataframe-parquet-th
   - dataframe-viz
   - dataframe-learn
-  - dataframe-expr-serializer
   - dataframe-lazy
-  - dataframe-fastcsv
 extra-deps:
   - parallel-3.3.0.0
   - snappy-hs-0.1.2.0

@@ -110,10 +110,6 @@ Reading from files works the same way:
 fileDf <- D.readCsv "./data/housing.csv"
 fileDf <- D.readParquet "./data/mtcars.parquet"
 
--- Hugging Face datasets (needs network access, via the dataframe-huggingface package):
--- import qualified DataFrame.IO.HuggingFace as HF
--- fileDf <- HF.readParquet "hf://datasets/scikit-learn/iris/default/train/0000.parquet"
-
 D.dimensions fileDf
 ```
 

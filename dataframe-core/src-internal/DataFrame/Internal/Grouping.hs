@@ -381,14 +381,37 @@ computeHashes df indicesToGroup n = do
             error "computeHashes: MergedColumn is normalized before hashing"
     VU.unsafeFreeze mh
 
--- | Build the row-key equality predicate over the selected key columns.
+-- | Compare unboxed keys first and unroll comparisons for one to three keys.
 eqKeyRow :: DataFrame -> [Int] -> Int -> Int -> Bool
-eqKeyRow df indicesToGroup = case map (colEqRow . (columns df V.!)) indicesToGroup of
-    [p] -> p
-    preds ->
-        let go [] _ _ = True
-            go (p : ps) a b = p a b && go ps a b
-         in go preds
+eqKeyRow df indicesToGroup =
+    let rawCols = map (columns df V.!) indicesToGroup
+        orderedCols = L.sortOn colEqCost rawCols
+     in case orderedCols of
+            [ UnboxedColumn Nothing (v1 :: VU.Vector t1)
+                , UnboxedColumn Nothing (v2 :: VU.Vector t2)
+                ]
+                    | Just Refl <- testEquality (typeRep @t1) (typeRep @Int)
+                    , Just Refl <- testEquality (typeRep @t2) (typeRep @Int) ->
+                        \a b ->
+                            VU.unsafeIndex v1 a == VU.unsafeIndex v1 b
+                                && VU.unsafeIndex v2 a == VU.unsafeIndex v2 b
+            _ -> case map colEqRow orderedCols of
+                [p1] -> p1
+                [p1, p2] -> \a b -> p1 a b && p2 a b
+                [p1, p2, p3] -> \a b -> p1 a b && p2 a b && p3 a b
+                preds ->
+                    let go [] _ _ = True
+                        go (p : ps) a b = p a b && go ps a b
+                     in go preds
+  where
+    colEqCost :: Column -> Int
+    colEqCost (UnboxedColumn Nothing _) = 0
+    colEqCost (UnboxedColumn (Just _) _) = 1
+    colEqCost (PackedText Nothing p)
+        | Just _ <- ptSel p, ptCanonicalSel p = 0
+    colEqCost (PackedText _ _) = 2
+    colEqCost (BoxedColumn _ _) = 3
+    colEqCost (MergedColumn c _) = colEqCost c
 
 -- | Per-column row equality respecting nulls.
 colEqRow :: Column -> (Int -> Int -> Bool)

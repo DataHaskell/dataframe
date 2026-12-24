@@ -33,6 +33,7 @@ import Data.Bits ((.&.))
 import Data.Int (Int64)
 import qualified Data.Text as T
 import qualified Data.Vector as VB
+import qualified Data.Vector.Unboxed as VU
 import DataFrame.IO.Parquet.Thrift (
     ColumnChunk,
     CompressionCodec,
@@ -62,6 +63,7 @@ data PostDecodePlan = PostDecodePlan
     { predicate :: !(Maybe (Expr Bool))
     , selectedColumns :: !(Maybe [T.Text])
     , rowRange :: !(Maybe (Int, Int))
+    , selectedRows :: !(Maybe (VU.Vector Int))
     , safeRead :: !Bool
     }
 

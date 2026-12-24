@@ -25,13 +25,13 @@ fromCsvHappyPath = TestLabel "fromCsv_happy_path" $ TestCase $ do
             assertEqual "rows" 3 (D.nRows df)
             assertEqual "columns" 2 (D.nColumns df)
 
--- | Empty input should return a Left.
+-- | Empty input returns an empty DataFrame.
 fromCsvEmpty :: Test
 fromCsvEmpty = TestLabel "fromCsv_empty" $ TestCase $ do
     result <- fromCsv ""
     case result of
-        Left _ -> return ()
-        Right _ -> assertFailure "Expected Left for empty input"
+        Left err -> assertFailure $ "Unexpected Left: " ++ err
+        Right df -> assertEqual "empty dims" (0, 0) (dataframeDimensions df)
 
 -- | fromCsvBytes happy path.
 fromCsvBytesHappyPath :: Test

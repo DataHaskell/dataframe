@@ -16,6 +16,7 @@ import DataFrame.IO.CSV (
     decodeSeparatedStrict,
     readSeparated,
  )
+import qualified DataFrame.IO.Parquet as Parquet
 import qualified DataFrame.Internal.Column as C
 import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Internal.Expression as E
@@ -114,6 +115,32 @@ scanParquet :: Schema -> T.Text -> LazyDataFrame
 scanParquet schema path =
     LazyDataFrame
         { plan = Scan (ParquetSource (T.unpack path)) schema
+        , batchSize = 1_000_000
+        }
+
+-- | Scan Parquet using cached 'Parquet.FileMetadata' to skip the footer read.
+scanParquetWithMetadata ::
+    Parquet.FileMetadata -> Bool -> Schema -> T.Text -> LazyDataFrame
+scanParquetWithMetadata meta widen schema path =
+    LazyDataFrame
+        { plan = Scan (ParquetSourceWithMetadata (T.unpack path) meta widen) schema
+        , batchSize = 1_000_000
+        }
+
+-- | Stream a Parquet file row-group-by-row-group in bounded memory.
+scanParquetStreaming :: Schema -> T.Text -> LazyDataFrame
+scanParquetStreaming schema path =
+    LazyDataFrame
+        { plan = Scan (ParquetSourceStreaming (T.unpack path) Nothing False) schema
+        , batchSize = 1_000_000
+        }
+
+-- | Stream Parquet row groups using cached 'Parquet.FileMetadata'.
+scanParquetStreamingWithMetadata ::
+    Parquet.FileMetadata -> Bool -> Schema -> T.Text -> LazyDataFrame
+scanParquetStreamingWithMetadata meta widen schema path =
+    LazyDataFrame
+        { plan = Scan (ParquetSourceStreaming (T.unpack path) (Just meta) widen) schema
         , batchSize = 1_000_000
         }
 

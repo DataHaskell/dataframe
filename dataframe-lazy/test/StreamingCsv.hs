@@ -12,10 +12,15 @@ import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (isInfixOf)
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
+import DataFrame.Expression.Operators
+import qualified DataFrame.Functions as F
 import qualified DataFrame.IO.CSV as Csv
 import DataFrame.Internal.Column (Column (..))
 import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Lazy as L
+import qualified DataFrame.Operations.Aggregation as Agg
+import qualified DataFrame.Operations.Permutation as Perm
+import qualified DataFrame.Operations.Subset as Sub
 import DataFrame.Schema (Schema (..), schemaType)
 import System.Directory (removeFile)
 import qualified System.Exit as Exit
@@ -161,6 +166,122 @@ streamingKeepsTextPacked =
                 PackedText{} -> pure ()
                 _ -> assertFailure "expected the CSV text column to stay packed"
 
+-- | Streaming groupBy + aggregate (min/mean/max/sum/count) matches eager.
+streamingGroupByAggregateMatchesEager :: Test
+streamingGroupByAggregateMatchesEager =
+    TestLabel "streaming_groupby_aggregate_matches_eager" $ TestCase $ do
+        let rows =
+                [ "Zürich,10.5"
+                , "Tokyo,20.0"
+                , "Zürich,-2.5"
+                , "Abidjan,30.0"
+                , "Tokyo,14.0"
+                , "Zürich,4.0"
+                , "Abidjan,20.0"
+                ]
+            input = C8.pack ("station,temp\n" ++ unlines (concat (replicate 50 rows)))
+            schema =
+                Schema $
+                    M.fromList
+                        [ ("station", schemaType @T.Text)
+                        , ("temp", schemaType @Double)
+                        ]
+            station = F.col @T.Text "station"
+            temp = F.col @Double "temp"
+            aggs =
+                [ F.minimum temp `as` "min_t"
+                , F.mean temp `as` "mean_t"
+                , F.maximum temp `as` "max_t"
+                , F.sum temp `as` "sum_t"
+                , F.count temp `as` "cnt_t"
+                ]
+        withRawCsv input $ \path -> do
+            eagerRaw <- Csv.readSeparated (Csv.schemaReadOptions schema) path
+            let eager =
+                    Perm.sortBy [Perm.Asc station] $
+                        Agg.aggregate aggs (Agg.groupBy ["station"] eagerRaw)
+            streamedRaw <-
+                L.run $
+                    L.aggregate aggs $
+                        L.groupBy ["station"] $
+                            L.scanCsvStreaming schema (T.pack path)
+            let streamed = Perm.sortBy [Perm.Asc station] streamedRaw
+            assertEqual "streaming groupBy/aggregate matches eager" eager streamed
+
+-- | Composable filter |> groupBy |> aggregate matches eager execution.
+streamingFilterGroupByAggregateMatchesEager :: Test
+streamingFilterGroupByAggregateMatchesEager =
+    TestLabel "streaming_filter_groupby_aggregate_matches_eager" $ TestCase $ do
+        let rows =
+                [ "A,1.0"
+                , "A,10.0"
+                , "B,-5.0"
+                , "B,20.0"
+                , "C,15.0"
+                ]
+            input = C8.pack ("k,v\n" ++ unlines (concat (replicate 20 rows)))
+            schema =
+                Schema $
+                    M.fromList
+                        [ ("k", schemaType @T.Text)
+                        , ("v", schemaType @Double)
+                        ]
+            kCol = F.col @T.Text "k"
+            vCol = F.col @Double "v"
+            aggs =
+                [ F.minimum vCol `as` "min_v"
+                , F.mean vCol `as` "mean_v"
+                , F.maximum vCol `as` "max_v"
+                ]
+        withRawCsv input $ \path -> do
+            eagerRaw <- Csv.readSeparated (Csv.schemaReadOptions schema) path
+            let eager =
+                    Perm.sortBy [Perm.Asc kCol] $
+                        Agg.aggregate aggs $
+                            Agg.groupBy ["k"] $
+                                Sub.filter (vCol .> F.lit (0.0 :: Double)) eagerRaw
+            streamedRaw <-
+                L.run $
+                    L.aggregate aggs $
+                        L.groupBy ["k"] $
+                            L.filter (vCol .> F.lit (0.0 :: Double)) $
+                                L.scanCsvStreaming schema (T.pack path)
+            let streamed = Perm.sortBy [Perm.Asc kCol] streamedRaw
+            assertEqual "streaming filter+groupBy+aggregate matches eager" eager streamed
+
+-- | Int-key streaming aggregation matches eager.
+streamingIntKeyAggregateMatchesEager :: Test
+streamingIntKeyAggregateMatchesEager =
+    TestLabel "streaming_int_key_aggregate_matches_eager" $ TestCase $ do
+        let rows = ["1,10", "2,20", "1,30", "3,40", "2,50"]
+            input = C8.pack ("id,val\n" ++ unlines (concat (replicate 30 rows)))
+            schema =
+                Schema $
+                    M.fromList
+                        [ ("id", schemaType @Int)
+                        , ("val", schemaType @Int)
+                        ]
+            idCol = F.col @Int "id"
+            valCol = F.col @Int "val"
+            aggs =
+                [ F.minimum valCol `as` "min_v"
+                , F.mean valCol `as` "mean_v"
+                , F.maximum valCol `as` "max_v"
+                , F.sum valCol `as` "sum_v"
+                ]
+        withRawCsv input $ \path -> do
+            eagerRaw <- Csv.readSeparated (Csv.schemaReadOptions schema) path
+            let eager =
+                    Perm.sortBy [Perm.Asc idCol] $
+                        Agg.aggregate aggs (Agg.groupBy ["id"] eagerRaw)
+            streamedRaw <-
+                L.run $
+                    L.aggregate aggs $
+                        L.groupBy ["id"] $
+                            L.scanCsvStreaming schema (T.pack path)
+            let streamed = Perm.sortBy [Perm.Asc idCol] streamedRaw
+            assertEqual "streaming Int-key aggregate matches eager" eager streamed
+
 tests :: Test
 tests =
     TestList
@@ -170,6 +291,9 @@ tests =
         , streamingDefaultMatchesEager
         , streamingReaderFailurePropagates
         , streamingKeepsTextPacked
+        , streamingGroupByAggregateMatchesEager
+        , streamingFilterGroupByAggregateMatchesEager
+        , streamingIntKeyAggregateMatchesEager
         ]
 
 main :: IO ()

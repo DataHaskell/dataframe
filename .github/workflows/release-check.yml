@@ -1,0 +1,38 @@
+name: Release Compatibility
+
+# Verifies that any pending (unpublished) package versions are PVP-consistent
+# and compile cleanly alongside all already-published Hackage siblings.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "**/*.cabal"
+      - "**/*.hs"
+      - "scripts/release.sh"
+      - "upload-hackage.sh"
+  workflow_dispatch:
+
+jobs:
+  release-check:
+    name: Hackage release gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: haskell-actions/setup@v2
+        id: setup
+        with:
+          ghc-version: "9.12.2"
+          cabal-version: latest
+
+      - name: Cache cabal store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.setup.outputs.cabal-store }}
+          key: release-check-ghc-9.12.2-${{ hashFiles('**/*.cabal') }}
+          restore-keys: release-check-ghc-9.12.2-
+
+      - name: Run release compatibility gate
+        run: PROJECT=cabal.project.ci ./scripts/release.sh --if-pending

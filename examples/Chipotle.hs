@@ -15,7 +15,7 @@ import DataFrame.Expression.Operators
 import DataFrame.Monad
 
 $( D.declareColumnsFromCsvWithOpts
-    (D.defaultReadOptions{D.columnSeparator = '\t'})
+    (D.withSeparator D.tabSeparator D.defaultReadOptions)
     "../data/chipotle.tsv"
  )
 

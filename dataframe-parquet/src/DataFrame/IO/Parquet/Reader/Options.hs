@@ -9,11 +9,13 @@ module DataFrame.IO.Parquet.Reader.Options (
     applyPredicate,
     applySelectedColumns,
     applyRowRange,
+    applySelectedRows,
     applySafeRead,
 ) where
 
 import qualified Data.Text as T
 import qualified Data.Vector as Vector
+import qualified Data.Vector.Unboxed as VU
 import DataFrame.IO.Parquet.Reader.Types (PostDecodePlan (..))
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.DataFrame (DataFrame (..))
@@ -28,6 +30,8 @@ data ParquetReadOptions = ParquetReadOptions
     -- ^ Optional row filter expression applied before projection.
     , rowRange :: Maybe (Int, Int)
     -- ^ Optional row slice @(start, end)@, start-inclusive, end-exclusive.
+    , selectedRows :: Maybe (VU.Vector Int)
+    -- ^ Optional global row indices (0-based) for late materialization.
     , safeColumns :: Bool
     -- ^ Promote every column to OptionalColumn after read.
     , widenIntegers :: Bool
@@ -44,6 +48,7 @@ defaultParquetReadOptions =
         { selectedColumns = Nothing
         , predicate = Nothing
         , rowRange = Nothing
+        , selectedRows = Nothing
         , safeColumns = False
         , widenIntegers = False
         , parallel = True
@@ -53,6 +58,11 @@ defaultParquetReadOptions =
 applyRowRange :: ParquetReadOptions -> DataFrame -> DataFrame
 applyRowRange opts df =
     maybe df (`DS.range` df) opts.rowRange
+
+-- | Gather the configured row indices from a decoded 'DataFrame'.
+applySelectedRows :: ParquetReadOptions -> DataFrame -> DataFrame
+applySelectedRows opts df =
+    maybe df (\rs -> DS.selectRows (VU.toList rs) df) opts.selectedRows
 
 -- | Project a decoded 'DataFrame' to the configured column list.
 applySelectedColumns :: ParquetReadOptions -> DataFrame -> DataFrame
@@ -81,12 +91,14 @@ applyReadOptions opts =
             { predicate = opts.predicate
             , selectedColumns = opts.selectedColumns
             , rowRange = opts.rowRange
+            , selectedRows = opts.selectedRows
             , safeRead = opts.safeColumns
             }
 
 applyPostDecodePlan :: PostDecodePlan -> DataFrame -> DataFrame
 applyPostDecodePlan plan =
     promoteSafeColumns plan.safeRead
+        . maybe id (DS.selectRows . VU.toList) plan.selectedRows
         . maybe id DS.range plan.rowRange
         . maybe id DS.select plan.selectedColumns
         . maybe id DS.filter plan.predicate

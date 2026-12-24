@@ -23,8 +23,11 @@ module Fixture (
 import Control.Exception (bracket, try)
 import Control.Monad (when, zipWithM_)
 import Data.Bits (setBit, shiftR)
+import qualified Data.ByteString as BS
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.Int (Int16, Int8)
 import Data.Maybe (fromMaybe)
+import Data.Word (Word16, Word32, Word64)
 import DataFrame.IO.Arrow
 import DataFrame.IO.Arrow.Internal
 import Foreign (
@@ -36,6 +39,7 @@ import Foreign (
     Word8,
     allocaBytes,
     castPtr,
+    copyBytes,
     fillBytes,
     free,
     freeHaskellFunPtr,
@@ -43,6 +47,7 @@ import Foreign (
     mallocBytes,
     nullFunPtr,
     nullPtr,
+    plusPtr,
     pokeElemOff,
  )
 import Foreign.C.String (CString, newCString)
@@ -53,12 +58,38 @@ import Test.HUnit
 data NullMode = ExactNullCount | UnknownNullCount
 
 data MockCol
-    = ColInt32 String [Int32] (Maybe [Bool])
+    = ColNull String Int
+    | ColBool String [Bool] (Maybe [Bool])
+    | ColInt8 String [Int8] (Maybe [Bool])
+    | ColInt16 String [Int16] (Maybe [Bool])
+    | ColInt32 String [Int32] (Maybe [Bool])
     | ColInt64 String [Int64] (Maybe [Bool])
+    | ColWord8 String [Word8] (Maybe [Bool])
+    | ColWord16 String [Word16] (Maybe [Bool])
+    | ColWord32 String [Word32] (Maybe [Bool])
+    | ColWord64 String [Word64] (Maybe [Bool])
+    | ColFloat16 String [Word16] (Maybe [Bool])
     | ColFloat String [Float] (Maybe [Bool])
     | ColDouble String [Double] (Maybe [Bool])
+    | ColRawPrim String String Int [Word8] (Maybe [Bool])
     | ColUtf8 String [String] (Maybe [Bool])
     | ColLUtf8 String [String] (Maybe [Bool])
+    | ColUtf8View String [BS.ByteString] (Maybe [Bool])
+    | ColBinary String [BS.ByteString] (Maybe [Bool])
+    | ColLBinary String [BS.ByteString] (Maybe [Bool])
+    | ColBinaryView String [BS.ByteString] (Maybe [Bool])
+    | ColFixedBinary String Int [BS.ByteString] (Maybe [Bool])
+    | ColDict String [Int32] (Maybe [Bool]) MockCol
+    | ColList String [Int32] (Maybe [Bool]) MockCol
+    | ColLargeList String [Int64] (Maybe [Bool]) MockCol
+    | ColFixedList String Int Int (Maybe [Bool]) MockCol
+    | ColListView String [Int32] [Int32] (Maybe [Bool]) MockCol
+    | ColLargeListView String [Int64] [Int64] (Maybe [Bool]) MockCol
+    | ColMap String [Int32] (Maybe [Bool]) MockCol MockCol
+    | ColStruct String Int (Maybe [Bool]) [MockCol]
+    | ColDenseUnion String [Int] [Int8] [Int32] [MockCol]
+    | ColSparseUnion String [Int] [Int8] [MockCol]
+    | ColRunEnd String Int [Int32] MockCol
     | ColMalformed
         { cmName :: !(Maybe String)
         , cmFormat :: !(Maybe String)
@@ -294,7 +325,9 @@ withMockBatch spec action = do
         bp <- cArr cleanups (packValidityBits flags)
         pure (castPtr bp, nc)
 
-    allocCol cleanups dummyDict col = do
+    allocCol cleanups dummyDict = allocColWithOff cleanups dummyDict childOff
+
+    allocColWithOff cleanups dummyDict cOff col = do
         cs <- cBytes cleanups arrowSchemaSize :: IO (Ptr ArrowSchema)
         ca <- cBytes cleanups arrowArraySize :: IO (Ptr ArrowArray)
         let setPrim nm fmt vals mValid = do
@@ -305,18 +338,101 @@ withMockBatch spec action = do
                 (bmP, nc) <- mkValidBuf cleanups mValid
                 dP <- cArr cleanups vals
                 bArr <- cArr cleanups [bmP, castPtr dP]
-                let physLen = fromIntegral (length vals) - childOff
+                let physLen = fromIntegral (length vals) - cOff
                 ca `at` _arrayLength $ physLen
                 ca `at` _arrayNullCount $ nc
-                ca `at` _arrayOffset $ childOff
+                ca `at` _arrayOffset $ cOff
                 ca `at` _arrayNBuffers $ (2 :: Int64)
                 ca `at` _arrayBuffers $ bArr
                 pure (cs, ca)
+            setView nm fmt bss mValid = do
+                fP <- cStr cleanups (Just fmt)
+                nP <- cStr cleanups (Just nm)
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                (bmP, nc) <- mkValidBuf cleanups mValid
+                let n = length bss
+                    longs = filter (\bs -> BS.length bs > 12) bss
+                    varBytes = BS.concat longs
+                varBuf <- cBytes cleanups (BS.length varBytes) :: IO (Ptr Word8)
+                BS.useAsCStringLen varBytes $ \(src, len) ->
+                    when (len > 0) $ copyBytes varBuf (castPtr src) len
+                viewsBuf <- cBytes cleanups (max 1 n * 16) :: IO (Ptr Word8)
+                let fillViews _ _ [] = pure ()
+                    fillViews i varOff (bs : rest) = do
+                        let vp = viewsBuf `plusPtr` (i * 16)
+                            len = BS.length bs
+                        vp `at` 0 $ (fromIntegral len :: Int32)
+                        if len <= 12
+                            then do
+                                BS.useAsCStringLen bs $ \(src, l) ->
+                                    when (l > 0) $ copyBytes (vp `plusPtr` 4) (castPtr src) l
+                                fillViews (i + 1) varOff rest
+                            else do
+                                BS.useAsCStringLen (BS.take 4 bs) $ \(src, l) ->
+                                    copyBytes (vp `plusPtr` 4) (castPtr src) l
+                                vp `at` 8 $ (0 :: Int32)
+                                vp `at` 12 $ (fromIntegral varOff :: Int32)
+                                fillViews (i + 1) (varOff + len) rest
+                fillViews 0 0 bss
+                sizesBuf <- cArr cleanups [fromIntegral (BS.length varBytes) :: Int64]
+                bArr <- cArr cleanups [bmP, castPtr viewsBuf, castPtr varBuf, castPtr sizesBuf]
+                ca `at` _arrayLength $ (fromIntegral n - cOff)
+                ca `at` _arrayNullCount $ nc
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (4 :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                pure (cs, ca)
         case col of
+            ColNull nm n -> do
+                fP <- cStr cleanups (Just "n")
+                nP <- cStr cleanups (Just nm)
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                ca `at` _arrayLength $ (fromIntegral n - cOff)
+                ca `at` _arrayNullCount $ (fromIntegral n - cOff)
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (0 :: Int64)
+                pure (cs, ca)
+            ColBool nm bs mv -> do
+                fP <- cStr cleanups (Just "b")
+                nP <- cStr cleanups (Just nm)
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                (bmP, nc) <- mkValidBuf cleanups mv
+                dP <- cArr cleanups (packValidityBits bs)
+                bArr <- cArr cleanups [bmP, castPtr dP]
+                ca `at` _arrayLength $ (fromIntegral (length bs) - cOff)
+                ca `at` _arrayNullCount $ nc
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (2 :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                pure (cs, ca)
+            ColInt8 nm vs mv -> setPrim nm "c" vs mv
+            ColInt16 nm vs mv -> setPrim nm "s" vs mv
             ColInt32 nm vs mv -> setPrim nm "i" vs mv
             ColInt64 nm vs mv -> setPrim nm "l" vs mv
+            ColWord8 nm vs mv -> setPrim nm "C" vs mv
+            ColWord16 nm vs mv -> setPrim nm "S" vs mv
+            ColWord32 nm vs mv -> setPrim nm "I" vs mv
+            ColWord64 nm vs mv -> setPrim nm "L" vs mv
+            ColFloat16 nm vs mv -> setPrim nm "e" vs mv
             ColFloat nm vs mv -> setPrim nm "f" vs mv
             ColDouble nm vs mv -> setPrim nm "g" vs mv
+            ColRawPrim nm fmt nElems bytes mv -> do
+                fP <- cStr cleanups (Just fmt)
+                nP <- cStr cleanups (Just nm)
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                (bmP, nc) <- mkValidBuf cleanups mv
+                dP <- cArr cleanups bytes
+                bArr <- cArr cleanups [bmP, castPtr dP]
+                ca `at` _arrayLength $ (fromIntegral nElems - cOff)
+                ca `at` _arrayNullCount $ nc
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (2 :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                pure (cs, ca)
             ColUtf8 nm strs mv -> do
                 fP <- cStr cleanups (Just "u")
                 nP <- cStr cleanups (Just nm)
@@ -332,9 +448,9 @@ withMockBatch spec action = do
                 oP <- cArr cleanups offs
                 chP <- cArr cleanups bytes
                 bArr <- cArr cleanups [bmP, castPtr oP, castPtr chP]
-                ca `at` _arrayLength $ (fromIntegral (length strs) - childOff)
+                ca `at` _arrayLength $ (fromIntegral (length strs) - cOff)
                 ca `at` _arrayNullCount $ nc
-                ca `at` _arrayOffset $ childOff
+                ca `at` _arrayOffset $ cOff
                 ca `at` _arrayNBuffers $ (3 :: Int64)
                 ca `at` _arrayBuffers $ bArr
                 pure (cs, ca)
@@ -353,11 +469,286 @@ withMockBatch spec action = do
                 oP <- cArr cleanups offs
                 chP <- cArr cleanups bytes
                 bArr <- cArr cleanups [bmP, castPtr oP, castPtr chP]
-                ca `at` _arrayLength $ (fromIntegral (length strs) - childOff)
+                ca `at` _arrayLength $ (fromIntegral (length strs) - cOff)
                 ca `at` _arrayNullCount $ nc
-                ca `at` _arrayOffset $ childOff
+                ca `at` _arrayOffset $ cOff
                 ca `at` _arrayNBuffers $ (3 :: Int64)
                 ca `at` _arrayBuffers $ bArr
+                pure (cs, ca)
+            ColUtf8View nm bss mv -> setView nm "vu" bss mv
+            ColBinary nm bss mv -> do
+                fP <- cStr cleanups (Just "z")
+                nP <- cStr cleanups (Just nm)
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                (bmP, nc) <- mkValidBuf cleanups mv
+                let bytes = BS.unpack (BS.concat bss)
+                    offs = map fromIntegral (scanl (+) 0 (map BS.length bss)) :: [Int32]
+                oP <- cArr cleanups offs
+                chP <- cArr cleanups bytes
+                bArr <- cArr cleanups [bmP, castPtr oP, castPtr chP]
+                ca `at` _arrayLength $ (fromIntegral (length bss) - cOff)
+                ca `at` _arrayNullCount $ nc
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (3 :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                pure (cs, ca)
+            ColLBinary nm bss mv -> do
+                fP <- cStr cleanups (Just "Z")
+                nP <- cStr cleanups (Just nm)
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                (bmP, nc) <- mkValidBuf cleanups mv
+                let bytes = BS.unpack (BS.concat bss)
+                    offs = map fromIntegral (scanl (+) 0 (map BS.length bss)) :: [Int64]
+                oP <- cArr cleanups offs
+                chP <- cArr cleanups bytes
+                bArr <- cArr cleanups [bmP, castPtr oP, castPtr chP]
+                ca `at` _arrayLength $ (fromIntegral (length bss) - cOff)
+                ca `at` _arrayNullCount $ nc
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (3 :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                pure (cs, ca)
+            ColBinaryView nm bss mv -> setView nm "vz" bss mv
+            ColFixedBinary nm w bss mv -> do
+                fP <- cStr cleanups (Just ("w:" ++ show w))
+                nP <- cStr cleanups (Just nm)
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                (bmP, nc) <- mkValidBuf cleanups mv
+                dP <- cArr cleanups (BS.unpack (BS.concat bss))
+                bArr <- cArr cleanups [bmP, castPtr dP]
+                ca `at` _arrayLength $ (fromIntegral (length bss) - cOff)
+                ca `at` _arrayNullCount $ nc
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (2 :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                pure (cs, ca)
+            ColDict nm idxs mv dictCol -> do
+                (ds, da) <- allocColWithOff cleanups dummyDict 0 dictCol
+                (cs', ca') <- setPrim nm "i" idxs mv
+                cs' `at` _schemaDictionary $ ds
+                ca' `at` _arrayDictionary $ da
+                pure (cs', ca')
+            ColList nm offs mv childCol -> do
+                (chS, chA) <- allocColWithOff cleanups dummyDict 0 childCol
+                fP <- cStr cleanups (Just "+l")
+                nP <- cStr cleanups (Just nm)
+                csArr <- cArr cleanups [chS]
+                caArr <- cArr cleanups [chA]
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                cs `at` _schemaNChildren $ (1 :: Int64)
+                cs `at` _schemaChildren $ csArr
+                (bmP, nc) <- mkValidBuf cleanups mv
+                oP <- cArr cleanups offs
+                bArr <- cArr cleanups [bmP, castPtr oP]
+                ca `at` _arrayLength $ (fromIntegral (length offs - 1) - cOff)
+                ca `at` _arrayNullCount $ nc
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (2 :: Int64)
+                ca `at` _arrayNChildren $ (1 :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                ca `at` _arrayChildren $ caArr
+                pure (cs, ca)
+            ColLargeList nm offs mv childCol -> do
+                (chS, chA) <- allocColWithOff cleanups dummyDict 0 childCol
+                fP <- cStr cleanups (Just "+L")
+                nP <- cStr cleanups (Just nm)
+                csArr <- cArr cleanups [chS]
+                caArr <- cArr cleanups [chA]
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                cs `at` _schemaNChildren $ (1 :: Int64)
+                cs `at` _schemaChildren $ csArr
+                (bmP, nc) <- mkValidBuf cleanups mv
+                oP <- cArr cleanups offs
+                bArr <- cArr cleanups [bmP, castPtr oP]
+                ca `at` _arrayLength $ (fromIntegral (length offs - 1) - cOff)
+                ca `at` _arrayNullCount $ nc
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (2 :: Int64)
+                ca `at` _arrayNChildren $ (1 :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                ca `at` _arrayChildren $ caArr
+                pure (cs, ca)
+            ColFixedList nm w n mv childCol -> do
+                (chS, chA) <- allocColWithOff cleanups dummyDict 0 childCol
+                fP <- cStr cleanups (Just ("+w:" ++ show w))
+                nP <- cStr cleanups (Just nm)
+                csArr <- cArr cleanups [chS]
+                caArr <- cArr cleanups [chA]
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                cs `at` _schemaNChildren $ (1 :: Int64)
+                cs `at` _schemaChildren $ csArr
+                (bmP, nc) <- mkValidBuf cleanups mv
+                bArr <- cArr cleanups [bmP]
+                ca `at` _arrayLength $ (fromIntegral n - cOff)
+                ca `at` _arrayNullCount $ nc
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (1 :: Int64)
+                ca `at` _arrayNChildren $ (1 :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                ca `at` _arrayChildren $ caArr
+                pure (cs, ca)
+            ColListView nm offs sizes mv childCol -> do
+                (chS, chA) <- allocColWithOff cleanups dummyDict 0 childCol
+                fP <- cStr cleanups (Just "+vl")
+                nP <- cStr cleanups (Just nm)
+                csArr <- cArr cleanups [chS]
+                caArr <- cArr cleanups [chA]
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                cs `at` _schemaNChildren $ (1 :: Int64)
+                cs `at` _schemaChildren $ csArr
+                (bmP, nc) <- mkValidBuf cleanups mv
+                oP <- cArr cleanups offs
+                sP <- cArr cleanups sizes
+                bArr <- cArr cleanups [bmP, castPtr oP, castPtr sP]
+                ca `at` _arrayLength $ (fromIntegral (length offs) - cOff)
+                ca `at` _arrayNullCount $ nc
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (3 :: Int64)
+                ca `at` _arrayNChildren $ (1 :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                ca `at` _arrayChildren $ caArr
+                pure (cs, ca)
+            ColLargeListView nm offs sizes mv childCol -> do
+                (chS, chA) <- allocColWithOff cleanups dummyDict 0 childCol
+                fP <- cStr cleanups (Just "+vL")
+                nP <- cStr cleanups (Just nm)
+                csArr <- cArr cleanups [chS]
+                caArr <- cArr cleanups [chA]
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                cs `at` _schemaNChildren $ (1 :: Int64)
+                cs `at` _schemaChildren $ csArr
+                (bmP, nc) <- mkValidBuf cleanups mv
+                oP <- cArr cleanups offs
+                sP <- cArr cleanups sizes
+                bArr <- cArr cleanups [bmP, castPtr oP, castPtr sP]
+                ca `at` _arrayLength $ (fromIntegral (length offs) - cOff)
+                ca `at` _arrayNullCount $ nc
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (3 :: Int64)
+                ca `at` _arrayNChildren $ (1 :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                ca `at` _arrayChildren $ caArr
+                pure (cs, ca)
+            ColMap nm offs mv keyCol valCol -> do
+                let nEntries = if null offs then 0 else fromIntegral (last offs)
+                (entS, entA) <-
+                    allocColWithOff
+                        cleanups
+                        dummyDict
+                        0
+                        (ColStruct "entries" nEntries Nothing [keyCol, valCol])
+                fP <- cStr cleanups (Just "+m")
+                nP <- cStr cleanups (Just nm)
+                csArr <- cArr cleanups [entS]
+                caArr <- cArr cleanups [entA]
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                cs `at` _schemaNChildren $ (1 :: Int64)
+                cs `at` _schemaChildren $ csArr
+                (bmP, nc) <- mkValidBuf cleanups mv
+                oP <- cArr cleanups offs
+                bArr <- cArr cleanups [bmP, castPtr oP]
+                ca `at` _arrayLength $ (fromIntegral (length offs - 1) - cOff)
+                ca `at` _arrayNullCount $ nc
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (2 :: Int64)
+                ca `at` _arrayNChildren $ (1 :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                ca `at` _arrayChildren $ caArr
+                pure (cs, ca)
+            ColStruct nm n mv fieldCols -> do
+                pairs <- mapM (allocColWithOff cleanups dummyDict 0) fieldCols
+                fP <- cStr cleanups (Just "+s")
+                nP <- cStr cleanups (Just nm)
+                csArr <- cArr cleanups (map fst pairs)
+                caArr <- cArr cleanups (map snd pairs)
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                cs `at` _schemaNChildren $ (fromIntegral (length fieldCols) :: Int64)
+                cs `at` _schemaChildren $ csArr
+                (bmP, nc) <- mkValidBuf cleanups mv
+                bArr <- cArr cleanups [bmP]
+                ca `at` _arrayLength $ (fromIntegral n - cOff)
+                ca `at` _arrayNullCount $ nc
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (1 :: Int64)
+                ca `at` _arrayNChildren $ (fromIntegral (length fieldCols) :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                ca `at` _arrayChildren $ caArr
+                pure (cs, ca)
+            ColDenseUnion nm tids types offs childCols -> do
+                pairs <- mapM (allocColWithOff cleanups dummyDict 0) childCols
+                let fmt =
+                        "+ud:"
+                            ++ foldr (\x acc -> if null acc then show x else show x ++ "," ++ acc) "" tids
+                fP <- cStr cleanups (Just fmt)
+                nP <- cStr cleanups (Just nm)
+                csArr <- cArr cleanups (map fst pairs)
+                caArr <- cArr cleanups (map snd pairs)
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                cs `at` _schemaNChildren $ (fromIntegral (length childCols) :: Int64)
+                cs `at` _schemaChildren $ csArr
+                tP <- cArr cleanups types
+                oP <- cArr cleanups offs
+                bArr <- cArr cleanups [castPtr tP, castPtr oP]
+                ca `at` _arrayLength $ (fromIntegral (length types) - cOff)
+                ca `at` _arrayNullCount $ (0 :: Int64)
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (2 :: Int64)
+                ca `at` _arrayNChildren $ (fromIntegral (length childCols) :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                ca `at` _arrayChildren $ caArr
+                pure (cs, ca)
+            ColSparseUnion nm tids types childCols -> do
+                pairs <- mapM (allocColWithOff cleanups dummyDict 0) childCols
+                let fmt =
+                        "+us:"
+                            ++ foldr (\x acc -> if null acc then show x else show x ++ "," ++ acc) "" tids
+                fP <- cStr cleanups (Just fmt)
+                nP <- cStr cleanups (Just nm)
+                csArr <- cArr cleanups (map fst pairs)
+                caArr <- cArr cleanups (map snd pairs)
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                cs `at` _schemaNChildren $ (fromIntegral (length childCols) :: Int64)
+                cs `at` _schemaChildren $ csArr
+                tP <- cArr cleanups types
+                bArr <- cArr cleanups [castPtr tP]
+                ca `at` _arrayLength $ (fromIntegral (length types) - cOff)
+                ca `at` _arrayNullCount $ (0 :: Int64)
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (1 :: Int64)
+                ca `at` _arrayNChildren $ (fromIntegral (length childCols) :: Int64)
+                ca `at` _arrayBuffers $ bArr
+                ca `at` _arrayChildren $ caArr
+                pure (cs, ca)
+            ColRunEnd nm logicalLen runEnds valsCol -> do
+                (reS, reA) <-
+                    allocColWithOff cleanups dummyDict 0 (ColInt32 "run_ends" runEnds Nothing)
+                (vS, vA) <- allocColWithOff cleanups dummyDict 0 valsCol
+                fP <- cStr cleanups (Just "+r")
+                nP <- cStr cleanups (Just nm)
+                csArr <- cArr cleanups [reS, vS]
+                caArr <- cArr cleanups [reA, vA]
+                cs `at` _schemaFormat $ fP
+                cs `at` _schemaName $ nP
+                cs `at` _schemaNChildren $ (2 :: Int64)
+                cs `at` _schemaChildren $ csArr
+                ca `at` _arrayLength $ (fromIntegral logicalLen - cOff)
+                ca `at` _arrayNullCount $ (0 :: Int64)
+                ca `at` _arrayOffset $ cOff
+                ca `at` _arrayNBuffers $ (0 :: Int64)
+                ca `at` _arrayNChildren $ (2 :: Int64)
+                ca `at` _arrayChildren $ caArr
                 pure (cs, ca)
             cm@ColMalformed{} -> do
                 fP <- cStr cleanups (cmFormat cm)

@@ -15,6 +15,7 @@ import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import Data.Type.Equality (testEquality, (:~:) (Refl))
 import qualified Data.Vector as VB
+import qualified Data.Vector.Unboxed as VU
 import DataFrame.IO.Parquet.Metadata (
     CatalogColumn (..),
     ColumnCatalog (..),
@@ -50,47 +51,84 @@ pruneRowGroups ::
     ParquetReadOptions ->
     ColumnCatalog ->
     VB.Vector ValidatedRowGroup ->
-    (VB.Vector ValidatedRowGroup, Maybe (Int, Int))
-pruneRowGroups opts catalog rowGroups = case (opts.predicate, opts.rowRange) of
-    (Nothing, Nothing) ->
-        ( select [g | g <- indices, allRows VB.! g > 0]
-        , Nothing
-        )
-    (Nothing, Just (startRow, endRow))
-        | startRow >= endRow || endRow <= 0 -> (VB.empty, Nothing)
-        | otherwise ->
-            let s = max 0 startRow
-                allOffsets = VB.prescanl' (+) 0 allRows
-                groups =
+    (VB.Vector ValidatedRowGroup, Maybe (Int, Int), Maybe (VU.Vector Int))
+pruneRowGroups opts catalog rowGroups =
+    case (opts.predicate, opts.rowRange, opts.selectedRows) of
+        (Nothing, Nothing, Nothing) ->
+            (select [g | g <- indices, allRows VB.! g > 0], Nothing, Nothing)
+        (Nothing, Nothing, Just sel)
+            | VU.null sel -> (VB.empty, Nothing, Nothing)
+            | otherwise -> pruneBySelectedRows sel
+        (Nothing, Just (startRow, endRow), sel)
+            | startRow >= endRow || endRow <= 0 -> (VB.empty, Nothing, Nothing)
+            | otherwise ->
+                let s = max 0 startRow
+                    groups =
+                        [ g
+                        | g <- indices
+                        , let off = allOffsets VB.! g
+                        , let n = allRows VB.! g
+                        , n > 0
+                        , off < toInteger endRow
+                        , off + n > toInteger s
+                        ]
+                    base = case groups of
+                        [] -> 0
+                        (g : _) -> allOffsets VB.! g
+                    rebased =
+                        ( fromInteger (toInteger s - base)
+                        , fromInteger (toInteger endRow - base)
+                        )
+                 in (select groups, Just rebased, sel)
+        -- With a predicate, rowRange/selectedRows index filtered rows.
+        (Just expr, range, sel) ->
+            let groups =
+                    [ g
+                    | g <- indices
+                    , allRows VB.! g > 0
+                    , rowGroupMayMatchWithCatalog catalog (rowGroups VB.! g).chunks expr
+                    ]
+             in (select groups, range, sel)
+  where
+    indices = [0 .. VB.length rowGroups - 1]
+    allRows = VB.map (.rowCount) rowGroups
+    allOffsets = VB.prescanl' (+) 0 allRows
+    totalFileRows = VB.sum allRows
+    select = VB.map (rowGroups VB.!) . VB.fromList
+
+    pruneBySelectedRows sel
+        | VU.any (\i -> i < 0 || toInteger i >= totalFileRows) sel =
+            (select [g | g <- indices, allRows VB.! g > 0], Nothing, Just sel)
+        | otherwise =
+            let needed =
                     [ g
                     | g <- indices
                     , let off = allOffsets VB.! g
                     , let n = allRows VB.! g
                     , n > 0
-                    , off < toInteger endRow
-                    , off + n > toInteger s
+                    , VU.any (\i -> let r = toInteger i in r >= off && r < off + n) sel
                     ]
-                base = case groups of
-                    [] -> 0
-                    (g : _) -> allOffsets VB.! g
-                rebased =
-                    ( fromInteger (toInteger s - base)
-                    , fromInteger (toInteger endRow - base)
-                    )
-             in (select groups, Just rebased)
-    -- With a predicate, rowRange indexes filtered rows so only stats prune.
-    (Just expr, range) ->
-        let groups =
-                [ g
-                | g <- indices
-                , allRows VB.! g > 0
-                , rowGroupMayMatchWithCatalog catalog (rowGroups VB.! g).chunks expr
-                ]
-         in (select groups, range)
-  where
-    indices = [0 .. VB.length rowGroups - 1]
-    allRows = VB.map (.rowCount) rowGroups
-    select = VB.map (rowGroups VB.!) . VB.fromList
+                keptSpans =
+                    VB.fromList $
+                        zipWith
+                            ( \g localBase ->
+                                (allOffsets VB.! g, allOffsets VB.! g + allRows VB.! g, localBase)
+                            )
+                            needed
+                            (scanl (+) 0 [allRows VB.! g | g <- needed])
+                remap idx = go 0 (VB.length keptSpans - 1)
+                  where
+                    r = toInteger idx
+                    go lo hi =
+                        let mid = (lo + hi) `div` 2
+                            (off, end, localBase) = keptSpans VB.! mid
+                         in if r < off
+                                then go lo (mid - 1)
+                                else
+                                    if r >= end
+                                        then go (mid + 1) hi
+                                        else fromInteger (localBase + (r - off))
+             in (select needed, Nothing, Just (VU.map remap sel))
 
 -- | Conservative check: False only when row-group stats rule out the predicate.
 rowGroupMayMatch :: FileMetadata -> RowGroup -> Expr Bool -> Bool

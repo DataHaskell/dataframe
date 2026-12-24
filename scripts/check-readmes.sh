@@ -11,8 +11,7 @@
 #
 # Each entry is `package:source:output`, both paths relative to the package
 # directory, and scripths runs FROM that directory so the notebooks' own data
-# paths (./data/chinook.db) resolve. dataframe-persistent renders its README
-# from a separate source rather than in place.
+# paths resolve.
 #
 # Requires scripths on PATH (cabal install scripths). Skips with a notice if it
 # is absent so a contributor without it is not blocked.
@@ -29,7 +28,6 @@ fi
 NOTEBOOKS=(
     "dataframe-learn:README.md:README.md"
     "dataframe-viz:README.md:README.md"
-    "dataframe-persistent:docs/base_scripts/base_readme.md:README.md"
 )
 
 status=0

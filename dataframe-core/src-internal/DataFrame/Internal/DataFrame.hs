@@ -919,9 +919,18 @@ toSeparated sep df
         let (rows, _) = dataframeDimensions df
             headers = map fst (sortBy (compare `on` snd) (M.toList (columnIndices df)))
             sepText = T.singleton sep
-            headerLine = T.intercalate sepText headers
-            dataLines = map (T.intercalate sepText . getRowAsText df) [0 .. rows - 1]
+            escapeField = escapeSeparatedField sep
+            headerLine = T.intercalate sepText (map escapeField headers)
+            dataLines =
+                map (T.intercalate sepText . map escapeField . getRowAsText df) [0 .. rows - 1]
          in T.unlines (headerLine : dataLines)
+
+escapeSeparatedField :: Char -> T.Text -> T.Text
+escapeSeparatedField sep field
+    | T.any needsQuote field = T.concat ["\"", T.replace "\"" "\"\"" field, "\""]
+    | otherwise = field
+  where
+    needsQuote c = c == sep || c == '"' || c == '\n' || c == '\r'
 
 getRowAsText :: DataFrame -> Int -> [T.Text]
 getRowAsText df i = map (`showElement` i) (V.toList (columns df))

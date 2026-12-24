@@ -19,7 +19,7 @@ import qualified Data.Vector.Mutable as VBM
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
-import Control.Monad (forM_, join)
+import Control.Monad (join)
 import Control.Monad.ST (runST)
 import Data.Maybe (fromMaybe)
 import Data.Type.Equality (TestEquality (..))
@@ -38,10 +38,13 @@ import DataFrame.Internal.Control.Parallel (
     parThreshold,
  )
 import DataFrame.Internal.Data.PackedText (
+    PackedSel (..),
     PackedTextData (..),
     mkPackedContiguous,
+    offCount,
     packedIndexText,
     packedLength,
+    selAt,
  )
 import GHC.Conc (pseq)
 import Type.Reflection (Typeable, typeRep, type (:~:) (Refl))
@@ -152,8 +155,30 @@ mapColumn f = \case
     c@(PackedText _ _) -> mapColumn f (materializePacked c)
     c@(MergedColumn _ _) -> mapColumn f (materializeMerged c)
   where
-    -- Rows decode one at a time from packed bytes; text results are re-packed.
+    -- Decode packed rows individually and map dictionary entries once each.
     mapPacked :: (b ~ T.Text) => PackedTextData -> Column
+    mapPacked p@(PackedTextData arr offs msel _)
+        | Just sel <- msel
+        , let !dictN = max 0 (offCount offs - 1)
+              !n = packedLength p
+        , dictN > 0
+        , dictN * 2 <= n
+        , not (selHasNegative sel) =
+            let baseP = PackedTextData arr offs Nothing False
+             in case testEquality (typeRep @c) (typeRep @T.Text) of
+                    Just Refl -> case packedMapText dictN (f . packedIndexText baseP) of
+                        PackedText Nothing (PackedTextData dArr' dOffs' _ _) ->
+                            PackedText Nothing (PackedTextData dArr' dOffs' (Just sel) False)
+                        other -> other
+                    Nothing -> case sUnbox @c of
+                        STrue ->
+                            let !dictOut = parGenerateUnboxed dictN (f . packedIndexText baseP)
+                             in UnboxedColumn
+                                    Nothing
+                                    (parGenerateUnboxed n (VU.unsafeIndex dictOut . selAt sel))
+                        SFalse ->
+                            let !dictOut = VB.generate dictN (f . packedIndexText baseP)
+                             in fromVector @c (VB.generate n (VB.unsafeIndex dictOut . selAt sel))
     mapPacked p =
         let !n = packedLength p
          in case testEquality (typeRep @c) (typeRep @T.Text) of
@@ -161,6 +186,10 @@ mapColumn f = \case
                 Nothing -> case sUnbox @c of
                     STrue -> UnboxedColumn Nothing (parGenerateUnboxed n (f . packedIndexText p))
                     SFalse -> fromVector @c (VB.generate n (f . packedIndexText p))
+
+    selHasNegative :: PackedSel -> Bool
+    selHasNegative (Sel32 sv) = VU.any (< 0) sv
+    selHasNegative (Sel64 sv) = VU.any (< 0) sv
     runBoxed ::
         forall a.
         (Columnable a) =>
@@ -290,11 +319,15 @@ packedMapText n f =
             offs <- VUM.unsafeNew (totalRows + 1)
             VUM.unsafeWrite offs 0 0
             let splice !byteBase !rowBase ((a, o) : rest) = do
-                    let rows = VU.length o - 1
-                        used = VU.unsafeIndex o rows
+                    let !rows = VU.length o - 1
+                        !used = VU.unsafeIndex o rows
+                        writeOffs !i
+                            | i > rows = pure ()
+                            | otherwise = do
+                                VUM.unsafeWrite offs (rowBase + i) (byteBase + VU.unsafeIndex o i)
+                                writeOffs (i + 1)
                     A.copyI used arr byteBase a 0
-                    forM_ [1 .. rows] $ \i ->
-                        VUM.unsafeWrite offs (rowBase + i) (byteBase + VU.unsafeIndex o i)
+                    writeOffs 1
                     splice (byteBase + used) (rowBase + rows) rest
                 splice _ _ [] = pure ()
             splice 0 0 chunks

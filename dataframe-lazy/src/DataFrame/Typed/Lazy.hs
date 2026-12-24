@@ -20,6 +20,9 @@ module DataFrame.Typed.Lazy (
     scanSeparated,
     scanSeparatedWith,
     scanParquet,
+    scanParquetWithMetadata,
+    scanParquetStreaming,
+    scanParquetStreamingWithMetadata,
     fromDataFrame,
 
     -- * Schema-preserving operations
@@ -105,6 +108,7 @@ module DataFrame.Typed.Lazy (
 
     -- * Execution
     run,
+    mapBatch,
 
     -- * Values (run the query)
     safeApply,
@@ -207,12 +211,15 @@ import DataFrame.Expression.Operators ((|>))
 import qualified DataFrame.Functions as DF
 import DataFrame.IO.CSV (CsvReader)
 import DataFrame.IO.Parquet (ParquetWriteOptions)
+import qualified DataFrame.IO.Parquet as Parquet
 import qualified DataFrame.Internal.Column as C
+import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Internal.Expression as E
 import DataFrame.Internal.Expression.Operators.Nullable (BaseType)
 import qualified DataFrame.Lazy.Internal.Collect as LC
 import DataFrame.Lazy.Internal.DataFrame (LazyDataFrame)
 import qualified DataFrame.Lazy.Internal.DataFrame as L
+import qualified DataFrame.Lazy.Internal.LogicalPlan as LP
 import DataFrame.Operations.Join (JoinType (..))
 import DataFrame.Operations.Subset (SplittableGen)
 import DataFrame.Operations.Transformations (ImputeOp)
@@ -311,6 +318,27 @@ scanSeparatedWith reader sep path =
 scanParquet ::
     forall cols. (RuntimeSchema cols) => T.Text -> TypedLazyDataFrame cols
 scanParquet path = TLD (L.scanParquet (runtimeSchema @cols) path)
+
+-- | Scan a Parquet file with pre-parsed metadata; the columns come from @cols@.
+scanParquetWithMetadata ::
+    forall cols.
+    (RuntimeSchema cols) =>
+    Parquet.FileMetadata -> Bool -> T.Text -> TypedLazyDataFrame cols
+scanParquetWithMetadata meta widen path =
+    TLD (L.scanParquetWithMetadata meta widen (runtimeSchema @cols) path)
+
+-- | Stream a Parquet file row-group-by-row-group; the columns come from @cols@.
+scanParquetStreaming ::
+    forall cols. (RuntimeSchema cols) => T.Text -> TypedLazyDataFrame cols
+scanParquetStreaming path = TLD (L.scanParquetStreaming (runtimeSchema @cols) path)
+
+-- | Stream a Parquet file row-group-by-row-group with pre-parsed metadata.
+scanParquetStreamingWithMetadata ::
+    forall cols.
+    (RuntimeSchema cols) =>
+    Parquet.FileMetadata -> Bool -> T.Text -> TypedLazyDataFrame cols
+scanParquetStreamingWithMetadata meta widen path =
+    TLD (L.scanParquetStreamingWithMetadata meta widen (runtimeSchema @cols) path)
 
 -- | Lift an already-loaded eager 'TypedDataFrame' into a lazy plan.
 fromDataFrame :: TypedDataFrame cols -> TypedLazyDataFrame cols
@@ -428,6 +456,14 @@ fullOuterJoin = join @'FULL_OUTER @keys
 -- | Execute the lazy query and return a typed DataFrame.
 run :: TypedLazyDataFrame cols -> IO (TypedDataFrame cols)
 run (TLD ldf) = unsafeFreeze <$> L.run ldf
+
+-- | Apply a row-local eager transform to every streamed batch.
+mapBatch ::
+    T.Text ->
+    (D.DataFrame -> D.DataFrame) ->
+    TypedLazyDataFrame cols ->
+    TypedLazyDataFrame cols
+mapBatch lbl f (TLD ldf) = TLD (L.mapBatch lbl LP.opaque f ldf)
 
 -- * Helpers
 

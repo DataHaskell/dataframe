@@ -47,7 +47,7 @@ fixtureDF =
 thresholds :: [Double]
 thresholds = [20, 25, 30, 35, 40]
 
--- ---- generators ----
+-- ---- generators
 
 -- strict-Bool comparison atoms over the Double column "x" and Int column "n"
 genAtomBool :: Gen (Expr Bool)
@@ -115,7 +115,7 @@ genTree d
                 Branch cond <$> genTree (d - 1) <*> genTree (d - 1)
             ]
 
--- ---- evaluation helpers ----
+-- ---- evaluation helpers
 
 evalBool :: D.DataFrame -> Expr Bool -> Maybe (VU.Vector Bool)
 evalBool df e = case interpret @Bool df e of
@@ -127,7 +127,7 @@ evalMaybe df e = case interpret @(Maybe Bool) df e of
     Right (TColumn tcol) -> either (const Nothing) Just (toVector @(Maybe Bool) @V.Vector tcol)
     Left _ -> Nothing
 
--- ---- properties ----
+-- ---- properties
 
 prop_simplifyPreservesBool :: Property
 prop_simplifyPreservesBool =
