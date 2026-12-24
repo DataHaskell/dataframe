@@ -18,7 +18,7 @@ maintainer:         mschavinda@gmail.com
 copyright:          (c) 2024-2026 Michael Chavinda
 category:           Data
 tested-with:        GHC ==9.4.8 || ==9.6.7 || ==9.8.4 || ==9.10.3 || ==9.12.2 || ==9.14.1
-extra-source-files: tests/data/*.parquet
+extra-source-files: tests/data/*.parquet, cbits/*.h
 
 common warnings
     ghc-options:
@@ -47,6 +47,7 @@ library
                         DataFrame.IO.Parquet.Reader
                         DataFrame.IO.Parquet.Reader.Buffer
                         DataFrame.IO.Parquet.Reader.BytesBuffer
+                        DataFrame.IO.Parquet.Reader.FFI
                         DataFrame.IO.Parquet.Reader.Options
                         DataFrame.IO.Parquet.Reader.Plan
                         DataFrame.IO.Parquet.Reader.Pruning
@@ -87,6 +88,13 @@ library
                         zstd-hs >= 0.1 && < 0.2
     hs-source-dirs:     src
     default-language:   Haskell2010
+    include-dirs:       cbits
+    c-sources:          cbits/pq_bytes.c
+                        cbits/pq_fixed.c
+                        cbits/pq_repeated.c
+                        cbits/pq_scratch.c
+                        cbits/pq_thrift.c
+    cc-options:         -O3 -std=c11 -Wall -Wextra
 
 
 test-suite dataframe-parquet-tests
