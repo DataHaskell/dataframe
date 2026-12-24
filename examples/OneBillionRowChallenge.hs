@@ -14,7 +14,7 @@ import DataFrame.Expression.Operators
 -- The full 1brc file is not checked in; use a small sample for the schema.
 $( D.deriveSchemaValuesFromCsvFile
     "measurement"
-    "../../1brc/measurements.csv"
+    "../data/measurements_sample.csv"
  )
 
 run :: IO ()

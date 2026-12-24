@@ -19,3 +19,9 @@ packages:
     dataframe-arrow-bridge
     dataframe-arrow
     dataframe-sql
+
+-- Workaround for GHC 9.12.2 bug #25771 (cmmMachOpFoldM: MO_WF_Bitcast W64)
+-- triggered when compiling geometry-simple (transitive dep of duckdb-simple)
+-- with optimizations enabled.
+package geometry-simple
+    optimization: False

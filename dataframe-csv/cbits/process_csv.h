@@ -14,8 +14,9 @@
   #include <wmmintrin.h>
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
   // Compile the AVX2+PCLMUL kernels with per-function target attributes and
-  // dispatch at runtime via __builtin_cpu_supports so portable x86-64 builds
-  // still engage SIMD automatically on capable CPUs.
+  // dispatch at runtime via CPUID + XGETBV so portable x86-64 builds
+  // still engage SIMD automatically on capable CPUs without libgcc runtime
+  // symbols.
   #define HAS_SIMD_CSV 1
   #define USE_AVX2 1
   #define USE_RUNTIME_AVX2_DISPATCH 1

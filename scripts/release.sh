@@ -555,6 +555,11 @@ EOF
 cat > "$SIM/cabal.project" <<EOF
 packages: .
 $PKG_LINES
+-- Workaround for GHC 9.12.2 bug #25771 (cmmMachOpFoldM: MO_WF_Bitcast W64)
+-- triggered when compiling geometry-simple (transitive dep of duckdb-simple)
+-- with optimizations enabled.
+package geometry-simple
+    optimization: False
 EOF
 
 ( cd "$SIM" && cabal build --dry-run --enable-tests all 2>&1 ) | tee "$SIM/plan.txt" | grep -E "dataframe|Error|Could not" || true

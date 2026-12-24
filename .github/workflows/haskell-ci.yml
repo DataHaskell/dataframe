@@ -350,8 +350,6 @@ jobs:
           ${CABAL} -vnormal check
           cd ${PKGDIR_dataframe_core} || false
           ${CABAL} -vnormal check
-          cd ${PKGDIR_dataframe_expr_serializer} || false
-          ${CABAL} -vnormal check
           cd ${PKGDIR_dataframe_parsing} || false
           ${CABAL} -vnormal check
           cd ${PKGDIR_dataframe_operations} || false

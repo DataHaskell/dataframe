@@ -22,7 +22,6 @@ DIRS=(
   "dataframe-core"
   "dataframe-csv"
   "dataframe-csv-th"
-  "dataframe-fusion"
   "dataframe-json"
   "dataframe-lazy"
   "dataframe-learn"

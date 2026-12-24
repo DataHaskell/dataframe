@@ -32,18 +32,38 @@
  *
  */
 
-// Checks if the current CPU supports both AVX2 and PCLMUL
-// (carryless multiplicaton). The result is cached so we
-// don't have to make the syscall for subsequent calls. 
+// Checks if the current CPU and OS support both AVX2 and PCLMUL
+// (carryless multiplication). Uses inline CPUID + XGETBV directly rather than
+// GCC's __builtin_cpu_supports so we do not depend on libgcc's
+// __cpu_indicator_init / __cpu_model symbols, which GHCi's static linker on
+// Windows cannot resolve during Template Haskell evaluation.
 #ifdef USE_RUNTIME_AVX2_DISPATCH
+#include <cpuid.h>
+
 static inline int cpu_has_avx2_pclmul(void) {
-  // Static variable is in the same location for the
-  // entire duration of the program.
   static int cached = -1;
   int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
   if (__builtin_expect(val == -1, 0)) {
-    __builtin_cpu_init();
-    val = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul")) ? 1 : 0;
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    val = 0;
+    __cpuid_count(0, 0, eax, ebx, ecx, edx);
+    if (eax >= 7) {
+      __cpuid_count(1, 0, eax, ebx, ecx, edx);
+      // Leaf 1 ECX: bit 1 = PCLMULQDQ, bit 27 = OSXSAVE, bit 28 = AVX
+      const unsigned int leaf1_mask = (1u << 1) | (1u << 27) | (1u << 28);
+      if ((ecx & leaf1_mask) == leaf1_mask) {
+        unsigned int xcr0_lo = 0, xcr0_hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+        // XCR0 bits 1 (XMM) and 2 (YMM) must be enabled by the OS.
+        if ((xcr0_lo & 0x6u) == 0x6u) {
+          __cpuid_count(7, 0, eax, ebx, ecx, edx);
+          // Leaf 7 subleaf 0 EBX: bit 5 = AVX2
+          if (ebx & (1u << 5)) {
+            val = 1;
+          }
+        }
+      }
+    }
     __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
   }
   return val;
