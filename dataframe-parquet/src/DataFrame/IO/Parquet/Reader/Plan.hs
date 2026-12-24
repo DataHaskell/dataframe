@@ -42,6 +42,7 @@ import DataFrame.IO.Parquet.Thrift (
     ColumnChunk (..),
     ColumnMetaData (..),
     DecimalType (..),
+    Encoding (..),
     FileMetadata (..),
     LogicalType (..),
     RowGroup (..),
@@ -212,13 +213,14 @@ buildColumnPlan colIdx name desc widen hint rgSlices =
 -- | Turn one RowGroup 'ColumnChunk' into an initial whole-chunk 'PageSlice'.
 chunkToSlice :: Int -> Int -> ColumnChunk -> PageSlice
 chunkToSlice dstRow nRows cc =
-    PageSlice
-        { pages = RawSlice mDictRange dataRng
-        , codec = unField meta.cmd_codec
-        , destinationRow = dstRow
-        , rowCount = nRows
-        , uncompressedBytes = uncompBytes
-        }
+    validateChunkEncodings (unField meta.cmd_encodings) `seq`
+        PageSlice
+            { pages = RawSlice mDictRange dataRng
+            , codec = unField meta.cmd_codec
+            , destinationRow = dstRow
+            , rowCount = nRows
+            , uncompressedBytes = uncompBytes
+            }
   where
     meta = case unField cc.cc_meta_data of
         Just m -> m
@@ -247,6 +249,17 @@ chunkToSlice dstRow nRows cc =
                     , Range dataOff (totalComp - dictLen)
                     )
         _ -> (Nothing, Range dataOff totalComp)
+
+-- | Reject unsupported chunk value encodings with their Parquet name.
+validateChunkEncodings :: [Encoding] -> ()
+validateChunkEncodings = foldr check ()
+  where
+    check (PLAIN _) acc = acc
+    check (PLAIN_DICTIONARY _) acc = acc
+    check (RLE_DICTIONARY _) acc = acc
+    check (RLE _) acc = acc
+    check (BIT_PACKED _) acc = acc
+    check enc _ = error ("unsupported encoding " <> show enc)
 
 -- | Resolve the target C/Haskell decoding layout for one leaf column.
 resolveLayout :: Bool -> NativeTypeHint -> ColumnDescription -> ColumnLayout

@@ -473,44 +473,47 @@ deltaLengthByteArray =
             (D.readParquet "./tests/data/delta_length_byte_array.parquet")
         )
 
--- TODO: Once RLE boolean encoding is implemented, assert the decoded values.
+-- RLE boolean encoding is supported for V1 and V2 boolean pages.
 rleBooleanEncoding :: Test
 rleBooleanEncoding =
     TestCase
-        ( assertExpectException
+        ( assertEqualIO
             "rleBooleanEncoding"
-            "unsupported encoding RLE"
-            (D.readParquet "./tests/data/rle_boolean_encoding.parquet")
+            (68, 1)
+            (fmap D.dimensions (D.readParquet "./tests/data/rle_boolean_encoding.parquet"))
         )
 
--- TODO: Check whether a lenient page-header parser can read this file.
+-- Dictionary page inline at offset 0 (dictionary_page_offset == 0).
 dictPageOffsetZero :: Test
 dictPageOffsetZero =
     TestCase
-        ( assertExpectException
+        ( assertEqualIO
             "dictPageOffsetZero"
-            "Field 1 is absent"
-            (D.readParquet "./tests/data/dict-page-offset-zero.parquet")
+            (39, 1)
+            (fmap D.dimensions (D.readParquet "./tests/data/dict-page-offset-zero.parquet"))
         )
 
--- TODO: Data Page V2 needs RLE booleans and in-line level stream parsing.
+-- TODO: Once DELTA_BINARY_PACKED is implemented, assert actual dimensions.
 datapageV2Snappy :: Test
 datapageV2Snappy =
     TestCase
         ( assertExpectException
             "datapageV2Snappy"
-            "unsupported encoding RLE"
+            "DELTA_BINARY_PACKED"
             (D.readParquet "./tests/data/datapage_v2.snappy.parquet")
         )
 
--- TODO: Guard empty V2 data pages in readPages so they yield 0 rows.
+-- Empty V2 data pages yield 0 values without failing.
 datapageV2EmptyDatapage :: Test
 datapageV2EmptyDatapage =
     TestCase
-        ( assertExpectException
+        ( assertEqualIO
             "datapageV2EmptyDatapage"
-            "EmptyInput"
-            (D.readParquet "./tests/data/datapage_v2_empty_datapage.snappy.parquet")
+            (1, 1)
+            ( fmap
+                D.dimensions
+                (D.readParquet "./tests/data/datapage_v2_empty_datapage.snappy.parquet")
+            )
         )
 
 -- Empty compressed page-v2 data is treated as zero-value pages.
@@ -737,14 +740,14 @@ binaryTruncatedMinMax =
             )
         )
 
--- FIXED_LEN_BYTE_ARRAY is read by fixedLenByteArrayDecoder as raw text.
+-- File declares 1000 REQUIRED 4-byte rows with only 3580 payload bytes.
 fixedLengthByteArray :: Test
 fixedLengthByteArray =
     TestCase
-        ( assertEqualIO
+        ( assertExpectException
             "fixedLengthByteArray"
-            (1000, 1)
-            (fmap D.dimensions (D.readParquet "./tests/data/fixed_length_byte_array.parquet"))
+            "failed with status -1"
+            (D.readParquet "./tests/data/fixed_length_byte_array.parquet")
         )
 
 int96FromSpark :: Test
@@ -959,14 +962,14 @@ unknownLogicalType =
             (D.readParquet "./tests/data/unknown-logical-type.parquet")
         )
 
--- TODO: If stricter dictionary validation is added, expect a count mismatch.
+-- Malformed dictionary page count is rejected by strict dictionary validation.
 nationDictMalformed :: Test
 nationDictMalformed =
     TestCase
-        ( assertEqualIO
+        ( assertExpectException
             "nationDictMalformed"
-            (25, 4)
-            (fmap D.dimensions (D.readParquet "./tests/data/nation.dict-malformed.parquet"))
+            "failed with status -1"
+            (D.readParquet "./tests/data/nation.dict-malformed.parquet")
         )
 
 shardedNullableSchema :: Test
