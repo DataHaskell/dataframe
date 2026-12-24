@@ -15,7 +15,6 @@ import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import Data.Type.Equality (testEquality, (:~:) (Refl))
 import qualified Data.Vector as VB
-import DataFrame.IO.Parquet.Dictionary (word32At, word64At)
 import DataFrame.IO.Parquet.Metadata (
     CatalogColumn (..),
     ColumnCatalog (..),
@@ -37,6 +36,7 @@ import DataFrame.IO.Parquet.Thrift (
     unField,
  )
 import DataFrame.IO.Parquet.Utils (ColumnDescription (..))
+import DataFrame.Internal.Binary (littleEndianWord32, littleEndianWord64)
 import DataFrame.Internal.Expression (
     BinOpId (..),
     BinaryOp (binaryId),
@@ -202,7 +202,7 @@ rowGroupMayMatchWithCatalog catalog chunks = go
     decodeInt :: ThriftType -> BS.ByteString -> Maybe Int64
     decodeInt (INT32 _) bs
         | BS.length bs == 4 =
-            Just (fromIntegral (fromIntegral (word32At bs 0) :: Int32))
+            Just (fromIntegral (fromIntegral (littleEndianWord32 bs) :: Int32))
     decodeInt (INT64 _) bs
-        | BS.length bs == 8 = Just (fromIntegral (word64At bs 0))
+        | BS.length bs == 8 = Just (fromIntegral (littleEndianWord64 bs))
     decodeInt _ _ = Nothing

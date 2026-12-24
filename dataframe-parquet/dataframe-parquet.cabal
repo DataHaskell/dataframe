@@ -37,13 +37,9 @@ library
     import:             warnings
     exposed-modules:
                         DataFrame.IO.Parquet
-                        DataFrame.IO.Parquet.Binary
                         DataFrame.IO.Parquet.Decompress
-                        DataFrame.IO.Parquet.Dictionary
-                        DataFrame.IO.Parquet.Encoding
                         DataFrame.IO.Parquet.Levels
                         DataFrame.IO.Parquet.Metadata
-                        DataFrame.IO.Parquet.Page
                         DataFrame.IO.Parquet.Reader
                         DataFrame.IO.Parquet.Reader.Buffer
                         DataFrame.IO.Parquet.Reader.BytesBuffer

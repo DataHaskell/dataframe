@@ -153,13 +153,9 @@ library
 
     if !flag(no-parquet)
         reexported-modules: DataFrame.IO.Parquet,
-                            DataFrame.IO.Parquet.Binary,
-                            DataFrame.IO.Parquet.Dictionary,
                             DataFrame.IO.Parquet.Levels,
                             DataFrame.IO.Parquet.Thrift,
                             DataFrame.IO.Parquet.Decompress,
-                            DataFrame.IO.Parquet.Encoding,
-                            DataFrame.IO.Parquet.Page,
                             DataFrame.IO.Parquet.Schema,
                             DataFrame.IO.Parquet.Utils,
                             DataFrame.IO.Parquet.Writer,

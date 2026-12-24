@@ -519,22 +519,6 @@ readerValidation = TestCase $ withSystemTempDirectory "dfpq-validation" $ \dir -
         )
         [(False, 0), (False, -1), (True, 0), (True, -1)]
 
-chunkBufferRejectsOutOfBounds :: Test
-chunkBufferRejectsOutOfBounds = TestCase $ do
-    let buffer = ChunkBuffer 10 (BS.pack [1, 2, 3, 4])
-        readRange range = runReaderIO (readBytes range) buffer >>= evaluate
-    valid <- readRange (Range 10 4)
-    assertEqual "valid chunk read" (BS.pack [1, 2, 3, 4]) valid
-    mapM_
-        ( \range -> do
-            result <- try @SomeException (readRange range)
-            assertBool ("out-of-bounds range rejected: " <> show range) $
-                case result of
-                    Left _ -> True
-                    Right _ -> False
-        )
-        [Range 9 0, Range 10 (-1), Range 14 1, Range 15 0]
-
 emptyColumnsUseObservedNullability :: Test
 emptyColumnsUseObservedNullability = TestCase $ do
     let bytesLayout =
@@ -619,7 +603,6 @@ tests =
             modularReaderDisjunction
         , TestLabel "ReaderIO applicative sequencing" readerIOApplicativeOrder
         , TestLabel "reader validates plans and ranges" readerValidation
-        , TestLabel "ChunkBuffer rejects invalid ranges" chunkBufferRejectsOutOfBounds
         , TestLabel
             "empty columns use observed nullability"
             emptyColumnsUseObservedNullability

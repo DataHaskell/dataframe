@@ -16,18 +16,14 @@ module DataFrame.IO.Parquet.Metadata (
     ColumnCatalog (..),
     buildColumnCatalog,
     leafOf,
-    columnMatches,
-    resolveColumnName,
     nativeTypeKeyValues,
     nativeTypeHints,
     lookupNativeHint,
-    restoreNativeType,
 ) where
 
 import Control.Monad (when)
 import Data.Bits (shiftL, (.|.))
 import qualified Data.ByteString as BS
-import Data.Either (fromRight)
 import Data.Int (Int32, Int64)
 import qualified Data.List as L
 import qualified Data.Map.Strict as Map
@@ -45,8 +41,7 @@ import DataFrame.IO.Parquet.Utils (
     getColumnNames,
  )
 import DataFrame.IO.Utils.RandomAccess (RandomAccess (readSuffix))
-import DataFrame.Internal.Column (Column, Columnable, columnTypeString)
-import qualified DataFrame.Internal.Column as DI
+import DataFrame.Internal.Column (Columnable, columnTypeString)
 import DataFrame.Internal.DataFrame (DataFrame, getColumn)
 import DataFrame.Schema (Schema (..), SchemaType, makeSchema, schemaType)
 import qualified Pinch
@@ -69,24 +64,6 @@ data NativeTypeHint
 -- | The last dot-separated segment of a column path.
 leafOf :: T.Text -> T.Text
 leafOf = snd . T.breakOnEnd "."
-
--- | Match a requested column name against a full path or unique leaf name.
-columnMatches :: [T.Text] -> T.Text -> T.Text -> Bool
-columnMatches allNames requested name =
-    name == requested
-        || (leafOf name == requested && uniqueLeafMatch allNames requested == Just name)
-
--- | Resolve a full path first, then fall back to an unambiguous leaf name.
-resolveColumnName :: [T.Text] -> T.Text -> Maybe T.Text
-resolveColumnName allNames requested
-    | requested `elem` allNames = Just requested
-    | otherwise = uniqueLeafMatch allNames requested
-
-uniqueLeafMatch :: [T.Text] -> T.Text -> Maybe T.Text
-uniqueLeafMatch allNames requested =
-    case filter (\name -> leafOf name == requested) allNames of
-        [name] -> Just name
-        _ -> Nothing
 
 -- | Schema metadata and type hint for one leaf column.
 data CatalogColumn = CatalogColumn
@@ -199,16 +176,6 @@ lookupNativeHint hints name = case lookupHint of
     stampedAs ::
         forall a. (Columnable a, Read a, Columnable (Maybe a)) => SchemaType -> Bool
     stampedAs ty = ty == schemaType @a || ty == schemaType @(Maybe a)
-
--- | Restore a stamped native integer column type after decoding INT64 values.
-restoreNativeType :: Schema -> T.Text -> Column -> Column
-restoreNativeType hints name col = case lookupNativeHint hints name of
-    NativeInt -> narrow (fromIntegral @Int64 @Int)
-    NativeInteger -> narrow (fromIntegral @Int64 @Integer)
-    NativeDefault -> col
-  where
-    narrow :: (Columnable a) => (Int64 -> a) -> Column
-    narrow f = fromRight col (DI.mapColumn f col)
 
 -- | Parse the file-level Thrift metadata from the Parquet footer.
 parseFileMetadata :: (RandomAccess m) => m FileMetadata

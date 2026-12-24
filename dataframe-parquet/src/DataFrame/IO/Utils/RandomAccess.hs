@@ -3,14 +3,12 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
 module DataFrame.IO.Utils.RandomAccess (
-    uncurry3,
     Range (..),
     RandomAccess (..),
     ReaderIO (runReaderIO),
     LocalFile,
     MMappedFile,
     withMMappedFile,
-    ChunkBuffer (..),
     unsafeToByteString,
     WritableBinaryHandle,
     openWritableBinaryFile,
@@ -65,9 +63,6 @@ import System.IO (
 import System.IO.Error (isDoesNotExistError, isPermissionError)
 import System.IO.MMap (Mode (ReadOnly), mmapFileForeignPtr)
 
-uncurry3 :: (a -> b -> c -> d) -> (a, b, c) -> d
-uncurry3 f (a, b, c) = f a b c
-
 data Range = Range {offset :: !Integer, length :: !Int} deriving (Eq, Show)
 
 class (Monad m) => RandomAccess m where
@@ -104,26 +99,6 @@ instance RandomAccess LocalFile where
         fSeek handle AbsoluteSeek offset'
         fGet handle length'
     readSuffix n = ReaderIO (readLastBytes $ fromIntegral n)
-
--- | Bytes of one column chunk, already read; @base@ is their file offset.
-data ChunkBuffer = ChunkBuffer !Integer !ByteString
-
-instance RandomAccess (ReaderIO ChunkBuffer) where
-    readBytes (Range offset' length') = ReaderIO $ \(ChunkBuffer base bs) ->
-        let valid =
-                offset' >= base
-                    && length' >= 0
-                    && (offset' - base) + toInteger length'
-                        <= toInteger (BS.length bs)
-         in if valid
-                then
-                    pure
-                        ( BU.unsafeTake
-                            length'
-                            (BU.unsafeDrop (fromInteger (offset' - base)) bs)
-                        )
-                else error "ChunkBuffer: read range is out of bounds"
-    readSuffix _ = ReaderIO $ \_ -> error "ChunkBuffer: no file footer"
 
 type MMappedFile = ReaderIO (VS.Vector Word8)
 

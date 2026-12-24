@@ -32,8 +32,6 @@ module DataFrame.IO.Parquet (
 
     -- * Decoding
     parseParquetWithOpts,
-    nativeTypeHints,
-    restoreNativeType,
 
     -- * Applying read options to a decoded frame
     applyReadOptions,
@@ -62,9 +60,7 @@ import qualified Data.List as L
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word8)
 import DataFrame.IO.Parquet.Metadata (
-    nativeTypeHints,
     parseFileMetadata,
-    restoreNativeType,
  )
 import DataFrame.IO.Parquet.Reader (decodeParquet, readParquetFile)
 import DataFrame.IO.Parquet.Reader.Options (
