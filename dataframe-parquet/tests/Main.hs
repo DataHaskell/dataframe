@@ -686,6 +686,11 @@ tests =
         , TestLabel "parallel read: row range skips row groups" parallelReadRowRange
         , TestLabel "parallel read: widened integers" parallelReadWidenIntegers
         , TestLabel "C thrift: parsePageHeader matches Pinch" testParsePageHeader
+        , TestLabel "modular reader: fixed columns end-to-end" testModularReaderFixed
+        , TestLabel "modular reader: bytes columns end-to-end" testModularReaderBytes
+        , TestLabel
+            "modular reader: full parity on tests/data/*.parquet"
+            testModularReaderAllDataFiles
         ]
 
 -- | A frame big enough for 'tinyWriteOpts' to split into many row groups.
@@ -894,6 +899,101 @@ testParsePageHeader = TestCase $ do
 
     truncGot <- parseBs (BS.take (BS.length v1Bytes - 1) v1Bytes)
     assertEqual "truncated header returns Nothing" Nothing truncGot
+
+-- | End-to-end fixed-width decode across unaligned row groups and nullability.
+testModularReaderFixed :: Test
+testModularReaderFixed = TestCase $ withSystemTempDirectory "dfpq-fixed" $ \dir -> do
+    let n = 113 :: Int
+        df =
+            fromColumns
+                [ ("i32", fromList [fromIntegral (i - 50) :: Int32 | i <- [0 .. n - 1]])
+                ,
+                    ( "mi32"
+                    , fromList
+                        [ if i `mod` 5 == 0 then Nothing else Just (fromIntegral i :: Int32)
+                        | i <- [0 .. n - 1]
+                        ]
+                    )
+                , ("i64", fromList [fromIntegral i * 1000000000 :: Int64 | i <- [0 .. n - 1]])
+                , ("f32", fromList [fromIntegral i * 0.25 :: Float | i <- [0 .. n - 1]])
+                , ("f64", fromList [fromIntegral i * 1.5 :: Double | i <- [0 .. n - 1]])
+                , ("b", fromList [even i | i <- [0 .. n - 1]])
+                ,
+                    ( "mb"
+                    , fromList
+                        [ if i `mod` 7 == 0 then Nothing else Just (odd i)
+                        | i <- [0 .. n - 1]
+                        ]
+                    )
+                ]
+        out = dir </> "fixed.parquet"
+    writeParquetWithOptions tinyWriteOpts out df
+    gotPar <- readParquetFile defaultParquetReadOptions{parallel = True} out
+    gotSeq <- readParquetFile defaultParquetReadOptions{parallel = False} out
+    assertEqual "modular fixed parallel" df gotPar
+    assertEqual "modular fixed sequential" df gotSeq
+
+-- | End-to-end byte-array decode covering DirectBytes and multi-RG SlicedBytes.
+testModularReaderBytes :: Test
+testModularReaderBytes = TestCase $ withSystemTempDirectory "dfpq-bytes" $ \dir -> do
+    let n = 150 :: Int
+        df =
+            fromColumns
+                [
+                    ( "s"
+                    , fromList
+                        [ if i `mod` 11 == 0
+                            then ""
+                            else T.pack ("val-" <> show (i `mod` 7)) <> T.replicate (i `mod` 4) "é"
+                        | i <- [0 .. n - 1]
+                        ]
+                    )
+                ,
+                    ( "ms"
+                    , fromList
+                        [ if i `mod` 4 == 0
+                            then Nothing
+                            else Just (T.pack ("row-" <> show i))
+                        | i <- [0 .. n - 1]
+                        ]
+                    )
+                ]
+        singleOut = dir </> "single.parquet"
+        multiOut = dir </> "multi.parquet"
+    writeParquet singleOut df
+    writeParquetWithOptions tinyWriteOpts multiOut df
+    gotSingle <- readParquetFile defaultParquetReadOptions singleOut
+    gotMultiPar <-
+        readParquetFile defaultParquetReadOptions{parallel = True} multiOut
+    gotMultiSeq <-
+        readParquetFile defaultParquetReadOptions{parallel = False} multiOut
+    assertEqual "direct bytes" df gotSingle
+    assertEqual "sliced bytes parallel" df gotMultiPar
+    assertEqual "sliced bytes sequential" df gotMultiSeq
+
+-- | Full parity between modular and legacy readers on all fixture files.
+testModularReaderAllDataFiles :: Test
+testModularReaderAllDataFiles = TestCase $ do
+    let files =
+            [ "alltypes_dictionary.parquet"
+            , "alltypes_plain.parquet"
+            , "alltypes_plain.snappy.parquet"
+            , "alltypes_tiny_pages.parquet"
+            , "int32_decimal.parquet"
+            , "int64_decimal.parquet"
+            , "mtcars.parquet"
+            , "transactions.parquet"
+            ]
+    mapM_
+        ( \name -> do
+            let path = "tests/data" </> name
+            expected <- readParquet path
+            gotPar <- readParquetFile defaultParquetReadOptions{parallel = True} path
+            gotSeq <- readParquetFile defaultParquetReadOptions{parallel = False} path
+            assertEqual (name <> " (parallel)") expected gotPar
+            assertEqual (name <> " (sequential)") expected gotSeq
+        )
+        files
 
 main :: IO ()
 main = do

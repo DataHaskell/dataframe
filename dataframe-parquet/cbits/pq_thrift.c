@@ -1,4 +1,4 @@
-#include "pq_types.h"
+#include "pq_internal.h"
 
 #include <limits.h>
 #include <stdbool.h>
@@ -7,20 +7,11 @@
 #include <string.h>
 
 /* Thrift Compact Protocol wire types. */
-#define TC_STOP       0
-#define TC_BOOL_TRUE  1
-#define TC_BOOL_FALSE 2
-#define TC_BYTE       3
-#define TC_I16        4
-#define TC_I32        5
-#define TC_I64        6
-#define TC_DOUBLE     7
-#define TC_BINARY     8
-#define TC_LIST       9
-#define TC_SET        10
-#define TC_MAP        11
-#define TC_STRUCT     12
-#define TC_UUID       13
+enum {
+    TC_STOP = 0, TC_BOOL_TRUE = 1, TC_BOOL_FALSE = 2, TC_BYTE = 3,
+    TC_I16 = 4, TC_I32 = 5, TC_I64 = 6, TC_DOUBLE = 7, TC_BINARY = 8,
+    TC_LIST = 9, TC_SET = 10, TC_MAP = 11, TC_STRUCT = 12, TC_UUID = 13
+};
 
 #define TC_MAX_SKIP_DEPTH 32
 
@@ -30,7 +21,7 @@ typedef struct {
     size_t         pos;
 } tc_cursor_t;
 
-static bool read_u8(tc_cursor_t *c, uint8_t *out) {
+static inline bool read_u8(tc_cursor_t *c, uint8_t *out) {
     if (c->pos >= c->len) {
         return false;
     }
@@ -38,39 +29,17 @@ static bool read_u8(tc_cursor_t *c, uint8_t *out) {
     return true;
 }
 
-static bool read_uvarint64(tc_cursor_t *c, uint64_t *out) {
-    uint64_t result = 0;
-    unsigned shift = 0;
-    while (shift < 64u) {
-        uint8_t byte = 0;
-        if (!read_u8(c, &byte)) {
-            return false;
-        }
-        if (shift == 63u && byte > 1u) {
-            return false;
-        }
-        result |= (uint64_t)(byte & 0x7Fu) << shift;
-        if ((byte & 0x80u) == 0) {
-            *out = result;
-            return true;
-        }
-        shift += 7u;
-    }
-    return false;
-}
-
-static bool read_uvarint32(tc_cursor_t *c, uint32_t *out) {
-    uint64_t v = 0;
-    if (!read_uvarint64(c, &v) || v > UINT32_MAX) {
+static inline bool skip_bytes(tc_cursor_t *c, size_t n) {
+    if (n > c->len - c->pos) {
         return false;
     }
-    *out = (uint32_t)v;
+    c->pos += n;
     return true;
 }
 
 static bool read_zigzag32(tc_cursor_t *c, int32_t *out) {
     uint32_t u = 0;
-    if (!read_uvarint32(c, &u)) {
+    if (!pq_read_uvarint32(c->buf, c->len, &c->pos, &u)) {
         return false;
     }
     *out = (int32_t)((u >> 1) ^ (0u - (u & 1u)));
@@ -86,19 +55,8 @@ static bool read_zigzag16(tc_cursor_t *c, int16_t *out) {
     return true;
 }
 
-static bool skip_bytes(tc_cursor_t *c, size_t n) {
-    if (n > c->len - c->pos) {
-        return false;
-    }
-    c->pos += n;
-    return true;
-}
-
 static bool read_field_header(
-    tc_cursor_t *c,
-    int16_t     *last_id,
-    int16_t     *field_id,
-    uint8_t     *field_type
+    tc_cursor_t *c, int16_t *last_id, int16_t *field_id, uint8_t *field_type
 ) {
     uint8_t b = 0;
     if (!read_u8(c, &b)) {
@@ -110,7 +68,6 @@ static bool read_field_header(
         return true;
     }
     uint8_t delta = (uint8_t)(b >> 4);
-    uint8_t ftype = (uint8_t)(b & 0x0Fu);
     int16_t fid = 0;
     if (delta != 0) {
         int32_t next_id = (int32_t)(*last_id) + (int32_t)delta;
@@ -123,7 +80,7 @@ static bool read_field_header(
     }
     *last_id = fid;
     *field_id = fid;
-    *field_type = ftype;
+    *field_type = (uint8_t)(b & 0x0Fu);
     return true;
 }
 
@@ -169,7 +126,7 @@ static bool skip_value(tc_cursor_t *c, uint8_t wire_type, bool in_container, int
     }
     case TC_I64: {
         uint64_t tmp = 0;
-        return read_uvarint64(c, &tmp);
+        return pq_read_uvarint64(c->buf, c->len, &c->pos, &tmp);
     }
     case TC_DOUBLE:
         return skip_bytes(c, 8);
@@ -177,10 +134,7 @@ static bool skip_value(tc_cursor_t *c, uint8_t wire_type, bool in_container, int
         return skip_bytes(c, 16);
     case TC_BINARY: {
         uint32_t n = 0;
-        if (!read_uvarint32(c, &n)) {
-            return false;
-        }
-        return skip_bytes(c, (size_t)n);
+        return pq_read_uvarint32(c->buf, c->len, &c->pos, &n) && skip_bytes(c, (size_t)n);
     }
     case TC_LIST:
     case TC_SET: {
@@ -190,7 +144,7 @@ static bool skip_value(tc_cursor_t *c, uint8_t wire_type, bool in_container, int
         }
         uint32_t count = (uint32_t)(hdr >> 4);
         uint8_t elem_type = (uint8_t)(hdr & 0x0Fu);
-        if (count == 15u && !read_uvarint32(c, &count)) {
+        if (count == 15u && !pq_read_uvarint32(c->buf, c->len, &c->pos, &count)) {
             return false;
         }
         for (uint32_t i = 0; i < count; i++) {
@@ -202,7 +156,7 @@ static bool skip_value(tc_cursor_t *c, uint8_t wire_type, bool in_container, int
     }
     case TC_MAP: {
         uint32_t count = 0;
-        if (!read_uvarint32(c, &count)) {
+        if (!pq_read_uvarint32(c->buf, c->len, &c->pos, &count)) {
             return false;
         }
         if (count == 0) {
@@ -212,11 +166,9 @@ static bool skip_value(tc_cursor_t *c, uint8_t wire_type, bool in_container, int
         if (!read_u8(c, &kv)) {
             return false;
         }
-        uint8_t ktype = (uint8_t)(kv >> 4);
-        uint8_t vtype = (uint8_t)(kv & 0x0Fu);
         for (uint32_t i = 0; i < count; i++) {
-            if (!skip_value(c, ktype, true, depth + 1) ||
-                !skip_value(c, vtype, true, depth + 1)) {
+            if (!skip_value(c, (uint8_t)(kv >> 4), true, depth + 1) ||
+                !skip_value(c, (uint8_t)(kv & 0x0Fu), true, depth + 1)) {
                 return false;
             }
         }
@@ -231,24 +183,41 @@ static bool skip_value(tc_cursor_t *c, uint8_t wire_type, bool in_container, int
 
 static int32_t map_encoding(int32_t thrift_enc) {
     switch (thrift_enc) {
-    case 0: /* PLAIN */
-        return PQ_ENC_PLAIN;
+    case 0: return PQ_ENC_PLAIN;
     case 2: /* PLAIN_DICTIONARY */
-    case 8: /* RLE_DICTIONARY */
-        return PQ_ENC_DICT;
-    case 3: /* RLE */
-        return PQ_ENC_RLE;
-    default:
-        return PQ_ENC_OTHER;
+    case 8: return PQ_ENC_DICT;
+    case 3: return PQ_ENC_RLE;
+    default: return PQ_ENC_OTHER;
     }
 }
 
-static bool parse_data_page_v1(tc_cursor_t *c, pq_page_header_t *out) {
+static bool read_enc_field(tc_cursor_t *c, int32_t *out) {
+    int32_t raw = 0;
+    if (!read_zigzag32(c, &raw)) {
+        return false;
+    }
+    *out = map_encoding(raw);
+    return true;
+}
+
+typedef struct {
+    int32_t num_values;
+    int32_t encoding;
+    int32_t def_encoding;
+    int32_t rep_encoding;
+    int32_t def_byte_len;
+    int32_t rep_byte_len;
+    int32_t is_compressed;
+} sub_header_t;
+
+/* Parses both DataPageHeader (fields 1..4) and DictionaryPageHeader (fields 1..2;
+ * field 3 is a bool and naturally skipped by the TC_I32 check). */
+static bool parse_v1_or_dict(tc_cursor_t *c, sub_header_t *sub) {
+    memset(sub, 0, sizeof(*sub));
+    sub->encoding = sub->def_encoding = sub->rep_encoding = PQ_ENC_OTHER;
+    sub->is_compressed = 1;
     int16_t last_id = 0;
-    bool has_num = false;
-    bool has_enc = false;
-    out->def_encoding = PQ_ENC_OTHER;
-    out->rep_encoding = PQ_ENC_OTHER;
+    unsigned seen = 0;
 
     for (;;) {
         int16_t fid = 0;
@@ -260,79 +229,30 @@ static bool parse_data_page_v1(tc_cursor_t *c, pq_page_header_t *out) {
             break;
         }
         if (fid == 1 && ftype == TC_I32) {
-            if (!read_zigzag32(c, &out->num_values)) {
-                return false;
-            }
-            has_num = true;
+            if (!read_zigzag32(c, &sub->num_values)) return false;
+            seen |= 1u;
         } else if (fid == 2 && ftype == TC_I32) {
-            int32_t enc = 0;
-            if (!read_zigzag32(c, &enc)) {
-                return false;
-            }
-            out->encoding = map_encoding(enc);
-            has_enc = true;
+            if (!read_enc_field(c, &sub->encoding)) return false;
+            seen |= 2u;
         } else if (fid == 3 && ftype == TC_I32) {
-            int32_t enc = 0;
-            if (!read_zigzag32(c, &enc)) {
-                return false;
-            }
-            out->def_encoding = map_encoding(enc);
+            if (!read_enc_field(c, &sub->def_encoding)) return false;
         } else if (fid == 4 && ftype == TC_I32) {
-            int32_t enc = 0;
-            if (!read_zigzag32(c, &enc)) {
-                return false;
-            }
-            out->rep_encoding = map_encoding(enc);
+            if (!read_enc_field(c, &sub->rep_encoding)) return false;
         } else if (!skip_value(c, ftype, false, 1)) {
             return false;
         }
     }
-    return has_num && has_enc && out->num_values >= 0;
+    return (seen == 3u) && sub->num_values >= 0;
 }
 
-static bool parse_dictionary_page(tc_cursor_t *c, pq_page_header_t *out) {
-    int16_t last_id = 0;
-    bool has_num = false;
-    bool has_enc = false;
-
-    for (;;) {
-        int16_t fid = 0;
-        uint8_t ftype = 0;
-        if (!read_field_header(c, &last_id, &fid, &ftype)) {
-            return false;
-        }
-        if (ftype == TC_STOP) {
-            break;
-        }
-        if (fid == 1 && ftype == TC_I32) {
-            if (!read_zigzag32(c, &out->num_values)) {
-                return false;
-            }
-            has_num = true;
-        } else if (fid == 2 && ftype == TC_I32) {
-            int32_t enc = 0;
-            if (!read_zigzag32(c, &enc)) {
-                return false;
-            }
-            out->encoding = map_encoding(enc);
-            has_enc = true;
-        } else if (!skip_value(c, ftype, false, 1)) {
-            return false;
-        }
-    }
-    return has_num && has_enc && out->num_values >= 0;
-}
-
-static bool parse_data_page_v2(tc_cursor_t *c, pq_page_header_t *out) {
-    int16_t last_id = 0;
-    bool has_num = false;
-    bool has_enc = false;
-    bool has_def_len = false;
-    bool has_rep_len = false;
+static bool parse_data_page_v2(tc_cursor_t *c, sub_header_t *sub) {
+    memset(sub, 0, sizeof(*sub));
     /* Parquet spec: DataPageHeaderV2.is_compressed defaults to true. */
-    out->is_compressed = 1;
-    out->def_encoding = PQ_ENC_RLE;
-    out->rep_encoding = PQ_ENC_RLE;
+    sub->is_compressed = 1;
+    sub->encoding = PQ_ENC_OTHER;
+    sub->def_encoding = sub->rep_encoding = PQ_ENC_RLE;
+    int16_t last_id = 0;
+    unsigned seen = 0;
 
     for (;;) {
         int16_t fid = 0;
@@ -344,61 +264,52 @@ static bool parse_data_page_v2(tc_cursor_t *c, pq_page_header_t *out) {
             break;
         }
         if (fid == 1 && ftype == TC_I32) {
-            if (!read_zigzag32(c, &out->num_values)) {
-                return false;
-            }
-            has_num = true;
+            if (!read_zigzag32(c, &sub->num_values)) return false;
+            seen |= 1u;
         } else if (fid == 4 && ftype == TC_I32) {
-            int32_t enc = 0;
-            if (!read_zigzag32(c, &enc)) {
-                return false;
-            }
-            out->encoding = map_encoding(enc);
-            has_enc = true;
+            if (!read_enc_field(c, &sub->encoding)) return false;
+            seen |= 2u;
         } else if (fid == 5 && ftype == TC_I32) {
-            if (!read_zigzag32(c, &out->def_byte_len)) {
-                return false;
-            }
-            has_def_len = true;
+            if (!read_zigzag32(c, &sub->def_byte_len)) return false;
+            seen |= 4u;
         } else if (fid == 6 && ftype == TC_I32) {
-            if (!read_zigzag32(c, &out->rep_byte_len)) {
-                return false;
-            }
-            has_rep_len = true;
+            if (!read_zigzag32(c, &sub->rep_byte_len)) return false;
+            seen |= 8u;
         } else if (fid == 7 && (ftype == TC_BOOL_TRUE || ftype == TC_BOOL_FALSE)) {
-            out->is_compressed = (ftype == TC_BOOL_TRUE) ? 1 : 0;
+            sub->is_compressed = (ftype == TC_BOOL_TRUE) ? 1 : 0;
         } else if (!skip_value(c, ftype, false, 1)) {
             return false;
         }
     }
-    return has_num && has_enc && has_def_len && has_rep_len &&
-           out->num_values >= 0 && out->def_byte_len >= 0 &&
-           out->rep_byte_len >= 0;
+    return (seen == 15u) && sub->num_values >= 0 &&
+           sub->def_byte_len >= 0 && sub->rep_byte_len >= 0;
+}
+
+static void apply_sub_header(pq_page_header_t *out, const sub_header_t *sub) {
+    out->num_values = sub->num_values;
+    out->encoding = sub->encoding;
+    out->def_encoding = sub->def_encoding;
+    out->rep_encoding = sub->rep_encoding;
+    out->def_byte_len = sub->def_byte_len;
+    out->rep_byte_len = sub->rep_byte_len;
+    out->is_compressed = sub->is_compressed;
 }
 
 int32_t pq_parse_page_header(
-    const uint8_t    *buf,
-    size_t            len,
-    pq_page_header_t *out
+    const uint8_t *buf, size_t len, pq_page_header_t *out
 ) {
     if (buf == NULL || out == NULL || len == 0) {
         return PQ_ERR_CORRUPT;
     }
     memset(out, 0, sizeof(*out));
     out->is_compressed = 1;
-    out->encoding = PQ_ENC_OTHER;
-    out->def_encoding = PQ_ENC_OTHER;
-    out->rep_encoding = PQ_ENC_OTHER;
+    out->encoding = out->def_encoding = out->rep_encoding = PQ_ENC_OTHER;
 
     tc_cursor_t cur = { .buf = buf, .len = len, .pos = 0 };
     int16_t last_id = 0;
     int32_t raw_type = -1;
-    bool has_type = false;
-    bool has_uncomp = false;
-    bool has_comp = false;
-    bool has_sub_v1 = false;
-    bool has_sub_dict = false;
-    bool has_sub_v2 = false;
+    unsigned seen = 0;
+    sub_header_t sub_v1, sub_dict, sub_v2;
 
     for (;;) {
         int16_t fid = 0;
@@ -410,73 +321,59 @@ int32_t pq_parse_page_header(
             break;
         }
         if (fid == 1 && ftype == TC_I32) {
-            if (!read_zigzag32(&cur, &raw_type)) {
-                return PQ_ERR_CORRUPT;
-            }
-            has_type = true;
+            if (!read_zigzag32(&cur, &raw_type)) return PQ_ERR_CORRUPT;
+            seen |= 1u;
         } else if (fid == 2 && ftype == TC_I32) {
-            if (!read_zigzag32(&cur, &out->uncompressed_bytes)) {
-                return PQ_ERR_CORRUPT;
-            }
-            has_uncomp = true;
+            if (!read_zigzag32(&cur, &out->uncompressed_bytes)) return PQ_ERR_CORRUPT;
+            seen |= 2u;
         } else if (fid == 3 && ftype == TC_I32) {
-            if (!read_zigzag32(&cur, &out->compressed_bytes)) {
-                return PQ_ERR_CORRUPT;
-            }
-            has_comp = true;
+            if (!read_zigzag32(&cur, &out->compressed_bytes)) return PQ_ERR_CORRUPT;
+            seen |= 4u;
         } else if (fid == 5 && ftype == TC_STRUCT) {
-            if (!parse_data_page_v1(&cur, out)) {
-                return PQ_ERR_CORRUPT;
-            }
-            has_sub_v1 = true;
+            if (!parse_v1_or_dict(&cur, &sub_v1)) return PQ_ERR_CORRUPT;
+            seen |= 8u;
         } else if (fid == 7 && ftype == TC_STRUCT) {
-            if (!parse_dictionary_page(&cur, out)) {
-                return PQ_ERR_CORRUPT;
-            }
-            has_sub_dict = true;
+            if (!parse_v1_or_dict(&cur, &sub_dict)) return PQ_ERR_CORRUPT;
+            seen |= 16u;
         } else if (fid == 8 && ftype == TC_STRUCT) {
-            if (!parse_data_page_v2(&cur, out)) {
-                return PQ_ERR_CORRUPT;
-            }
-            has_sub_v2 = true;
+            if (!parse_data_page_v2(&cur, &sub_v2)) return PQ_ERR_CORRUPT;
+            seen |= 32u;
         } else if (!skip_value(&cur, ftype, false, 0)) {
             return PQ_ERR_CORRUPT;
         }
     }
 
-    if (!has_type || !has_uncomp || !has_comp ||
-        out->uncompressed_bytes < 0 || out->compressed_bytes < 0 ||
-        cur.pos == 0 || cur.pos > (size_t)INT32_MAX) {
+    if ((seen & 7u) != 7u || out->uncompressed_bytes < 0 ||
+        out->compressed_bytes < 0 || cur.pos > (size_t)INT32_MAX) {
         return PQ_ERR_CORRUPT;
     }
 
     switch (raw_type) {
-    case 0: /* DATA_PAGE */
-        if (!has_sub_v1) {
-            return PQ_ERR_CORRUPT;
-        }
+    case 0:
+        if ((seen & 8u) == 0u) return PQ_ERR_CORRUPT;
         out->page_kind = PQ_PAGE_DATA;
+        apply_sub_header(out, &sub_v1);
         break;
-    case 1: /* INDEX_PAGE */
+    case 1:
         out->page_kind = PQ_PAGE_INDEX;
         break;
-    case 2: /* DICTIONARY_PAGE */
-        if (!has_sub_dict) {
-            return PQ_ERR_CORRUPT;
-        }
+    case 2:
+        if ((seen & 16u) == 0u) return PQ_ERR_CORRUPT;
         out->page_kind = PQ_PAGE_DICTIONARY;
+        apply_sub_header(out, &sub_dict);
         break;
-    case 3: /* DATA_PAGE_V2 */
-        if (!has_sub_v2) {
-            return PQ_ERR_CORRUPT;
-        }
+    case 3:
+        if ((seen & 32u) == 0u) return PQ_ERR_CORRUPT;
         out->page_kind = PQ_PAGE_DATA_V2;
+        apply_sub_header(out, &sub_v2);
         break;
     default:
-        return PQ_ERR_CORRUPT;
+        /* Parquet spec: skip unknown future page types rather than failing. */
+        if (raw_type < 0) return PQ_ERR_CORRUPT;
+        out->page_kind = PQ_PAGE_INDEX;
+        break;
     }
 
-    out->payload_offset = 0;
     out->header_bytes = (int32_t)cur.pos;
     return PQ_OK;
 }

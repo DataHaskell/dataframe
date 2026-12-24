@@ -53,7 +53,7 @@ extern "C" {
 #define PQ_ENC_RLE   2
 #define PQ_ENC_OTHER 3
 
-/* Callback used by C to delegate GZIP/ZSTD decompression back to Haskell.
+/* Callback used by C to delegate compressed codecs (SNAPPY/GZIP/ZSTD) to Haskell.
  * Returns the decompressed byte length (>= 0) on success, or < 0 on error. */
 typedef int64_t (*pq_ext_decompress_fn)(
     int32_t        codec,
@@ -137,6 +137,8 @@ typedef struct pq_byte_slab pq_byte_slab_t;
 size_t pq_byte_slab_length(const pq_byte_slab_t *slab);
 void   pq_byte_slab_free(pq_byte_slab_t *slab);
 
+/* Splices one byte slab into dst_bytes/dst_offsets. Caller must set use_offs64 != 0
+ * whenever total column bytes exceed INT32_MAX. */
 void pq_byte_slab_splice(
     const pq_byte_slab_t *slab,
     size_t                byte_base,
