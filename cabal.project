@@ -20,6 +20,7 @@ packages:
     dataframe-arrow
     dataframe-sql
     dataframe-verify
+    dataframe-flow
 
 -- Workaround for GHC 9.12.2 bug #25771 (cmmMachOpFoldM: MO_WF_Bitcast W64)
 -- triggered when compiling geometry-simple (transitive dep of duckdb-simple)

@@ -1,0 +1,65 @@
+cabal-version:      3.4
+name:               dataframe-flow
+version:            0.1.0.0
+synopsis:           Typed, content-addressed asset DAGs and Dagster Pipes integration for dataframe.
+description:
+    @DataFrame.Flow@ — Funflow-inspired typed asset DAGs with schema-aware
+    Parquet content-addressed caching, data quality checks, static Mermaid and
+    manifest.json export, parallel diamond-DAG execution, and Dagster Pipes
+    observability. Zero external C or JSON dependencies.
+
+license:            MIT
+author:             Michael Chavinda
+maintainer:         mschavinda@gmail.com
+copyright:          (c) 2024-2026 Michael Chavinda
+category:           Data
+tested-with:        GHC ==9.4.8 || ==9.6.7 || ==9.8.4 || ==9.10.3 || ==9.12.2 || ==9.14.1
+
+common warnings
+    ghc-options:
+        -Wall
+        -Wincomplete-patterns
+        -Wincomplete-uni-patterns
+        -Wunused-imports
+        -Wunused-local-binds
+        -Wunused-packages
+
+library
+    import:             warnings
+    exposed-modules:    DataFrame.Flow
+                        DataFrame.Flow.Types
+                        DataFrame.Flow.Store
+                        DataFrame.Flow.DAG
+                        DataFrame.Flow.Observer
+                        DataFrame.Flow.Runner
+    build-depends:      base >= 4.17 && < 5,
+                        async >= 2.2 && < 3,
+                        bytestring >= 0.11 && < 0.14,
+                        containers >= 0.6.7 && < 0.10,
+                        dataframe-core >= 2.8.2 && < 2.9,
+                        dataframe-operations >= 2.8 && < 2.9,
+                        dataframe-parquet >= 1.6 && < 1.7,
+                        directory >= 1.3 && < 2,
+                        filepath >= 1.4 && < 2,
+                        text >= 2.0 && < 3,
+                        time >= 1.12 && < 2,
+                        vector >= 0.13 && < 0.15
+    hs-source-dirs:     src
+    default-language:   Haskell2010
+
+test-suite dataframe-flow-tests
+    import:             warnings
+    type:               exitcode-stdio-1.0
+    main-is:            Main.hs
+    hs-source-dirs:     tests
+    build-depends:      base >= 4.17 && < 5,
+                        containers >= 0.6.7 && < 0.10,
+                        dataframe-core >= 2.8.2 && < 2.9,
+                        dataframe-flow,
+                        dataframe-operations >= 2.8 && < 2.9,
+                        filepath >= 1.4 && < 2,
+                        HUnit >= 1.6 && < 1.8,
+                        temporary >= 1.3 && < 1.5,
+                        text >= 2.0 && < 3,
+                        vector >= 0.13 && < 0.15
+    default-language:   Haskell2010
