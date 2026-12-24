@@ -22,6 +22,7 @@ import Control.Concurrent.MVar (
     takeMVar,
  )
 import Control.Exception (SomeException, try)
+import Control.Monad (void)
 import Data.Dynamic (Dynamic, fromDynamic, toDyn)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as M
@@ -30,8 +31,10 @@ import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import Data.Time.Clock (diffUTCTime, getCurrentTime)
 import Data.Typeable (Typeable)
-import System.Environment (getArgs)
+import System.Directory (createDirectoryIfMissing, renameFile)
+import System.Environment (getArgs, lookupEnv)
 import System.Exit (exitFailure)
+import System.FilePath (takeDirectory, (</>))
 
 import DataFrame.Flow.DAG (
     Asset (..),
@@ -48,12 +51,13 @@ import DataFrame.Flow.Observer (
     combineObservers,
     consoleObserver,
     dagsterPipesObserver,
+    filterObserverAssets,
     readDagsterPartition,
  )
 import DataFrame.Flow.Store (Codec (..), Store (..), parquetCasStore)
 import DataFrame.Flow.Types (
     AssetCheck (..),
-    AssetKey,
+    AssetKey (..),
     AssetMeta (..),
     CheckResult (..),
     FlowError (..),
@@ -74,6 +78,7 @@ data RunConfig = RunConfig
     , rcParallel :: !Bool
     , rcFailOnCheck :: !Bool
     , rcTargetAssets :: !(Maybe [AssetKey])
+    , rcOutputDir :: !(Maybe FilePath)
     }
 
 -- | Sensible defaults: parallel execution, fail on failed checks
@@ -87,6 +92,7 @@ defaultRunConfig store =
         , rcParallel = True
         , rcFailOnCheck = True
         , rcTargetAssets = Nothing
+        , rcOutputDir = Nothing
         }
 
 -- | Aggregated results from a pipeline run.
@@ -156,7 +162,7 @@ runPipeline cfg (Pipeline _ roots) = do
   where
     runList :: RunConfig -> ExecState -> [SomeAsset] -> IO (Either FlowError ())
     runList _ _ [] = pure (Right ())
-    runList c st [SomeAsset a] = Control.Monad.void <$> evalAsset c st a
+    runList c st [SomeAsset a] = void <$> evalAsset c st a
     runList c st (SomeAsset a : rest)
         | rcParallel c = do
             (r1, r2) <- concurrently (evalAsset c st a) (runList c st rest)
@@ -307,8 +313,13 @@ runNode cfg st spec upstreamKeys compute = do
 
     case cached of
         Just val -> do
+            let checkResults = map (`acRun` val) (specChecks spec)
+            modifyIORef' (esChecks st) (M.insert key checkResults)
+            mapM_ (obsOnCheck obs key) checkResults
+            mOutPath <- writeConfiguredOutput cfg key part codec val
             t1 <- getCurrentTime
             let (mRows, mCols) = codecDimensions codec val
+                extra = maybe M.empty (M.singleton "output_path" . T.pack) mOutPath
                 meta =
                     MaterializationMeta
                         { matKey = key
@@ -318,7 +329,8 @@ runNode cfg st spec upstreamKeys compute = do
                         , matCacheHit = True
                         , matCacheKey = cacheKey
                         , matDurationMs = realToFrac (diffUTCTime t1 t0) * 1000.0
-                        , matExtra = M.empty
+                        , matPreview = codecPreview codec val
+                        , matExtra = extra
                         }
             modifyIORef' (esMats st) (M.insert key meta)
             obsOnCacheHit obs meta
@@ -339,13 +351,17 @@ runNode cfg st spec upstreamKeys compute = do
                     if rcFailOnCheck cfg && not (null failed)
                         then pure (Left (CheckFailed key failed))
                         else do
-                            -- 4. Persist to CAS
+                            -- 4. Persist to CAS and configured output dir
                             mPath <- storeWrite (rcStore cfg) key cacheKey codec val
+                            mOutPath <- writeConfiguredOutput cfg key part codec val
                             -- 5. Run attached sinks
                             mapM_ (\sink -> sink part val) (specSinks spec)
                             t1 <- getCurrentTime
                             let (mRows, mCols) = codecDimensions codec val
-                                extra = maybe M.empty (M.singleton "artifact_path" . T.pack) mPath
+                                extra =
+                                    M.fromList $
+                                        maybe [] (\p -> [("cache_path", T.pack p)]) mPath
+                                            ++ maybe [] (\p -> [("output_path", T.pack p)]) mOutPath
                                 meta =
                                     MaterializationMeta
                                         { matKey = key
@@ -355,11 +371,40 @@ runNode cfg st spec upstreamKeys compute = do
                                         , matCacheHit = False
                                         , matCacheKey = cacheKey
                                         , matDurationMs = realToFrac (diffUTCTime t1 t0) * 1000.0
+                                        , matPreview = codecPreview codec val
                                         , matExtra = extra
                                         }
                             modifyIORef' (esMats st) (M.insert key meta)
                             obsOnMaterialized obs meta
                             pure (Right (val, cacheKey))
+
+-- | Write a human-readable output file to @rcOutputDir@ if configured:
+
+--   * Unpartitioned: @<outDir>/<namespace>/<name><ext>@
+--   * Partitioned:   @<outDir>/<namespace>/<name>/<partition><ext>@
+writeConfiguredOutput ::
+    RunConfig ->
+    AssetKey ->
+    PartitionKey ->
+    Codec a ->
+    a ->
+    IO (Maybe FilePath)
+writeConfiguredOutput cfg key part codec val =
+    case rcOutputDir cfg of
+        Nothing -> pure Nothing
+        Just outDir -> do
+            let baseDir =
+                    if T.null (assetNamespace key)
+                        then outDir
+                        else outDir </> T.unpack (assetNamespace key)
+                outPath = case part of
+                    Unpartitioned -> baseDir </> (T.unpack (assetName key) <> codecExt codec)
+                    PartitionKey p -> baseDir </> T.unpack (assetName key) </> (T.unpack p <> codecExt codec)
+                tmpPath = outPath <> ".tmp"
+            createDirectoryIfMissing True (takeDirectory outPath)
+            codecWrite codec tmpPath val
+            renameFile tmpPath outPath
+            pure (Just outPath)
 
 -- * Ready-to-use CLI
 
@@ -367,6 +412,7 @@ data CliOpts = CliOpts
     { optPartition :: !(Maybe PartitionKey)
     , optAssets :: ![AssetKey]
     , optCacheDir :: !FilePath
+    , optOutputDir :: !(Maybe FilePath)
     , optForce :: !Bool
     , optParallel :: !Bool
     }
@@ -386,24 +432,36 @@ runCli p = do
         ("list" : _) ->
             mapM_ printMeta (assetGraph p)
         ("run" : rest) -> do
-            let opts = parseOpts rest (CliOpts Nothing [] ".dataframe-flow-cache" False True)
+            let opts =
+                    parseOpts rest (CliOpts Nothing [] ".dataframe-flow-cache" Nothing False True)
             envPart <- readDagsterPartition
+            envOutDir <- lookupEnv "DATAFRAME_FLOW_OUTPUT_DIR"
             let part = case (optPartition opts, envPart) of
                     (Just x, _) -> x
                     (Nothing, Just x) -> x
                     (Nothing, Nothing) -> Unpartitioned
+                outDir = case (optOutputDir opts, envOutDir) of
+                    (Just d, _) -> Just d
+                    (Nothing, Just d) | not (null d) -> Just d
+                    _ -> Nothing
             store <- parquetCasStore (optCacheDir opts)
-            pipesObs <- dagsterPipesObserver
+            rawPipesObs <- dagsterPipesObserver
+            let pipesObs =
+                    if null (optAssets opts)
+                        then rawPipesObs
+                        else filterObserverAssets (optAssets opts) rawPipesObs
             let cfg =
                     (defaultRunConfig store)
                         { rcObserver = combineObservers consoleObserver pipesObs
                         , rcPartition = part
                         , rcForce = optForce opts
                         , rcParallel = optParallel opts
+                        , rcOutputDir = outDir
                         , rcTargetAssets =
                             if null (optAssets opts) then Nothing else Just (optAssets opts)
                         }
             res <- runPipeline cfg p
+            obsOnClose (rcObserver cfg)
             case res of
                 Left _ -> exitFailure
                 Right summary ->
@@ -442,6 +500,8 @@ runCli p = do
         parseOpts xs acc{optAssets = optAssets acc ++ [parseAssetKey (T.pack v)]}
     parseOpts ("--cache-dir" : v : xs) acc =
         parseOpts xs acc{optCacheDir = v}
+    parseOpts ("--output-dir" : v : xs) acc =
+        parseOpts xs acc{optOutputDir = Just v}
     parseOpts ("--force" : xs) acc =
         parseOpts xs acc{optForce = True}
     parseOpts ("--sequential" : xs) acc =

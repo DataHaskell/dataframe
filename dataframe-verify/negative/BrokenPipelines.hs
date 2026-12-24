@@ -14,9 +14,11 @@ module BrokenPipelines where
 import Data.Function ((&))
 import Data.Int (Int64, Int8)
 import qualified Data.Text as Txt
+import System.Random (StdGen)
 
 import qualified DataFrame.Internal.DataFrame as D
-import DataFrame.Typed.Expr ((.&&.), (.==.), (.>.), (.>=.))
+import qualified DataFrame.Typed.Aggregate as TA
+import DataFrame.Typed.Expr ((.&&.), (.<=.), (.==.), (.>.), (.>=.))
 import qualified DataFrame.Typed.Expr as T
 import qualified DataFrame.Typed.Expr.Extra as TE
 import DataFrame.Typed.Freeze (unsafeFreeze)
@@ -343,3 +345,192 @@ brokenAggDivByZero ldf =
             )
         & TL.derive @"english_share"
             (T.toDouble (T.col @"total_pages") / T.toDouble (T.col @"english_pages"))
+
+-- * Bug 19: Regex mismatch ("ORD-" violates "^SKU-[0-9]{4}$")
+
+[schema|
+SkuRow where
+  sku : Text where sku =~ "^SKU-[0-9]{4}$"
+|]
+
+brokenRegexPrefix :: TypedDataFrame SkuRow -> TypedDataFrame SkuRow
+brokenRegexPrefix df =
+    df & T.replaceColumn @"sku" (T.lit ("ORD-1234" :: Txt.Text))
+
+-- * Bug 20: Unguarded fromJust on Maybe column without prior filterJust
+
+[schema|
+MaybeScore where
+  score : Maybe Int
+|]
+
+[schema|
+StrictScore where
+  score : Int
+|]
+
+brokenUnguardedFromJust ::
+    TypedDataFrame MaybeScore -> TypedDataFrame StrictScore
+brokenUnguardedFromJust df =
+    df
+        & T.derive @"score_unwrapped" (TE.fromJust (T.col @"score"))
+        & T.exclude @'["score"]
+        & T.rename @"score_unwrapped" @"score"
+
+-- * Bug 21: leftJoin fan-out (right table lacks unique [order_id])
+
+brokenLeftJoinFanout ::
+    TypedDataFrame Orders -> TypedDataFrame Refunds -> TypedDataFrame OrderRefunds
+brokenLeftJoinFanout orders refunds =
+    TJ.leftJoin @'["order_id"] orders refunds
+        & sameRowCount orders
+        & T.impute @"refund_amt" (0.0 :: Double)
+
+-- * Bug 22: rightJoin with negative impute violates gross_amt > 0.0
+
+brokenRightJoinImpute ::
+    TypedDataFrame Orders -> TypedDataFrame Refunds -> TypedDataFrame OrderRefunds
+brokenRightJoinImpute orders refunds =
+    TJ.rightJoin @'["order_id"] orders refunds
+        & T.impute @"gross_amt" (-1.0 :: Double)
+
+-- * Bug 23: fullOuterJoin nullable key violates double-null safety check
+
+[schema|
+NullableKeyL where
+  k : Maybe Int
+  a : Int
+|]
+
+[schema|
+NullableKeyR where
+  k : Maybe Int
+  b : Int
+|]
+
+[schema|
+FullOutTarget where
+  k : Maybe Int
+  a : Maybe Int
+  b : Maybe Int
+|]
+
+brokenFullOuterNullKey ::
+    TypedDataFrame NullableKeyL ->
+    TypedDataFrame NullableKeyR ->
+    TypedDataFrame FullOutTarget
+brokenFullOuterNullKey = TJ.fullOuterJoin @'["k"]
+
+-- * Bug 24: Post-shuffle pipeline claiming increasing ordering
+
+[schema|
+OrderedSeq where
+  seq_id : Int where seq_id >= 0
+  table
+    increasing [seq_id]
+|]
+
+brokenShuffleMonotonic ::
+    StdGen -> TypedDataFrame OrderedSeq -> TypedDataFrame OrderedSeq
+brokenShuffleMonotonic = T.shuffle
+
+-- * Bug 25: groupBy + aggregate claiming out-of-range mean (>= 30)
+
+[schema|
+AgeInput where
+  dept : Text
+  age  : Int where age between (18, 90)
+|]
+
+[schema|
+AgeSummary where
+  dept     : Text
+  mean_age : Double where mean_age >= 30.0
+|]
+
+brokenGroupMeanOutOfBounds ::
+    TypedDataFrame AgeInput -> TypedDataFrame AgeSummary
+brokenGroupMeanOutOfBounds df =
+    df
+        & TA.groupBy @'["dept"]
+        & TA.aggregate (TA.as @"mean_age" (T.mean (T.col @"age")))
+
+-- * Bug 26: Unverified empirical stddev lower bound after filter
+
+[schema|
+SpreadTarget where
+  dept     : Text
+  age      : Int where age between (18, 90)
+  is_adult : Bool
+  table
+    stddev age >= 1.0
+|]
+
+brokenUnenforcedStdevLower ::
+    TypedDataFrame AgeInput -> TypedDataFrame SpreadTarget
+brokenUnenforcedStdevLower df =
+    df
+        & T.filter (T.col @"age" .>=. 20)
+        & T.derive @"is_adult" (T.lit True)
+
+-- * Bug 27: Int8 floored division overflow ((-128) `div` (-1) = 128 > 127)
+
+[schema|
+SignedByte where
+  x : Int8
+  y : Int8 where y /= 0
+|]
+
+brokenInt8DivOverflow ::
+    TypedDataFrame SignedByte -> TypedDataFrame SignedByte
+brokenInt8DivOverflow df =
+    df & T.replaceColumn @"x" (TE.div (T.col @"x") (T.col @"y"))
+
+-- * Bug 28: Non-injective ifThenElse key caught by 2-row check
+
+[schema|
+UniqueId where
+  uid : Int where uid >= 1
+  table
+    unique [uid]
+|]
+
+brokenBranchKeyCollision ::
+    TypedDataFrame UniqueId -> TypedDataFrame UniqueId
+brokenBranchKeyCollision df =
+    df
+        & T.replaceColumn @"uid"
+            (T.ifThenElse (T.col @"uid" .>. 100) (T.col @"uid" - 100) (T.col @"uid"))
+
+-- * Bug 29: uniqueNotNull on nullable right key cannot stop fan-out
+
+[schema|
+NullableUniqueRight where
+  k : Maybe Int
+  v : Int
+  table
+    uniqueNotNull [k]
+|]
+
+[schema|
+JoinedNullableOut where
+  k : Maybe Int
+  a : Int
+  v : Maybe Int
+|]
+
+brokenUniqueNotNullFanout ::
+    TypedDataFrame NullableKeyL ->
+    TypedDataFrame NullableUniqueRight ->
+    TypedDataFrame JoinedNullableOut
+brokenUniqueNotNullFanout l r =
+    TJ.leftJoin @'["k"] l r & sameRowCount l
+
+-- * Bug 30: append of overlapping partitions claiming unique [uid]
+
+brokenOverlappingAppendUnique ::
+    TypedDataFrame UniqueId -> TypedDataFrame UniqueId -> TypedDataFrame UniqueId
+brokenOverlappingAppendUnique a b =
+    T.append
+        (T.filter (T.col @"uid" .<=. 100) a)
+        (T.filter (T.col @"uid" .>=. 50) b)

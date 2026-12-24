@@ -19,6 +19,7 @@ import Data.Either (isLeft, isRight)
 import Data.Function ((&))
 import Data.Int (Int64, Int8)
 import qualified Data.Text as Txt
+import Data.Time (Day, fromGregorian)
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import System.Exit (exitFailure)
@@ -33,9 +34,11 @@ import DataFrame.Internal.Column (
     toVector,
  )
 import DataFrame.Internal.Column.Bitmap (buildBitmapFromNulls')
+import DataFrame.Internal.Data.PackedText.Regex (regexMatch)
 import qualified DataFrame.Internal.DataFrame as D
 import DataFrame.Internal.Interpreter (interpret)
-import DataFrame.Typed.Expr ((.&&.), (.<=.), (.==.), (.>.), (.>=.))
+import qualified DataFrame.Typed.Aggregate as TA
+import DataFrame.Typed.Expr ((.&&.), (.<.), (.<=.), (.==.), (.>.), (.>=.))
 import qualified DataFrame.Typed.Expr as T
 import qualified DataFrame.Typed.Expr.Extra as TE
 import DataFrame.Typed.Freeze (unsafeFreeze)
@@ -45,6 +48,7 @@ import qualified DataFrame.Typed.Lazy as TL
 import qualified DataFrame.Typed.Operations as T
 import DataFrame.Typed.Types (TExpr (..), TSortOrder (..), TypedDataFrame)
 import DataFrame.Verify
+import DataFrame.Verify.Regex (likeToRegex, likeToSmtRe, regexToSmtRe)
 import DataFrame.Verify.SMT
 import DataFrame.Verify.Schema (compilePredToTH, parseSchemaBlock)
 import FpExact (SafeTemp, clampTemp)
@@ -812,6 +816,389 @@ testLazyParquetNewtypeAgg = withSystemTempDirectory "df-verify-lazy" $ \dir -> d
                 )
             pure False
 
+-- 6. Compile-time verified pipelines: regex/LIKE, uniqueness, joins, groupBy
+
+[schema|
+UniqueOrders where
+  order_id : Int    where order_id >= 1
+  sku      : Text   where sku =~ "^SKU-[0-9]{4}$"
+  region   : Text   where region in ["US", "EU"]
+  amount   : Double where amount between (10.0, 500.0)
+
+  table
+    countAll >= 1
+    unique [order_id]
+|]
+
+[schema|
+UniqueMerchants where
+  order_id : Int    where order_id >= 1
+  fee      : Double where fee between (0.0, 5.0)
+
+  table
+    unique [order_id]
+|]
+
+[schema|
+CheckedOrders where
+  order_id : Int    where order_id >= 1
+  sku      : Text   where length sku == 8 && sku like "SKU-%"
+  region   : Text   where region in ["US", "EU"]
+  amount   : Double where amount between (10.0, 500.0)
+  fee      : Double where fee between (0.0, 5.0)
+
+  table
+    countAll >= 1
+    unique [order_id]
+    mean amount between (10.0, 500.0)
+    mostly 0.99 (amount >= 10.0)
+|]
+
+verifiedJoinAndTableInvariants ::
+    TypedDataFrame UniqueOrders ->
+    TypedDataFrame UniqueMerchants ->
+    TypedDataFrame CheckedOrders
+verifiedJoinAndTableInvariants orders merchants =
+    TJ.leftJoin @'["order_id"] orders merchants
+        & sameRowCount orders
+        & T.impute @"fee" (0.0 :: Double)
+        & verify [unique @'["order_id"], check (T.countAll .>=. 1)]
+
+-- 2-row self-composition: mixed-radix compound key -> single unique key!
+[schema|
+CompoundKeyRow where
+  hi_id : Int where hi_id >= 0 && hi_id <= 100000
+  lo_id : Int where lo_id >= 0 && lo_id < 1000
+
+  table
+    unique [hi_id, lo_id]
+|]
+
+[schema|
+EncodedKeyRow where
+  combined_id : Int where combined_id >= 0
+
+  table
+    unique [combined_id]
+|]
+
+verifiedInjectiveKeyEncoding ::
+    TypedDataFrame CompoundKeyRow -> TypedDataFrame EncodedKeyRow
+verifiedInjectiveKeyEncoding df =
+    df
+        & T.derive @"combined_id" (T.col @"hi_id" * 1000 + T.col @"lo_id")
+        & T.select @'["combined_id"]
+
+-- Shard-disjoint append preserves unique [order_id]!
+verifiedDisjointAppend ::
+    TypedDataFrame UniqueOrders ->
+    TypedDataFrame UniqueOrders ->
+    TypedDataFrame UniqueOrders
+verifiedDisjointAppend a b =
+    T.append
+        (T.filter (T.col @"order_id" .<. 1000) a)
+        (T.filter (T.col @"order_id" .>=. 1000) b)
+        & enforceChecked [check (T.countAll .>=. 1)]
+
+-- Monotonic ordering established by sortBy and preserved by filter!
+[schema|
+SortedOrders where
+  order_id : Int    where order_id >= 1
+  sku      : Text   where sku =~ "^SKU-[0-9]{4}$"
+  region   : Text   where region in ["US", "EU"]
+  amount   : Double where amount between (20.0, 500.0)
+  net_amt  : Double where net_amt >= 20.0
+
+  table
+    strictlyIncreasing [order_id]
+|]
+
+verifiedSortAndFilterMonotonic ::
+    TypedDataFrame UniqueOrders -> TypedDataFrame SortedOrders
+verifiedSortAndFilterMonotonic df =
+    df
+        & T.sortBy [Asc (T.col @"order_id")]
+        & T.filter (T.col @"amount" .>=. 20.0)
+        & T.derive @"net_amt" (T.col @"amount")
+
+-- GroupBy + aggregate: mode inSet, mean/median/stddev bounds, unique [region]
+[schema|
+RegionMetrics where
+  region   : Text   where region in ["US", "EU"]
+  avg_amt  : Double where avg_amt between (10.0, 500.0)
+  sd_amt   : Double where sd_amt between (0.0, 490.0)
+  top_reg  : Text   where top_reg in ["US", "EU"]
+
+  table
+    unique [region]
+|]
+
+verifiedGroupByMetrics ::
+    TypedDataFrame UniqueOrders -> TypedDataFrame RegionMetrics
+verifiedGroupByMetrics df =
+    df
+        & TA.groupBy @'["region"]
+        & TA.aggregate
+            ( TA.as @"top_reg" (TE.mode (T.col @"region"))
+                . TA.as @"sd_amt" (TE.stddev (T.col @"amount"))
+                . TA.as @"avg_amt" (T.mean (T.col @"amount"))
+            )
+
+-- 7. QuickCheck conformance properties (Regex, LIKE, div/mod, agg envelope)
+
+prop_conformance_regex_smt :: Property
+prop_conformance_regex_smt =
+    forAll (elements ["^SKU-[0-9]{2}$", "^[a-z]+$", "ab|cd", "^foo.bar$", "a+b?"]) $ \pat ->
+        forAll
+            ( listOf
+                (elements ['a', 'b', 'c', 'd', 'S', 'K', 'U', '-', '0', '9', 'f', 'o', 'r', '\n'])
+            )
+            $ \str ->
+                ioProperty $ do
+                    let rtMatch = case regexMatch (Txt.pack pat) (Txt.pack str) of
+                            Just _ -> True
+                            Nothing -> False
+                    case regexToSmtRe pat of
+                        Nothing -> pure False
+                        Just reSmt -> do
+                            let smtPred = "(str.in_re \"" ++ escapeStr str ++ "\" " ++ reSmt ++ ")"
+                                q = SmtQuery [] [] (if rtMatch then smtPred else "(not " ++ smtPred ++ ")")
+                            res <- checkObligation q
+                            pure (res == Proven)
+
+prop_conformance_like_smt :: Property
+prop_conformance_like_smt =
+    forAll (elements ["SKU-%", "%_9", "a%b", "foo_bar"]) $ \pat ->
+        forAll
+            (listOf (elements ['a', 'b', 'S', 'K', 'U', '-', '9', 'f', 'o', 'r', '\n']))
+            $ \str ->
+                ioProperty $ do
+                    let rtMatch = case regexMatch (likeToRegex (Txt.pack pat)) (Txt.pack str) of
+                            Just _ -> True
+                            Nothing -> False
+                        reSmt = likeToSmtRe pat
+                        smtPred = "(str.in_re \"" ++ escapeStr str ++ "\" " ++ reSmt ++ ")"
+                        q = SmtQuery [] [] (if rtMatch then smtPred else "(not " ++ smtPred ++ ")")
+                    res <- checkObligation q
+                    pure (res == Proven)
+
+prop_conformance_int_div_mod :: Property
+prop_conformance_int_div_mod =
+    forAll (choose (-50, 50 :: Int)) $ \a ->
+        forAll (choose (-20, 20 :: Int) `suchThat` (/= 0)) $ \b ->
+            ioProperty $ do
+                let qVal = Prelude.div a b
+                    rVal = Prelude.mod a b
+                    aS = renderIntLit (fromIntegral a)
+                    bS = renderIntLit (fromIntegral b)
+                    q =
+                        SmtQuery
+                            []
+                            []
+                            ( "(and (= "
+                                ++ flooredDivSmt aS bS
+                                ++ " "
+                                ++ renderIntLit (fromIntegral qVal)
+                                ++ ") (= "
+                                ++ flooredModSmt aS bS
+                                ++ " "
+                                ++ renderIntLit (fromIntegral rVal)
+                                ++ "))"
+                            )
+                res <- checkObligation q
+                pure (res == Proven)
+
+prop_conformance_agg_bounds :: Property
+prop_conformance_agg_bounds =
+    forAll (listOf1 (choose (-100.0, 100.0 :: Double))) $ \xs ->
+        let n = fromIntegral (length xs) :: Double
+            mn = minimum xs
+            mx = maximum xs
+            s = sum xs
+            mu = s / n
+            var =
+                if length xs < 2
+                    then 0.0
+                    else sum (map (\x -> (x - mu) * (x - mu)) xs) / (n - 1.0)
+            sd = sqrt var
+            eps = 1e-9 * max 1.0 (abs mx + abs mn)
+         in mn <= mu + eps
+                && mu <= mx + eps
+                && n * mn <= s + n * eps
+                && s <= n * mx + n * eps
+                && var >= 0.0
+                && var <= 0.5 * (mx - mn) * (mx - mn) + eps * (mx - mn + 1.0)
+                && sd >= 0.0
+                && sd <= (mx - mn) + eps
+
+-- 8. Runtime DataFrame/SQL constraints & lazy whole-frame barrier tests
+
+testRuntimeConstraints :: IO Bool
+testRuntimeConstraints = do
+    let goodOrdersDF =
+            D.fromColumns
+                [ ("order_id", UnboxedColumn Nothing (VU.fromList [1, 2, 3 :: Int]))
+                ,
+                    ( "sku"
+                    , BoxedColumn
+                        Nothing
+                        (V.fromList ["SKU-1001", "SKU-1002", "SKU-1003" :: Txt.Text])
+                    )
+                , ("region", BoxedColumn Nothing (V.fromList ["US", "EU", "US" :: Txt.Text]))
+                , ("amount", UnboxedColumn Nothing (VU.fromList [50.0, 120.0, 80.0 :: Double]))
+                ]
+        dupOrdersDF =
+            D.fromColumns
+                [ ("order_id", UnboxedColumn Nothing (VU.fromList [1, 2, 1 :: Int]))
+                ,
+                    ( "sku"
+                    , BoxedColumn
+                        Nothing
+                        (V.fromList ["SKU-1001", "SKU-1002", "SKU-1003" :: Txt.Text])
+                    )
+                , ("region", BoxedColumn Nothing (V.fromList ["US", "EU", "US" :: Txt.Text]))
+                , ("amount", UnboxedColumn Nothing (VU.fromList [50.0, 120.0, 80.0 :: Double]))
+                ]
+        merchantsDF =
+            D.fromColumns
+                [ ("order_id", UnboxedColumn Nothing (VU.fromList [1, 2, 3 :: Int]))
+                , ("fee", UnboxedColumn Nothing (VU.fromList [1.0, 2.0, 1.5 :: Double]))
+                ]
+        daysGood =
+            D.fromColumns
+                [
+                    ( "d"
+                    , BoxedColumn
+                        Nothing
+                        ( V.fromList
+                            [fromGregorian 2026 1 1, fromGregorian 2026 1 2, fromGregorian 2026 1 3]
+                        )
+                    )
+                ,
+                    ( "v"
+                    , UnboxedColumn
+                        Nothing
+                        (VU.fromList [10.0, 10.5, 11.0, 10.2, 10.8] :: VU.Vector Double)
+                    )
+                ]
+        daysGap =
+            D.fromColumns
+                [
+                    ( "d"
+                    , BoxedColumn
+                        Nothing
+                        (V.fromList [fromGregorian 2026 1 1, fromGregorian 2026 1 3])
+                    )
+                , ("v", UnboxedColumn Nothing (VU.fromList [10.0, 10.0] :: VU.Vector Double))
+                ]
+    case (freeze @UniqueOrders goodOrdersDF, freeze @UniqueMerchants merchantsDF) of
+        (Right oDf, Right mDf) -> do
+            let outJoin = verifiedJoinAndTableInvariants oDf mDf
+                outSort = verifiedSortAndFilterMonotonic oDf
+                outGrp = verifiedGroupByMetrics oDf
+                cOk =
+                    isRight
+                        ( checkConstraints
+                            [ unique @'["order_id"]
+                            , increasing @"order_id"
+                            , covers @"region" ["US", "EU" :: Txt.Text]
+                            , check (T.mean (T.col @"amount") `between` (50.0, 120.0))
+                            , check (mostly 0.66 (T.col @"amount" .>=. 80.0))
+                            , whereRows (T.col @"region" .==. "US") (check (T.countAll .==. 2))
+                            , perGroup @'["region"] (check (T.countAll .>=. 1))
+                            ]
+                            oDf
+                        )
+                cFailCovers =
+                    isLeft
+                        (checkConstraints [covers @"region" ["US", "EU", "APAC" :: Txt.Text]] oDf)
+                cFailDup = isLeft (freeze @UniqueOrders dupOrdersDF)
+                fkOk = isRight (foreignKey @'["order_id"] mDf oDf)
+                sameCntOk = isRight (checkSameRowCount oDf outJoin)
+                daysTypedOk =
+                    unsafeFreeze @'[ '("d", Day), '("v", Double)]
+                        ( D.fromColumns
+                            [
+                                ( "d"
+                                , BoxedColumn
+                                    Nothing
+                                    ( V.fromList
+                                        [fromGregorian 2026 1 1, fromGregorian 2026 1 2, fromGregorian 2026 1 3]
+                                    )
+                                )
+                            , ("v", UnboxedColumn Nothing (VU.fromList [10.0, 10.5, 11.0 :: Double]))
+                            ]
+                        )
+                daysTypedGap = unsafeFreeze @'[ '("d", Day), '("v", Double)] daysGap
+                noGapOk = isRight (checkConstraints [noDateGaps @"d" (EveryDays 1)] daysTypedOk)
+                noGapFail = isLeft (checkConstraints [noDateGaps @"d" (EveryDays 1)] daysTypedGap)
+                _ = (daysGood, verifiedInjectiveKeyEncoding, verifiedDisjointAppend)
+            pure
+                ( isRight (validate @CheckedOrders outJoin)
+                    && isRight (validate @SortedOrders outSort)
+                    && isRight (validate @RegionMetrics outGrp)
+                    && cOk
+                    && cFailCovers
+                    && cFailDup
+                    && fkOk
+                    && sameCntOk
+                    && noGapOk
+                    && noGapFail
+                )
+        _ -> pure False
+
+[schema|
+ParquetUniqueRow where
+  order_id : Int64  where order_id >= 1
+  sku      : Text   where sku =~ "^SKU-[0-9]{4}$"
+  amount   : Double where amount between (10.0, 500.0)
+
+  table
+    countAll >= 1
+    unique [order_id]
+|]
+
+testLazyTableBarrier :: IO Bool
+testLazyTableBarrier = withSystemTempDirectory "df-verify-table-lazy" $ \dir -> do
+    let dupPath = dir ++ "/dup.parquet"
+        goodPath = dir ++ "/good.parquet"
+        mkDF :: [Int64] -> D.DataFrame
+        mkDF ids =
+            D.fromColumns
+                [ ("order_id", UnboxedColumn Nothing (VU.fromList ids))
+                ,
+                    ( "sku"
+                    , BoxedColumn
+                        Nothing
+                        (V.fromList (replicate (length ids) ("SKU-1234" :: Txt.Text)))
+                    )
+                ,
+                    ( "amount"
+                    , UnboxedColumn Nothing (VU.fromList (replicate (length ids) (100.0 :: Double)))
+                    )
+                ]
+    writeParquet goodPath (mkDF [1, 2, 3 :: Int64])
+    writeParquet dupPath (mkDF [1, 2, 1 :: Int64])
+    goodRes <-
+        try
+            ( TL.run (scanParquetVerified @ParquetUniqueRow (Txt.pack goodPath))
+                >>= evaluate . T.nRows
+            ) ::
+            IO (Either SomeException Int)
+    badRes <-
+        try
+            ( TL.run (scanParquetVerified @ParquetUniqueRow (Txt.pack dupPath))
+                >>= evaluate . T.nRows
+            ) ::
+            IO (Either VerifyError Int)
+    let ok = isRight goodRes && isLeft badRes
+    if ok
+        then pure True
+        else do
+            putStrLn
+                ("\n    goodRes=" ++ show (void goodRes) ++ "\n    badRes=" ++ show (void badRes))
+            pure False
+
 -- Test runner
 
 runProp :: (Testable p) => String -> Int -> p -> IO Bool
@@ -843,6 +1230,28 @@ main = do
                 "conformance: Int8 overflow (Z3 == wraparound)"
                 30
                 prop_conformance_int8_overflow
+            , runProp
+                "conformance: Regex (PackedText.Regex == Z3 RegLan)"
+                40
+                prop_conformance_regex_smt
+            , runProp
+                "conformance: SQL LIKE (likeToRegex == Z3 RegLan)"
+                30
+                prop_conformance_like_smt
+            , runProp
+                "conformance: Floored Int div/mod (Haskell == Z3)"
+                40
+                prop_conformance_int_div_mod
+            , runProp
+                "conformance: Aggregate witness & Bessel variance bounds"
+                100
+                prop_conformance_agg_bounds
+            , runIO
+                "runtime + compile-time: SQL/DataFrame constraints, joins, groupBy, 2-row unique, date gaps"
+                testRuntimeConstraints
+            , runIO
+                "lazy whole-frame barrier: Parquet scan catches duplicate unique keys"
+                testLazyTableBarrier
             , runIO "conformance: IEEE-754 Float64 overflow & rounding" testFpExactConformance
             , runProp
                 "fuzz: ClinicalTrial -> adjustClinicalDosing -> DosedCohort"

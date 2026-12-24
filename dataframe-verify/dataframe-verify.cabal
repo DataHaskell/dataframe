@@ -33,7 +33,10 @@ library
     import:          shared
     hs-source-dirs:  src
     exposed-modules: DataFrame.Verify
+                     DataFrame.Verify.Constraint
+                     DataFrame.Verify.Expr
                      DataFrame.Verify.Lazy
+                     DataFrame.Verify.Regex
                      DataFrame.Verify.Schema
                      DataFrame.Verify.SMT
                      DataFrame.Verify.Plugin
@@ -48,6 +51,7 @@ library
                      process >= 1.6 && < 1.7,
                      template-haskell >= 2.19 && < 2.24,
                      text >= 2.0 && < 3,
+                     time >= 1.11 && < 1.16,
                      vector >= 0.13 && < 0.15
 
 executable verify-examples
@@ -60,7 +64,8 @@ executable verify-examples
                      dataframe-operations,
                      dataframe-csv >= 2.3 && < 2.5,
                      dataframe-verify,
-                     text
+                     text,
+                     vector
 
 library broken-examples
     import:          shared
@@ -72,6 +77,7 @@ library broken-examples
                      dataframe-lazy,
                      dataframe-operations,
                      dataframe-verify,
+                     random >= 1 && < 2,
                      text
     if !flag(broken)
         buildable: False
@@ -92,4 +98,5 @@ test-suite verify-tests
                      QuickCheck >= 2.14 && < 2.17,
                      temporary >= 1.3 && < 1.5,
                      text,
+                     time,
                      vector

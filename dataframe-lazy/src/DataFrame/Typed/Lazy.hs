@@ -109,6 +109,7 @@ module DataFrame.Typed.Lazy (
     -- * Execution
     run,
     mapBatch,
+    mapWhole,
 
     -- * Values (run the query)
     safeApply,
@@ -464,6 +465,14 @@ mapBatch ::
     TypedLazyDataFrame cols ->
     TypedLazyDataFrame cols
 mapBatch lbl f (TLD ldf) = TLD (L.mapBatch lbl LP.opaque f ldf)
+
+-- | Apply a whole-frame eager transform at a collection barrier in a lazy plan.
+mapWhole ::
+    T.Text ->
+    (D.DataFrame -> D.DataFrame) ->
+    TypedLazyDataFrame cols ->
+    TypedLazyDataFrame cols
+mapWhole lbl f (TLD ldf) = TLD (L.barrier lbl LP.opaque f ldf)
 
 -- * Helpers
 

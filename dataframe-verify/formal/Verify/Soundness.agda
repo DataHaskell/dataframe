@@ -12,14 +12,15 @@
 --   immediately fixed in @DataFrame.Verify.Plugin@!)
 --
 --   Main theorem (@verifier-soundness@):
---     If @Verify S_in p S_out@ holds, then for EVERY table @T@ whose rows
---     satisfy @S_in@:
+--     If @Verify S-in p S-out@ holds, then for EVERY table @T@ whose rows
+--     satisfy @S-in@:
 --       1. @evalPipeTable p T ≡ just T'@ (zero runtime errors), AND
---       2. Every row in @T'@ satisfies @S_out@.
+--       2. Every row in @T'@ satisfies @S-out@.
 module Verify.Soundness where
 
 open import Verify.Core
 open import Verify.Semantics
+open import Verify.Relational public
 
 module Proof (T : PrimTheory) where
   open PrimTheory T
@@ -155,8 +156,10 @@ module Proof (T : PrimTheory) where
     denoteTerm-frame _ _ tfLit       = refl
     denoteTerm-frame v ρ (tfUn p)    = cong (evalUn _) (denoteTerm-frame v ρ p)
     denoteTerm-frame v ρ (tfBin p q) rewrite denoteTerm-frame v ρ p | denoteTerm-frame v ρ q = refl
-    denoteTerm-frame v ρ (tfIte fc ft ff)
-      rewrite denoteForm-frame v ρ fc | denoteTerm-frame v ρ ft | denoteTerm-frame v ρ ff = refl
+    denoteTerm-frame v ρ (tfIte {c} fc ft ff)
+      rewrite denoteForm-frame v ρ fc with denoteForm ρ c
+    ... | true  = denoteTerm-frame v ρ ft
+    ... | false = denoteTerm-frame v ρ ff
 
     denoteForm-frame : ∀ {n} (v : Val) (ρ : Env) {f : BoolForm}
                      → FormFresh n f
@@ -326,87 +329,87 @@ module Proof (T : PrimTheory) where
     evalExpr-sound {m} {r} {ρ} {eCol c} ag eq _ with m c | ag c
     ... | just x | agc with eq
     ...   | refl = agc x refl
-    evalExpr-sound {eLit v} _ refl _ = refl
+    evalExpr-sound {e = eLit v} _ refl _ = refl
     evalExpr-sound {m} {r} {ρ} {eUn op e} ag eq obs with transExpr m e in eqE
     ... | just (t , os) with eq
-    ...   | refl rewrite evalExpr-sound ag eqE obs = refl
+    ...   | refl rewrite evalExpr-sound {e = e} ag eqE obs = refl
     evalExpr-sound {m} {r} {ρ} {eBin op e₁ e₂} ag eq obs
       with transExpr m e₁ in eq₁ | transExpr m e₂ in eq₂
     ... | just (t₁ , o₁) | just (t₂ , o₂) with eq
-    ...   | refl with all-++⁻ obs
-    ...     | ho₁ , rest with all-++⁻ rest
+    ...   | refl with all-++⁻ {xs = o₁} obs
+    ...     | ho₁ , rest with all-++⁻ {xs = o₂} rest
     ...       | ho₂ , (hsafe ∷ [])
-              rewrite evalExpr-sound ag eq₁ ho₁
-                    | evalExpr-sound ag eq₂ ho₂
+              rewrite evalExpr-sound {e = e₁} ag eq₁ ho₁
+                    | evalExpr-sound {e = e₂} ag eq₂ ho₂
                     | hsafe = refl
     evalExpr-sound {m} {r} {ρ} {eIte c t f} ag eq obs
       with transPred m c in eqC | transExpr m t in eqT | transExpr m f in eqF
     ... | just (fc , oc) | just (tt' , ot) | just (tf , of') with eq
-    ...   | refl with all-++⁻ obs
-    ...     | hoc , rest with all-++⁻ rest
-    ...       | hot , hof rewrite evalPred-sound ag eqC hoc with denoteForm ρ fc in eqD
-    ...         | true  = evalExpr-sound ag eqT (guard-sound eqD hot)
-    ...         | false = evalExpr-sound ag eqF (guard-sound (cong not eqD) hof)
+    ...   | refl with all-++⁻ {xs = oc} obs
+    ...     | hoc , rest with all-++⁻ {xs = mapGuard fc ot} rest
+    ...       | hot , hof rewrite evalPred-sound {p = c} ag eqC hoc with denoteForm ρ fc in eqD
+    ...         | true  = evalExpr-sound {e = t} ag eqT (guard-sound eqD hot)
+    ...         | false = evalExpr-sound {e = f} ag eqF (guard-sound (cong not eqD) hof)
 
     evalPred-sound : ∀ {m r ρ p f os}
                    → Agrees m r ρ
                    → transPred m p ≡ just (f , os)
                    → All (FormHolds ρ) os
                    → evalPred r p ≡ just (denoteForm ρ f)
-    evalPred-sound {pLit b} _ refl _ = refl
+    evalPred-sound {p = pLit b} _ refl _ = refl
     evalPred-sound {m} {r} {ρ} {pNot p} ag eq obs with transPred m p in eqP
     ... | just (f , os) with eq
-    ...   | refl rewrite evalPred-sound ag eqP obs = refl
+    ...   | refl rewrite evalPred-sound {p = p} ag eqP obs = refl
     evalPred-sound {m} {r} {ρ} {pAnd p₁ p₂} ag eq obs
       with transPred m p₁ in eq₁ | transPred m p₂ in eq₂
     ... | just (f₁ , o₁) | just (f₂ , o₂) with eq
-    ...   | refl with all-++⁻ obs
-    ...     | ho₁ , ho₂ rewrite evalPred-sound ag eq₁ ho₁ | evalPred-sound ag eq₂ ho₂ = refl
+    ...   | refl with all-++⁻ {xs = o₁} obs
+    ...     | ho₁ , ho₂ rewrite evalPred-sound {p = p₁} ag eq₁ ho₁ | evalPred-sound {p = p₂} ag eq₂ ho₂ = refl
     evalPred-sound {m} {r} {ρ} {pOr p₁ p₂} ag eq obs
       with transPred m p₁ in eq₁ | transPred m p₂ in eq₂
     ... | just (f₁ , o₁) | just (f₂ , o₂) with eq
-    ...   | refl with all-++⁻ obs
-    ...     | ho₁ , ho₂ rewrite evalPred-sound ag eq₁ ho₁ | evalPred-sound ag eq₂ ho₂ = refl
+    ...   | refl with all-++⁻ {xs = o₁} obs
+    ...     | ho₁ , ho₂ rewrite evalPred-sound {p = p₁} ag eq₁ ho₁ | evalPred-sound {p = p₂} ag eq₂ ho₂ = refl
     evalPred-sound {m} {r} {ρ} {pCmp op e₁ e₂} ag eq obs
       with transExpr m e₁ in eq₁ | transExpr m e₂ in eq₂
     ... | just (t₁ , o₁) | just (t₂ , o₂) with eq
-    ...   | refl with all-++⁻ obs
-    ...     | ho₁ , ho₂ rewrite evalExpr-sound ag eq₁ ho₁ | evalExpr-sound ag eq₂ ho₂ = refl
+    ...   | refl with all-++⁻ {xs = o₁} obs
+    ...     | ho₁ , ho₂ rewrite evalExpr-sound {e = e₁} ag eq₁ ho₁ | evalExpr-sound {e = e₂} ag eq₂ ho₂ = refl
 
   ----------------------------------------------------------------------
   -- 5. Freshness preservation lemmas
 
   mutual
     transExpr-fresh : ∀ {n m e t os} → MapFresh n m → transExpr m e ≡ just (t , os) → TermFresh n t
-    transExpr-fresh {m = m} mf {eCol c} eq with m c in eqM
+    transExpr-fresh {m = m} {e = eCol c} mf eq with m c in eqM
     ... | just x with eq
     ...   | refl = tfVar (mf c x eqM)
-    transExpr-fresh _ {eLit _} refl = tfLit
-    transExpr-fresh {m = m} mf {eUn _ e} eq with transExpr m e in eqE
+    transExpr-fresh {e = eLit _} _ refl = tfLit
+    transExpr-fresh {m = m} {e = eUn _ e} mf eq with transExpr m e in eqE
     ... | just _ with eq
-    ...   | refl = tfUn (transExpr-fresh mf eqE)
-    transExpr-fresh {m = m} mf {eBin _ e₁ e₂} eq with transExpr m e₁ in eq₁ | transExpr m e₂ in eq₂
+    ...   | refl = tfUn (transExpr-fresh {e = e} mf eqE)
+    transExpr-fresh {m = m} {e = eBin _ e₁ e₂} mf eq with transExpr m e₁ in eq₁ | transExpr m e₂ in eq₂
     ... | just _ | just _ with eq
-    ...   | refl = tfBin (transExpr-fresh mf eq₁) (transExpr-fresh mf eq₂)
-    transExpr-fresh {m = m} mf {eIte c t f} eq
+    ...   | refl = tfBin (transExpr-fresh {e = e₁} mf eq₁) (transExpr-fresh {e = e₂} mf eq₂)
+    transExpr-fresh {m = m} {e = eIte c t f} mf eq
       with transPred m c in eqC | transExpr m t in eqT | transExpr m f in eqF
     ... | just _ | just _ | just _ with eq
-    ...   | refl = tfIte (transPred-fresh mf eqC) (transExpr-fresh mf eqT) (transExpr-fresh mf eqF)
+    ...   | refl = tfIte (transPred-fresh {p = c} mf eqC) (transExpr-fresh {e = t} mf eqT) (transExpr-fresh {e = f} mf eqF)
 
     transPred-fresh : ∀ {n m p f os} → MapFresh n m → transPred m p ≡ just (f , os) → FormFresh n f
-    transPred-fresh _ {pLit _} refl = ffLit
-    transPred-fresh {m = m} mf {pNot p} eq with transPred m p in eqP
+    transPred-fresh {p = pLit _} _ refl = ffLit
+    transPred-fresh {m = m} {p = pNot p} mf eq with transPred m p in eqP
     ... | just _ with eq
-    ...   | refl = ffNot (transPred-fresh mf eqP)
-    transPred-fresh {m = m} mf {pAnd p₁ p₂} eq with transPred m p₁ in eq₁ | transPred m p₂ in eq₂
+    ...   | refl = ffNot (transPred-fresh {p = p} mf eqP)
+    transPred-fresh {m = m} {p = pAnd p₁ p₂} mf eq with transPred m p₁ in eq₁ | transPred m p₂ in eq₂
     ... | just _ | just _ with eq
-    ...   | refl = ffAnd (transPred-fresh mf eq₁) (transPred-fresh mf eq₂)
-    transPred-fresh {m = m} mf {pOr p₁ p₂} eq with transPred m p₁ in eq₁ | transPred m p₂ in eq₂
+    ...   | refl = ffAnd (transPred-fresh {p = p₁} mf eq₁) (transPred-fresh {p = p₂} mf eq₂)
+    transPred-fresh {m = m} {p = pOr p₁ p₂} mf eq with transPred m p₁ in eq₁ | transPred m p₂ in eq₂
     ... | just _ | just _ with eq
-    ...   | refl = ffOr (transPred-fresh mf eq₁) (transPred-fresh mf eq₂)
-    transPred-fresh {m = m} mf {pCmp _ e₁ e₂} eq with transExpr m e₁ in eq₁ | transExpr m e₂ in eq₂
+    ...   | refl = ffOr (transPred-fresh {p = p₁} mf eq₁) (transPred-fresh {p = p₂} mf eq₂)
+    transPred-fresh {m = m} {p = pCmp _ e₁ e₂} mf eq with transExpr m e₁ in eq₁ | transExpr m e₂ in eq₂
     ... | just _ | just _ with eq
-    ...   | refl = ffCmp (transExpr-fresh mf eq₁) (transExpr-fresh mf eq₂)
+    ...   | refl = ffCmp (transExpr-fresh {e = e₁} mf eq₁) (transExpr-fresh {e = e₂} mf eq₂)
 
   <-self-suc : ∀ (n : ℕ) → n < suc n
   <-self-suc zero    = z<s
@@ -428,25 +431,25 @@ module Proof (T : PrimTheory) where
   ... | false = deleteColMap-fresh old mf c' x eq
 
   symExec-wf : ∀ {st p st'} → StateWF st → symExec st p ≡ just st' → StateWF st'
-  symExec-wf wf {pId} refl = wf
-  symExec-wf {st} (mf , af) {pFilter p} eq with transPred (SymState.stColMap st) p in eqP
+  symExec-wf {p = pId} wf refl = wf
+  symExec-wf {st} {p = pFilter p} (mf , af) eq with transPred (SymState.stColMap st) p in eqP
   ... | just _ with eq
-  ...   | refl = mf , all-++ af (afBool (transPred-fresh mf eqP) ∷ [])
-  symExec-wf {st} (mf , af) {pDerive c e} eq with transExpr (SymState.stColMap st) e in eqE
-  ... | just _ with eq
-  ...   | refl =
-          updateColMap-fresh c mf
-        , all-++ (all-map assertFresh-step af) (afEq (<-self-suc _) (termFresh-step (transExpr-fresh mf eqE)) ∷ [])
-  symExec-wf {st} (mf , af) {pReplace c e} eq with transExpr (SymState.stColMap st) e in eqE
+  ...   | refl = mf , all-++ af (afBool (transPred-fresh {p = p} mf eqP) ∷ [])
+  symExec-wf {st} {p = pDerive c e} (mf , af) eq with transExpr (SymState.stColMap st) e in eqE
   ... | just _ with eq
   ...   | refl =
           updateColMap-fresh c mf
-        , all-++ (all-map assertFresh-step af) (afEq (<-self-suc _) (termFresh-step (transExpr-fresh mf eqE)) ∷ [])
-  symExec-wf (mf , af) {pRename old new} refl = renameColMap-fresh old new mf , af
-  symExec-wf (mf , af) {pExclude c} refl = deleteColMap-fresh c mf , af
-  symExec-wf wf {pSort} refl = wf
-  symExec-wf {st} wf {pSeq p₁ p₂} eq with symExec st p₁ in eq₁
-  ... | just st₁ = symExec-wf (symExec-wf wf eq₁) eq
+        , all-++ (all-map assertFresh-step af) (afEq (<-self-suc _) (termFresh-step (transExpr-fresh {e = e} mf eqE)) ∷ [])
+  symExec-wf {st} {p = pReplace c e} (mf , af) eq with transExpr (SymState.stColMap st) e in eqE
+  ... | just _ with eq
+  ...   | refl =
+          updateColMap-fresh c mf
+        , all-++ (all-map assertFresh-step af) (afEq (<-self-suc _) (termFresh-step (transExpr-fresh {e = e} mf eqE)) ∷ [])
+  symExec-wf {p = pRename old new} (mf , af) refl = renameColMap-fresh old new mf , af
+  symExec-wf {p = pExclude c} (mf , af) refl = deleteColMap-fresh c mf , af
+  symExec-wf {p = pSort} wf refl = wf
+  symExec-wf {st} {p = pSeq p₁ p₂} wf eq with symExec st p₁ in eq₁
+  ... | just st₁ = symExec-wf {st = st₁} {p = p₂} (symExec-wf {st = st} {p = p₁} wf eq₁) eq
 
   ----------------------------------------------------------------------
   -- 6. Pipeline Symbolic Execution Soundness (Theorem 2)
@@ -495,7 +498,7 @@ module Proof (T : PrimTheory) where
   symExec-obligs-mono {p = pExclude _} refl h = h
   symExec-obligs-mono {p = pSort} refl h = h
   symExec-obligs-mono {a} {pSeq q₁ q₂} eq h with symExec a q₁ in eq₁
-  ... | just mid = symExec-obligs-mono eq₁ (symExec-obligs-mono eq h)
+  ... | just mid = symExec-obligs-mono {a = a} {p = q₁} eq₁ (symExec-obligs-mono {a = mid} {p = q₂} eq h)
 
   -- | Core simulation theorem: every step of @symExec@ soundly over-approximates
   --   @evalPipeRow@ and guarantees absence of runtime errors when all point-in-time
@@ -507,15 +510,15 @@ module Proof (T : PrimTheory) where
                 → All (AssertHolds ρ) (SymState.stAsserts st)
                 → All ObValid (SymState.stObligs st')
                 → RowResult st' p r
-  symExec-sound {r = r} {ρ = ρ} _ refl ag ha _ =
+  symExec-sound {p = pId} {r = r} {ρ = ρ} _ refl ag ha _ =
     inj₂ (r , refl , ρ , ag , ha)
   symExec-sound {st} {pFilter p} {r = r} {ρ = ρ} _ eq ag ha obsValid
     with transPred (SymState.stColMap st) p in eqP
   ... | just (f , os) with eq
   ...   | refl =
         let hos : All (FormHolds ρ) os
-            hos = snap-eval ha (Σ.snd (all-++⁻ obsValid))
-        in helper (evalPred-sound ag eqP hos)
+            hos = snap-eval ha (Σ.snd (all-++⁻ {xs = SymState.stObligs st} obsValid))
+        in helper (evalPred-sound {p = p} ag eqP hos)
     where
       helper : evalPred r p ≡ just (denoteForm ρ f)
              → RowResult (mkSymState (SymState.stColMap st)
@@ -523,118 +526,108 @@ module Proof (T : PrimTheory) where
                                      (SymState.stObligs st ++ snapObligs (SymState.stAsserts st) os)
                                      (SymState.stFresh st))
                          (pFilter p) r
-      helper ev with evalPred r p | denoteForm ρ f in eqD
-      ... | just true  | true  = inj₂ (r , refl , ρ , ag , all-++ ha (eqD ∷ []))
-      ... | just false | false = inj₁ refl
-      ... | just true  | false with ev
-      ...   | ()
-      ... | just false | true  with ev
-      ...   | ()
-      ... | nothing    | _     with ev
-      ...   | ()
+      helper ev with denoteForm ρ f in eqD
+      ... | true  rewrite ev = inj₂ (r , refl , ρ , ag , all-++ ha (eqD ∷ []))
+      ... | false rewrite ev = inj₁ refl
   symExec-sound {st} {pDerive c e} {r = r} {ρ = ρ} (mf , af) eq ag ha obsValid
     with transExpr (SymState.stColMap st) e in eqE
   ... | just (t , os) with eq
-  ...   | refl =
-        let hos = snap-eval ha (Σ.snd (all-++⁻ obsValid))
-            ev  = evalExpr-sound ag eqE hos
-            v   = denoteTerm ρ t
+  ...   | refl rewrite evalExpr-sound {e = e} ag eqE (snap-eval ha (Σ.snd (all-++⁻ {xs = SymState.stObligs st} obsValid))) =
+        let v   = denoteTerm ρ t
             n   = SymState.stFresh st
             ρ'  = updateEnv n v ρ
-            ft  = transExpr-fresh mf eqE
+            ft  = transExpr-fresh {e = e} mf eqE
             heq : ρ' n ≡ denoteTerm ρ' t
             heq = trans (updateEnv-hit n v ρ) (sym (denoteTerm-frame v ρ ft))
         in inj₂ (updateRow c v r
-               , cong (λ { nothing → nothing ; (just x) → just (just (updateRow c x r)) }) ev
+               , refl
                , ρ' , agrees-update c v mf ag , all-++ (frameAll v ρ af ha) (heq ∷ []))
   symExec-sound {st} {pReplace c e} {r = r} {ρ = ρ} (mf , af) eq ag ha obsValid
     with transExpr (SymState.stColMap st) e in eqE
   ... | just (t , os) with eq
-  ...   | refl =
-        let hos = snap-eval ha (Σ.snd (all-++⁻ obsValid))
-            ev  = evalExpr-sound ag eqE hos
-            v   = denoteTerm ρ t
+  ...   | refl rewrite evalExpr-sound {e = e} ag eqE (snap-eval ha (Σ.snd (all-++⁻ {xs = SymState.stObligs st} obsValid))) =
+        let v   = denoteTerm ρ t
             n   = SymState.stFresh st
             ρ'  = updateEnv n v ρ
-            ft  = transExpr-fresh mf eqE
+            ft  = transExpr-fresh {e = e} mf eqE
             heq : ρ' n ≡ denoteTerm ρ' t
             heq = trans (updateEnv-hit n v ρ) (sym (denoteTerm-frame v ρ ft))
         in inj₂ (updateRow c v r
-               , cong (λ { nothing → nothing ; (just x) → just (just (updateRow c x r)) }) ev
+               , refl
                , ρ' , agrees-update c v mf ag , all-++ (frameAll v ρ af ha) (heq ∷ []))
-  symExec-sound {r = r} {ρ = ρ} _ refl ag ha _ =
-    inj₂ (renameCol _ _ r , refl , ρ , agrees-rename _ _ ag , ha)
-  symExec-sound {r = r} {ρ = ρ} _ refl ag ha _ =
-    inj₂ (deleteCol _ r , refl , ρ , agrees-delete _ ag , ha)
-  symExec-sound {r = r} {ρ = ρ} _ refl ag ha _ =
+  symExec-sound {p = pRename old new} {r = r} {ρ = ρ} _ refl ag ha _ =
+    inj₂ (renameCol old new r , refl , ρ , agrees-rename old new ag , ha)
+  symExec-sound {p = pExclude c} {r = r} {ρ = ρ} _ refl ag ha _ =
+    inj₂ (deleteCol c r , refl , ρ , agrees-delete c ag , ha)
+  symExec-sound {p = pSort} {r = r} {ρ = ρ} _ refl ag ha _ =
     inj₂ (r , refl , ρ , ag , ha)
   symExec-sound {st} {pSeq p₁ p₂} {r = r} {ρ = ρ} wf eq ag ha obsValid
     with symExec st p₁ in eq₁
-  ... | just st₁ with symExec-sound wf eq₁ ag ha (symExec-obligs-mono eq obsValid)
+  ... | just st₁ with symExec-sound {p = p₁} wf eq₁ ag ha (symExec-obligs-mono {a = st₁} {p = p₂} eq obsValid)
   ...   | inj₁ filtered rewrite filtered = inj₁ refl
   ...   | inj₂ (r₁ , ev₁ , ρ₁ , ag₁ , ha₁) rewrite ev₁ =
-          symExec-sound (symExec-wf wf eq₁) eq ag₁ ha₁ obsValid
+          symExec-sound {p = p₂} (symExec-wf {st = st} {p = p₁} wf eq₁) eq ag₁ ha₁ obsValid
 
   ----------------------------------------------------------------------
   -- 7. Main End-to-End Soundness Theorem (Theorem 3)
 
   -- | Target schema check: every required column is mapped in @st'@, and
   --   every target predicate translates cleanly and is entailed by @st'@!
-  record TargetChecked (st' : SymState) (S_out : Schema) : Set where
+  record TargetChecked (st' : SymState) (S-out : Schema) : Set where
     field
-      colsMapped  : All (λ c → Σ SsaVar (λ x → SymState.stColMap st' c ≡ just x)) (Schema.sCols S_out)
+      colsMapped  : All (λ c → Σ SsaVar (λ x → SymState.stColMap st' c ≡ just x)) (Schema.sCols S-out)
       predsProven : All (λ p → Σ BoolForm (λ f → Σ (List BoolForm) (λ os →
                           (transPred (SymState.stColMap st') p ≡ just (f , os))
                         × All (Entails (SymState.stAsserts st')) os
                         × Entails (SymState.stAsserts st') f)))
-                        (Schema.sPreds S_out)
+                        (Schema.sPreds S-out)
 
-  -- | Initial state witness for an input schema (what @freeze @S_in@ establishes).
-  record InitWitness (S_in : Schema) (st₀ : SymState) : Set where
+  -- | Initial state witness for an input schema (what @freeze @S-in@ establishes).
+  record InitWitness (S-in : Schema) (st₀ : SymState) : Set where
     field
       initWF    : StateWF st₀
-      initSound : ∀ (r : Row) → Satisfies r S_in
+      initSound : ∀ (r : Row) → Satisfies r S-in
                 → Σ Env (λ ρ → Agrees (SymState.stColMap st₀) r ρ × All (AssertHolds ρ) (SymState.stAsserts st₀))
 
-  -- | Complete fail-closed verification judgment @Verify S_in p S_out@.
-  record Verify (S_in : Schema) (p : Pipeline) (S_out : Schema) : Set where
+  -- | Complete fail-closed verification judgment @Verify S-in p S-out@.
+  record Verify (S-in : Schema) (p : Pipeline) (S-out : Schema) : Set where
     field
       st₀     : SymState
-      initW   : InitWitness S_in st₀
+      initW   : InitWitness S-in st₀
       st'     : SymState
       execOk  : symExec st₀ p ≡ just st'
       sideOk  : All ObValid (SymState.stObligs st')
-      outOk   : TargetChecked st' S_out
+      outOk   : TargetChecked st' S-out
 
-  -- | Helper: if row @r'@ agrees with @ρ'@ satisfying @st'@ and @TargetChecked st' S_out@,
-  --   then @Satisfies r' S_out@.
-  target-sound : ∀ {st' S_out r' ρ'}
+  -- | Helper: if row @r'@ agrees with @ρ'@ satisfying @st'@ and @TargetChecked st' S-out@,
+  --   then @Satisfies r' S-out@.
+  target-sound : ∀ {st' S-out r' ρ'}
                → Agrees (SymState.stColMap st') r' ρ'
                → All (AssertHolds ρ') (SymState.stAsserts st')
-               → TargetChecked st' S_out
-               → Satisfies r' S_out
+               → TargetChecked st' S-out
+               → Satisfies r' S-out
   target-sound {r' = r'} {ρ' = ρ'} ag ha tc =
       all-map (λ { (x , eqM) → ρ' x , ag _ x eqM }) (TargetChecked.colsMapped tc)
-    , all-map (λ { (f , os , eqP , entOs , entF) →
-                   trans (evalPred-sound ag eqP (all-map (λ e → e ρ' ha) entOs))
+    , all-map (λ {p} → λ { (f , os , eqP , entOs , entF) →
+                   trans (evalPred-sound {p = p} ag eqP (all-map (λ e → e ρ' ha) entOs))
                          (cong just (entF ρ' ha)) })
               (TargetChecked.predsProven tc)
 
   -- | MAIN THEOREM: Soundness of @dataframe-verify@.
   --
-  --   If @Verify S_in p S_out@ holds, then for EVERY table @T@ whose rows
-  --   satisfy @S_in@, executing @p@ on @T@ succeeds without any runtime error
-  --   (@evalPipeTable p T ≡ just T'@) AND every output row satisfies @S_out@!
-  verifier-soundness : ∀ {S_in p S_out}
-                     → Verify S_in p S_out
+  --   If @Verify S-in p S-out@ holds, then for EVERY table @T@ whose rows
+  --   satisfy @S-in@, executing @p@ on @T@ succeeds without any runtime error
+  --   (@evalPipeTable p T ≡ just T'@) AND every output row satisfies @S-out@!
+  verifier-soundness : ∀ {S-in p S-out}
+                     → Verify S-in p S-out
                      → ∀ (tbl : Table)
-                     → All (λ r → Satisfies r S_in) tbl
-                     → Σ Table (λ tbl' → (evalPipeTable p tbl ≡ just tbl') × All (λ r' → Satisfies r' S_out) tbl')
+                     → All (λ r → Satisfies r S-in) tbl
+                     → Σ Table (λ tbl' → (evalPipeTable p tbl ≡ just tbl') × All (λ r' → Satisfies r' S-out) tbl')
   verifier-soundness _ [] [] = [] , refl , []
-  verifier-soundness v (r ∷ rs) (satR ∷ satRs)
+  verifier-soundness {p = p} v (r ∷ rs) (satR ∷ satRs)
     with InitWitness.initSound (Verify.initW v) r satR
   ... | ρ , ag , ha
-    with symExec-sound (InitWitness.initWF (Verify.initW v)) (Verify.execOk v) ag ha (Verify.sideOk v)
+    with symExec-sound {p = p} (InitWitness.initWF (Verify.initW v)) (Verify.execOk v) ag ha (Verify.sideOk v)
        | verifier-soundness v rs satRs
   ...   | inj₁ filt | (rs' , eqTail , satTail)
           rewrite filt | eqTail = rs' , refl , satTail

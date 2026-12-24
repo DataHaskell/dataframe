@@ -31,8 +31,10 @@ import System.FilePath ((</>))
 
 import qualified DataFrame.IO.Parquet as UParquet
 import qualified DataFrame.Internal.DataFrame as D
+import qualified DataFrame.Typed.Core as TCore
 import qualified DataFrame.Typed.IO.Parquet as TParquet
 import DataFrame.Typed.Operations (nColumns, nRows)
+import qualified DataFrame.Typed.Operations as TOps
 import DataFrame.Typed.Schema (KnownSchema)
 import DataFrame.Typed.Types (TypedDataFrame)
 
@@ -50,6 +52,7 @@ data Codec a = Codec
     , codecSchema :: ![(Text, Text)]
     , codecSchemaHash :: !Text
     , codecDimensions :: a -> (Maybe Int, Maybe Int)
+    , codecPreview :: a -> Maybe Text
     }
 
 -- | Parquet codec for a schema-typed 'TypedDataFrame'. Automatically embeds the
@@ -62,6 +65,7 @@ parquetCodec =
         , codecSchema = schemaColumnPairs @cols
         , codecSchemaHash = schemaFingerprint @cols
         , codecDimensions = \df -> (Just (nRows df), Just (nColumns df))
+        , codecPreview = Just . TCore.toMarkdown . TOps.take 10
         }
 
 -- | Parquet codec for an untyped 'D.DataFrame'.
@@ -76,6 +80,7 @@ untypedParquetCodec =
         , codecDimensions = \df ->
             let (r, c) = D.dataframeDimensions df
              in (Just r, Just c)
+        , codecPreview = Just . D.toMarkdown
         }
 
 -- | Non-persistent codec for assets that only live in memory (e.g.
@@ -88,6 +93,7 @@ inMemoryOnlyCodec tag =
         , codecSchema = []
         , codecSchemaHash = tag
         , codecDimensions = const (Nothing, Nothing)
+        , codecPreview = const Nothing
         }
 
 -- | Pluggable Content-Addressed Storage backend.

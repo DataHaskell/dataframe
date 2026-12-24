@@ -160,6 +160,7 @@ data MaterializationMeta = MaterializationMeta
     , matCacheHit :: !Bool
     , matCacheKey :: !Text
     , matDurationMs :: !Double
+    , matPreview :: !(Maybe Text)
     , matExtra :: !(M.Map Text Text)
     }
     deriving (Eq, Show)

@@ -11,4 +11,7 @@ packages:
     dataframe-parsing
     dataframe-operations
     dataframe-csv
+    dataframe-parquet
+    dataframe-viz
+    dataframe-lazy
     dataframe-verify

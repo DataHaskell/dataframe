@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 -- | Observers for console logging and Dagster Pipes integration.
 module DataFrame.Flow.Observer (
@@ -6,15 +7,24 @@ module DataFrame.Flow.Observer (
     silentObserver,
     consoleObserver,
     combineObservers,
+    filterObserverAssets,
 
     -- * Dagster Pipes protocol
     dagsterPipesObserver,
     readDagsterPartition,
 ) where
 
+import qualified Codec.Compression.Zlib as Zlib
+import Control.Exception (SomeException, try)
+import Control.Monad (when)
+import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit, ord)
 import qualified Data.Map.Strict as M
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import System.Environment (lookupEnv)
 import System.IO (IOMode (AppendMode), hFlush, stdout, withFile)
@@ -42,6 +52,7 @@ data Observer = Observer
     , obsOnMaterialized :: MaterializationMeta -> IO ()
     , obsOnCheck :: AssetKey -> CheckResult -> IO ()
     , obsOnError :: FlowError -> IO ()
+    , obsOnClose :: IO ()
     }
 
 -- | No-op observer.
@@ -53,6 +64,7 @@ silentObserver =
         , obsOnMaterialized = \_ -> pure ()
         , obsOnCheck = \_ _ -> pure ()
         , obsOnError = \_ -> pure ()
+        , obsOnClose = pure ()
         }
 
 -- | Human-readable stdout observer.
@@ -85,6 +97,7 @@ consoleObserver =
                     (tag <> renderAssetKey k <> " :: " <> checkName r <> " — " <> checkMessage r)
         , obsOnError = \err ->
             putLine ("[error] " <> renderFlowError err)
+        , obsOnClose = pure ()
         }
   where
     putLine t = TIO.putStrLn t >> hFlush stdout
@@ -101,6 +114,16 @@ combineObservers a b =
         , obsOnMaterialized = \m -> obsOnMaterialized a m >> obsOnMaterialized b m
         , obsOnCheck = \k r -> obsOnCheck a k r >> obsOnCheck b k r
         , obsOnError = \e -> obsOnError a e >> obsOnError b e
+        , obsOnClose = obsOnClose a >> obsOnClose b
+        }
+
+-- | Restrict an 'Observer' so materialization and check events are only
+filterObserverAssets :: [AssetKey] -> Observer -> Observer
+filterObserverAssets allowed obs =
+    obs
+        { obsOnCacheHit = \m -> when (matKey m `elem` allowed) $ obsOnCacheHit obs m
+        , obsOnMaterialized = \m -> when (matKey m `elem` allowed) $ obsOnMaterialized obs m
+        , obsOnCheck = \k r -> when (k `elem` allowed) $ obsOnCheck obs k r
         }
 
 -- | Read partition key from @DAGSTER_PIPES_PARTITION_KEY@ (or
@@ -115,13 +138,14 @@ readDagsterPartition = do
                 Just s | not (null s) -> Just (PartitionKey (T.pack s))
                 _ -> Nothing
 
--- | Dagster Pipes observer. When @DAGSTER_PIPES_MESSAGES_PATH@ (or a file
+-- | Dagster Pipes observer. Supports both direct
 dagsterPipesObserver :: IO Observer
 dagsterPipesObserver = do
     mPath <- resolvePipesMessagePath
     case mPath of
         Nothing -> pure silentObserver
-        Just msgPath ->
+        Just msgPath -> do
+            emit msgPath "opened" [("extras", jsonObject [])]
             pure
                 Observer
                     { obsOnStart = \k p ->
@@ -161,6 +185,8 @@ dagsterPipesObserver = do
                             [ ("level", jsonString "ERROR")
                             , ("message", jsonString (renderFlowError err))
                             ]
+                    , obsOnClose =
+                        emit msgPath "closed" []
                     }
   where
     emit :: FilePath -> Text -> [(Text, Text)] -> IO ()
@@ -183,6 +209,7 @@ dagsterPipesObserver = do
                 ]
                     ++ maybe [] (\r -> [("row_count", typedMeta "int" (jsonInt r))]) (matRows m)
                     ++ maybe [] (\c -> [("column_count", typedMeta "int" (jsonInt c))]) (matCols m)
+                    ++ maybe [] (\md -> [("preview", typedMeta "md" (jsonString md))]) (matPreview m)
                     ++ [(k, typedMeta "text" (jsonString v)) | (k, v) <- M.toList (matExtra m)]
          in emit
                 path
@@ -204,9 +231,23 @@ resolvePipesMessagePath = do
         Just p | not (null p) -> pure (Just p)
         _ -> do
             raw <- lookupEnv "DAGSTER_PIPES_MESSAGES"
-            pure (raw >>= extractPathFromJson . T.pack)
+            case raw of
+                Nothing -> pure Nothing
+                Just s ->
+                    case extractPathFromJson (T.pack s) of
+                        Just p -> pure (Just p)
+                        Nothing -> decodeZlibB64Path s
   where
-    -- Minimal extraction of {"path":"..."} from Dagster's
+    decodeZlibB64Path :: String -> IO (Maybe FilePath)
+    decodeZlibB64Path s = do
+        res <- try $ do
+            let rawBytes = base64Decode s
+                inflated = BL.toStrict (Zlib.decompress (BL.fromStrict rawBytes))
+            pure (extractPathFromJson (TE.decodeUtf8 inflated))
+        case res of
+            Left (_ :: SomeException) -> pure Nothing
+            Right mp -> pure mp
+
     extractPathFromJson :: Text -> Maybe FilePath
     extractPathFromJson t =
         case T.breakOn "\"path\"" t of
@@ -217,3 +258,39 @@ resolvePipesMessagePath = do
                      in case T.uncons afterColon of
                             Just ('"', body) -> Just (T.unpack (T.takeWhile (/= '"') body))
                             _ -> Nothing
+
+-- | Minimal RFC 4648 base64 decoder (zero external dependencies).
+base64Decode :: String -> BS.ByteString
+base64Decode = BS.pack . go . filter (`notElem` ("\r\n \t" :: String))
+  where
+    go [] = []
+    go [a, b, '=', '='] =
+        let x = val a
+            y = val b
+         in [fromIntegral ((x `shiftL` 2) .|. (y `shiftR` 4))]
+    go [a, b, c, '='] =
+        let x = val a
+            y = val b
+            z = val c
+         in [ fromIntegral ((x `shiftL` 2) .|. (y `shiftR` 4))
+            , fromIntegral (((y .&. 0x0f) `shiftL` 4) .|. (z `shiftR` 2))
+            ]
+    go (a : b : c : d : rest) =
+        let x = val a
+            y = val b
+            z = val c
+            w = val d
+         in fromIntegral ((x `shiftL` 2) .|. (y `shiftR` 4))
+                : fromIntegral (((y .&. 0x0f) `shiftL` 4) .|. (z `shiftR` 2))
+                : fromIntegral (((z .&. 0x03) `shiftL` 6) .|. w)
+                : go rest
+    go _ = []
+
+    val :: Char -> Int
+    val c
+        | isAsciiUpper c = ord c - ord 'A'
+        | isAsciiLower c = ord c - ord 'a' + 26
+        | isDigit c = ord c - ord '0' + 52
+        | c == '+' = 62
+        | c == '/' = 63
+        | otherwise = 0

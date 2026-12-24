@@ -13,6 +13,10 @@ dependencies, zero postulates, zero holes) of the SSA symbolic verifier in
   `pDerive`, `pReplace`, `pRename`, `pExclude`, `pSort`, `pOpaque`, `pUnknown`,
   `pSeq`). Partial operations (`binSafe`: division-by-zero, fixed-width integer
   overflow) return `nothing` on runtime failure.
+- [Verify/Relational.agda](Verify/Relational.agda) — table-level & relational
+  soundness proofs (`derive-injective-unique` for 2-row self-composition,
+  `append-disjoint-unique`, `leftJoin-no-fanout`, `leftJoin-preserves-unique`,
+  `leftJoin-compound-unique`, `groupKeys-unique`, and `groupAgg-envelope-sound`).
 - [Verify/Soundness.agda](Verify/Soundness.agda) — formal SSA symbolic executor
   (`symExec`) and machine-checkable proofs of:
   1. `evalExpr-sound` / `evalPred-sound` — expression translation soundness

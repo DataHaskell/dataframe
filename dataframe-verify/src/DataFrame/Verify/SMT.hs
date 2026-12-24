@@ -13,6 +13,8 @@ module DataFrame.Verify.SMT (
     renderIntLit,
     renderRational,
     renderFloatLit,
+    flooredDivSmt,
+    flooredModSmt,
     escapeStr,
     parseModel,
     formatModelVal,
@@ -23,6 +25,8 @@ import Data.List (dropWhileEnd, isPrefixOf, nub)
 import Data.Ratio (denominator, numerator)
 import System.Exit (ExitCode (..))
 import System.Process (readProcessWithExitCode)
+
+import DataFrame.Verify.Regex (smtEscapeStr)
 
 data SmtSort
     = -- | @Nothing@ for 'Integer', @Just (lo, hi)@ for fixed-width ints.
@@ -181,8 +185,48 @@ renderRational r
         | otherwise =
             "(/ " ++ show (numerator q) ++ ".0 " ++ show (denominator q) ++ ".0)"
 
+-- | Haskell floored integer division (@Prelude.div@) in SMT-LIB2.
+flooredDivSmt :: String -> String -> String
+flooredDivSmt a b =
+    "(ite (or (> "
+        ++ b
+        ++ " 0) (= (mod "
+        ++ a
+        ++ " "
+        ++ b
+        ++ ") 0)) (div "
+        ++ a
+        ++ " "
+        ++ b
+        ++ ") (- (div "
+        ++ a
+        ++ " "
+        ++ b
+        ++ ") 1))"
+
+-- | Haskell floored integer modulus (@Prelude.mod@) in SMT-LIB2.
+flooredModSmt :: String -> String -> String
+flooredModSmt a b =
+    "(ite (or (> "
+        ++ b
+        ++ " 0) (= (mod "
+        ++ a
+        ++ " "
+        ++ b
+        ++ ") 0)) (mod "
+        ++ a
+        ++ " "
+        ++ b
+        ++ ") (+ (mod "
+        ++ a
+        ++ " "
+        ++ b
+        ++ ") "
+        ++ b
+        ++ "))"
+
 escapeStr :: String -> String
-escapeStr = concatMap (\c -> if c == '"' then "\"\"" else [c])
+escapeStr = smtEscapeStr
 
 -- Z3 (get-model) parser
 

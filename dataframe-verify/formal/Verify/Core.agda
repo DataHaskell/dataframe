@@ -58,6 +58,8 @@ infixr 5 _++_
 data _≡_ {A : Set} (x : A) : A → Set where
   refl : x ≡ x
 
+{-# BUILTIN EQUALITY _≡_ #-}
+
 infix 4 _≡_
 
 sym : ∀ {A : Set} {x y : A} → x ≡ y → y ≡ x
@@ -162,4 +164,84 @@ all-map : ∀ {A : Set} {P Q : A → Set} {xs : List A}
         → (∀ {x} → P x → Q x) → All P xs → All Q xs
 all-map _ []       = []
 all-map f (p ∷ ps) = f p ∷ all-map f ps
+
+-- | List operations and arithmetic for relational & table-level proofs.
+length : ∀ {A : Set} → List A → ℕ
+length []       = zero
+length (_ ∷ xs) = suc (length xs)
+
+mapList : ∀ {A B : Set} → (A → B) → List A → List B
+mapList _ []       = []
+mapList f (x ∷ xs) = f x ∷ mapList f xs
+
+filterList : ∀ {A : Set} → (A → Bool) → List A → List A
+filterList _ []       = []
+filterList p (x ∷ xs) with p x
+... | true  = x ∷ filterList p xs
+... | false = filterList p xs
+
+_+_ : ℕ → ℕ → ℕ
+zero  + n = n
+suc m + n = suc (m + n)
+
+infixl 6 _+_
+
+_*_ : ℕ → ℕ → ℕ
+zero  * _ = zero
+suc m * n = n + (m * n)
+
+infixl 7 _*_
+
+data _≤_ : ℕ → ℕ → Set where
+  z≤n : ∀ {n} → zero ≤ n
+  s≤s : ∀ {m n} → m ≤ n → suc m ≤ suc n
+
+infix 4 _≤_
+
+≤-refl : ∀ (n : ℕ) → n ≤ n
+≤-refl zero    = z≤n
+≤-refl (suc n) = s≤s (≤-refl n)
+
+≤-trans : ∀ {a b c} → a ≤ b → b ≤ c → a ≤ c
+≤-trans z≤n     _       = z≤n
+≤-trans (s≤s p) (s≤s q) = s≤s (≤-trans p q)
+
++-mono-≤ : ∀ {a b c d} → a ≤ b → c ≤ d → (a + c) ≤ (b + d)
++-mono-≤ {b = b} z≤n     q = ≤-trans q (+-mono-r b)
+  where
+    +-mono-r : ∀ (k : ℕ) {x : ℕ} → x ≤ (k + x)
+    +-mono-r zero    {x} = ≤-refl x
+    +-mono-r (suc k) {x} = ≤-trans (+-mono-r k) (≤-step (≤-refl _))
+      where
+        ≤-step : ∀ {m n} → m ≤ n → m ≤ suc n
+        ≤-step z≤n     = z≤n
+        ≤-step (s≤s r) = s≤s (≤-step r)
++-mono-≤ (s≤s p) q = s≤s (+-mono-≤ p q)
+
+length-++ : ∀ {A : Set} (xs ys : List A) → length (xs ++ ys) ≡ length xs + length ys
+length-++ []       _  = refl
+length-++ (_ ∷ xs) ys = cong suc (length-++ xs ys)
+
+length-map : ∀ {A B : Set} (f : A → B) (xs : List A) → length (mapList f xs) ≡ length xs
+length-map _ []       = refl
+length-map f (_ ∷ xs) = cong suc (length-map f xs)
+
+all-mapList : ∀ {A B : Set} {P : B → Set} (f : A → B) {xs : List A}
+            → All (λ x → P (f x)) xs → All P (mapList f xs)
+all-mapList _ []       = []
+all-mapList f (p ∷ ps) = p ∷ all-mapList f ps
+
+all-filter : ∀ {A : Set} {P : A → Set} (f : A → Bool) {xs : List A}
+           → All P xs → All P (filterList f xs)
+all-filter _ [] = []
+all-filter f (_∷_ {x} p ps) with f x
+... | true  = p ∷ all-filter f ps
+... | false = all-filter f ps
+
+all-filter-pred : ∀ {A : Set} (f : A → Bool) (xs : List A)
+                → All (λ x → f x ≡ true) (filterList f xs)
+all-filter-pred _ [] = []
+all-filter-pred f (x ∷ xs) with f x in eq
+... | true  = eq ∷ all-filter-pred f xs
+... | false = all-filter-pred f xs
 

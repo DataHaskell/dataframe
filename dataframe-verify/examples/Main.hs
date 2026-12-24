@@ -11,12 +11,19 @@
 module Main (main) where
 
 import Data.Function ((&))
+import qualified Data.Text as Txt
 import qualified Data.Text.IO as TIO
+import qualified Data.Vector as V
+import qualified Data.Vector.Unboxed as VU
 
 import DataFrame.IO.CSV (readCsv)
+import DataFrame.Internal.Column (Column (..))
+import qualified DataFrame.Internal.DataFrame as D
+import qualified DataFrame.Typed.Aggregate as TA
 import DataFrame.Typed.Expr ((.&&.), (.<=.), (.>.), (.>=.))
 import qualified DataFrame.Typed.Expr as T
 import qualified DataFrame.Typed.Expr.Extra as TE
+import qualified DataFrame.Typed.Join as TJ
 import qualified DataFrame.Typed.Operations as T
 import DataFrame.Typed.Types (TypedDataFrame)
 import DataFrame.Verify
@@ -167,6 +174,60 @@ underwritePrime df =
         & T.derive @"dti_ratio" ((T.col @"monthly_debt" * 12.0) / T.col @"annual_income")
         & T.derive @"lti_ratio" (T.col @"loan_amount" / T.col @"annual_income")
 
+-- * Example 4: E-Commerce Order & Regional Revenue Reconciliation
+
+[schema|
+MerchantDim where
+  merchant_id : Text   where merchant_id =~ "^M-[0-9]{4}$"
+  region      : Text   where region in ["US", "EU", "APAC"]
+  fee_rate    : Double where fee_rate between (0.01, 0.15)
+
+  table
+    countAll >= 1
+    unique [merchant_id]
+|]
+
+[schema|
+OrderFact where
+  order_id    : Int    where order_id >= 1
+  merchant_id : Text   where merchant_id =~ "^M-[0-9]{4}$"
+  sku         : Text   where sku like "SKU-%"
+  gross_amt   : Double where gross_amt between (10.0, 5000.0)
+
+  table
+    countAll >= 1
+    unique [order_id]
+|]
+
+[schema|
+RegionalSummary where
+  region       : Text   where region in ["US", "EU", "APAC"]
+  order_count  : Int    where order_count >= 1
+  avg_gross    : Double where avg_gross between (10.0, 5000.0)
+  total_gross  : Double where total_gross >= 10.0
+
+  table
+    countAll >= 1
+    unique [region]
+|]
+
+reconcileRegionalRevenue ::
+    TypedDataFrame OrderFact ->
+    TypedDataFrame MerchantDim ->
+    TypedDataFrame RegionalSummary
+reconcileRegionalRevenue orders merchants =
+    let enriched =
+            TJ.leftJoin @'["merchant_id"] orders merchants
+                & sameRowCount orders
+                & T.impute @"region" ("US" :: Txt.Text)
+     in enriched
+            & TA.groupBy @'["region"]
+            & TA.aggregate
+                ( TA.as @"total_gross" (T.sum (T.col @"gross_amt"))
+                    . TA.as @"avg_gross" (T.mean (T.col @"gross_amt"))
+                    . TA.as @"order_count" T.countAll
+                )
+
 -- * Runner
 
 main :: IO ()
@@ -194,3 +255,34 @@ main = do
     case freeze @LoanApplications rawLoan of
         Left err -> TIO.putStrLn (renderVerifyError err)
         Right df -> print (underwritePrime df)
+
+    putStrLn "\n=== 4. E-Commerce Order & Regional Revenue Reconciliation ==="
+    let rawMerchants =
+            D.fromColumns
+                [
+                    ( "merchant_id"
+                    , BoxedColumn Nothing (V.fromList ["M-1001", "M-1002" :: Txt.Text])
+                    )
+                , ("region", BoxedColumn Nothing (V.fromList ["US", "EU" :: Txt.Text]))
+                , ("fee_rate", UnboxedColumn Nothing (VU.fromList [0.05, 0.08 :: Double]))
+                ]
+        rawOrders =
+            D.fromColumns
+                [ ("order_id", UnboxedColumn Nothing (VU.fromList [101, 102, 103 :: Int]))
+                ,
+                    ( "merchant_id"
+                    , BoxedColumn Nothing (V.fromList ["M-1001", "M-1002", "M-1001" :: Txt.Text])
+                    )
+                ,
+                    ( "sku"
+                    , BoxedColumn Nothing (V.fromList ["SKU-A1", "SKU-B2", "SKU-C3" :: Txt.Text])
+                    )
+                ,
+                    ( "gross_amt"
+                    , UnboxedColumn Nothing (VU.fromList [120.0, 250.0, 80.0 :: Double])
+                    )
+                ]
+    case (freeze @OrderFact rawOrders, freeze @MerchantDim rawMerchants) of
+        (Right oDf, Right mDf) -> print (reconcileRegionalRevenue oDf mDf)
+        (Left err, _) -> TIO.putStrLn (renderVerifyError err)
+        (_, Left err) -> TIO.putStrLn (renderVerifyError err)
