@@ -330,7 +330,8 @@ extDecompress codecCode srcPtr srcLen dstPtr dstCap =
         codec <- case codecFromCode codecCode of
             Just c -> pure c
             Nothing -> error ("Unsupported external codec: " <> show codecCode)
-        srcBs <- BS.packCStringLen (castPtr srcPtr, fromIntegral srcLen)
+        -- Safe: srcPtr points into the pinned file buffer held live by C.
+        srcBs <- BSU.unsafePackCStringLen (castPtr srcPtr, fromIntegral srcLen)
         outBs <- decompressData (fromIntegral dstCap) codec srcBs
         let outLen = BS.length outBs
         if toInteger outLen > toInteger dstCap
