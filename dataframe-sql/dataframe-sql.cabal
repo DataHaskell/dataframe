@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-sql
-version:            0.2.0.0
+version:            0.1.0.0
 synopsis:           Ergonomic SQL quasiquoter and DuckDB backend for dataframe.
 
 description:
