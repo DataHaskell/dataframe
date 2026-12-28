@@ -1,14 +1,12 @@
 # Revision history for dataframe-learn
 
-## 2.9.0.0
+## 2.8.0.0
 * Update decision tree `ColumnKind` and `Cart` column accessors for the
   two-layer `Column` (`LogicalType` / `PhysicalArray` / `ValidityMask`)
   representation, fixing `AllNull` handling and eliminating bottom thunks in
   boxed vectors.
-* Update dependency bounds for `dataframe-core` 2.10 and
-  `dataframe-operations` 2.10.
-
-## 2.8.0.0
+* Update dependency bounds for `dataframe-core` 2.9 and
+  `dataframe-operations` 2.9.
 * Drop `dataframe-expr-serializer` dependency (now provided by
   `dataframe-operations` 2.9).
 * Update dependency bounds for `dataframe-core` 2.9, `dataframe-operations`

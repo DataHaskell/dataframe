@@ -1,13 +1,11 @@
 # Revision history for dataframe-arrow-bridge
 
-## 1.4.0.0
+## 1.3.0.0
 * Update Arrow import/export and batch concatenation for the two-layer
   `Column` (`LogicalType` / `PhysicalArray` / `ValidityMask`) representation
-  in `dataframe-core` 2.10.
-* Update dependency bounds for `dataframe-core` 2.10 and
-  `dataframe-operations` 2.10.
-
-## 1.3.0.0
+  in `dataframe-core` 2.9.
+* Update dependency bounds for `dataframe-core` 2.9 and
+  `dataframe-operations` 2.9.
 * Re-export `DataFrame.IR.ExprJson` from `dataframe-operations` 2.9
   following the consolidation of `dataframe-expr-serializer`.
 * Update dependency bounds for `dataframe-core` 2.9 and `dataframe-operations`

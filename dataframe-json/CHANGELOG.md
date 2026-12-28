@@ -1,12 +1,10 @@
 # Revision history for dataframe-json
 
-## 1.4.0.0
-* Update JSON reader/writer for the two-layer `Column` representation in
-  `dataframe-core` 2.10.
-* Update dependency bounds for `dataframe-core` 2.10 and `dataframe-parsing`
-  2.5.
-
 ## 1.3.0.0
+* Update JSON reader/writer for the two-layer `Column` representation in
+  `dataframe-core` 2.9.
+* Update dependency bounds for `dataframe-core` 2.9 and `dataframe-parsing`
+  2.4.
 * Support reading line-delimited JSON (JSONL / NDJSON) files in
   `DataFrame.IO.JSON`.
 * Render nested JSON objects and arrays as valid RFC 8259 JSON (instead of

@@ -1,11 +1,9 @@
 # Revision history for dataframe-viz
 
-## 1.8.0.0
-* Update chart/table rendering for the two-layer `Column` representation in
-  `dataframe-core` 2.10.
-* Update dependency bounds for `dataframe-core` 2.10.
-
 ## 1.7.0.0
+* Update chart/table rendering for the two-layer `Column` representation in
+  `dataframe-core` 2.9.
+* Update dependency bounds for `dataframe-core` 2.9.
 * Update dependency bounds for `dataframe-core` 2.9.
 
 ## 1.6.0.0

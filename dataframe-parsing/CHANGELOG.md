@@ -1,9 +1,7 @@
 # Revision history for dataframe-parsing
 
-## 2.5.0.0
-* Update dependency bounds for `dataframe-core` 2.10.
-
 ## 2.4.0.0
+* Update dependency bounds for `dataframe-core` 2.9.
 * Update dependency bounds for `dataframe-core` 2.9.
 
 ## 2.3.0.0

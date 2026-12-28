@@ -1,9 +1,9 @@
 # Revision history for dataframe
 
-## 3.12.0.0
+## 3.11.0.0
 
 ### Architecture & breaking changes
-* Two-layer column redesign (`dataframe-core` 2.10): split `Column` into an
+* Two-layer column redesign (`dataframe-core` 2.9): split `Column` into an
   open Haskell type witness (`LogicalType a` + `Columnable` with cycle-safe
   `Generic` unboxing for flat records/enums and flattened `LEncoded` codecs)
   over a closed, `TypeRep`-free 8-constructor `PhysicalArray` (`Primitive`,
@@ -14,8 +14,8 @@
   `NullSlot` sentinel, making `forcePhysical` / `forceColumn` unconditionally
   safe, and removed legacy `MutableColumn`, `Column.Bitmap`, `Column.Types`,
   and `Data.PackedText` shadow modules.
-* Pure logical `GroupedDataFrame` (`dataframe-core` 2.10,
-  `dataframe-operations` 2.10): `groupBy` now validates keys in `O(k)`
+* Pure logical `GroupedDataFrame` (`dataframe-core` 2.9,
+  `dataframe-operations` 2.9): `groupBy` now validates keys in `O(k)`
   without eagerly materializing row-group partitions, deferring physical
   execution to `aggregate` and window operators.
 * Removed `derivingExpressions`, `showDerivedExpressions`, and
@@ -35,19 +35,16 @@
   `distinct`, `union`, `intersect`, and `difference` (no longer routing
   through `groupBy`).
 * Join L3 working-set gathering and fused dictionary pre-probing in
-  `dataframe-operations` 2.10, cutting 10M-row `db-benchmark` GroupBy wall
+  `dataframe-operations` 2.9, cutting 10M-row `db-benchmark` GroupBy wall
   time by ~30% (-27.8% heap allocated) and Join Run 1 time by ~16.5%.
 
 ### Ecosystem updates
-* Updated all satellite packages for `dataframe-core` 2.10 and
-  `dataframe-operations` 2.10: `dataframe-arrow-bridge` 1.4, `dataframe-arrow`
-  1.2, `dataframe-csv` 2.5, `dataframe-csv-th` 1.6, `dataframe-json` 1.4,
-  `dataframe-lazy` 2.8, `dataframe-learn` 2.9, `dataframe-parquet` 1.8,
-  `dataframe-parquet-th` 1.6, `dataframe-parsing` 2.5, `dataframe-sql` 0.2,
-  `dataframe-th` 2.5, and `dataframe-viz` 1.8.
-
-## 3.11.0.0
-
+* Updated all satellite packages for `dataframe-core` 2.9 and
+  `dataframe-operations` 2.9: `dataframe-arrow-bridge` 1.3, `dataframe-arrow`
+  1.1, `dataframe-csv` 2.4, `dataframe-csv-th` 1.5, `dataframe-json` 1.3,
+  `dataframe-lazy` 2.7, `dataframe-learn` 2.8, `dataframe-parquet` 1.7,
+  `dataframe-parquet-th` 1.5, `dataframe-parsing` 2.4, `dataframe-sql` 0.1,
+  `dataframe-th` 2.4, and `dataframe-viz` 1.7.
 ### Breaking changes & package consolidation
 * Consolidated `dataframe-fastcsv` into `dataframe-csv` 2.4: the
   SIMD-accelerated (AVX2 / ARM NEON with pure Haskell fallback),
