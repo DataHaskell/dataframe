@@ -19,3 +19,5 @@ packages:
     dataframe-arrow-bridge
     dataframe-arrow
     dataframe-sql
+    dataframe-verify
+    dataframe-flow

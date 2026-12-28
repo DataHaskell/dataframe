@@ -1,0 +1,102 @@
+cabal-version:      3.4
+name:               dataframe-verify
+version:            0.1.0.0
+synopsis:           Compile-time refinement verification for TypedDataFrame via GHC plugin + Z3.
+description:
+    Prototype GHC Core plugin and @[schema| ... |]@ quasiquoter for
+    'TypedDataFrame'. Schemas declare per-column and cross-column invariants
+    once: 'freeze' checks them at ingestion time, and the GHC plugin
+    symbolically executes 'TypedDataFrame' pipelines ('filter', 'derive',
+    'replaceColumn', 'ifThenElse', 'select', 'exclude', etc.) and discharges
+    the proof obligations with Z3—preserving unboxed storage and full query
+    planning.
+license:            MIT
+author:             Michael Chavinda
+maintainer:         mschavinda@gmail.com
+category:           Data
+build-type:         Simple
+extra-doc-files:    README.md
+                    formal/README.md
+extra-source-files: data/*.csv
+                    formal/Verify/*.agda
+
+flag broken
+    description: Build the negative example (deliberate bugs that Z3 must reject).
+    default:     False
+    manual:      True
+
+common shared
+    default-language: Haskell2010
+    ghc-options:      -Wall
+
+library
+    import:          shared
+    hs-source-dirs:  src
+    exposed-modules: DataFrame.Verify
+                     DataFrame.Verify.Constraint
+                     DataFrame.Verify.Expr
+                     DataFrame.Verify.Lazy
+                     DataFrame.Verify.Regex
+                     DataFrame.Verify.Schema
+                     DataFrame.Verify.SMT
+                     DataFrame.Verify.Plugin
+    build-depends:   base >= 4.17 && < 5,
+                     bytestring >= 0.11 && < 0.14,
+                     containers >= 0.6 && < 0.10,
+                     dataframe-core >= 2.9 && < 2.10,
+                     dataframe-lazy >= 2.7 && < 2.8,
+                     dataframe-operations >= 2.9 && < 2.10,
+                     dataframe-parsing >= 2.4 && < 2.5,
+                     ghc >= 9.6 && < 9.15,
+                     process >= 1.6 && < 1.7,
+                     template-haskell >= 2.19 && < 2.24,
+                     text >= 2.0 && < 3,
+                     time >= 1.11 && < 1.16,
+                     vector >= 0.13 && < 0.15
+
+executable verify-examples
+    import:          shared
+    hs-source-dirs:  examples
+    main-is:         Main.hs
+    ghc-options:     -fplugin=DataFrame.Verify
+    build-depends:   base >= 4.17 && < 5,
+                     dataframe-core >= 2.9 && < 2.10,
+                     dataframe-operations >= 2.9 && < 2.10,
+                     dataframe-csv >= 2.4 && < 2.5,
+                     dataframe-verify >= 0.1 && < 0.2,
+                     text >= 2.0 && < 3,
+                     vector >= 0.13 && < 0.15
+
+library broken-examples
+    import:          shared
+    hs-source-dirs:  negative
+    exposed-modules: BrokenPipelines
+    ghc-options:     -fplugin=DataFrame.Verify
+    build-depends:   base >= 4.17 && < 5,
+                     dataframe-core >= 2.9 && < 2.10,
+                     dataframe-lazy >= 2.7 && < 2.8,
+                     dataframe-operations >= 2.9 && < 2.10,
+                     dataframe-verify >= 0.1 && < 0.2,
+                     random >= 1 && < 2,
+                     text >= 2.0 && < 3
+    if !flag(broken)
+        buildable: False
+
+test-suite verify-tests
+    import:          shared
+    type:            exitcode-stdio-1.0
+    hs-source-dirs:  tests
+    main-is:         Main.hs
+    other-modules:   FpExact
+    ghc-options:     -fplugin=DataFrame.Verify
+    build-depends:   base >= 4.17 && < 5,
+                     dataframe-core >= 2.9 && < 2.10,
+                     dataframe-lazy >= 2.7 && < 2.8,
+                     dataframe-operations >= 2.9 && < 2.10,
+                     dataframe-parquet >= 1.7 && < 1.8,
+                     dataframe-verify >= 0.1 && < 0.2,
+                     QuickCheck >= 2.14 && < 2.17,
+                     temporary >= 1.3 && < 1.5,
+                     text >= 2.0 && < 3,
+                     time >= 1.11 && < 1.16,
+                     vector >= 0.13 && < 0.15
