@@ -39,7 +39,7 @@ import DataFrame.Typed.Types (TypedDataFrame)
 
 import qualified DataFrame.Sql as Sql
 import qualified DataFrame.Sql.ADBC as ADBC
-import DataFrame.Sql.DuckDB (sql, sqlFrag, sqlUnchecked)
+import DataFrame.Sql.DuckDB (ducksql, sql, sqlFrag)
 import qualified DataFrame.Sql.DuckDB as DuckDB
 import DataFrame.Sql.Internal.DuckDB (validateSql)
 import DataFrame.Sql.Internal.Interpolate (
@@ -263,8 +263,8 @@ queryShowEqTests :: Test
 queryShowEqTests =
     TestList
         [ TestCase $ do
-            let q1 = [sql| SELECT #{1_000_000 :: Int} AS n |]
-                q2 = [sql| SELECT #{id @Int 1_000_000} AS n |]
+            let q1 = [ducksql| SELECT #{1_000_000 :: Int} AS n |]
+                q2 = [ducksql| SELECT #{id @Int 1_000_000} AS n |]
             assertEqual "SqlQuery Eq matches" q1 q2
             assertBool "SqlQuery Show is non-empty" (not (null (show q1)))
             df <- DuckDB.query q1
@@ -436,12 +436,12 @@ fragmentTests =
                     pqTxt = T.pack pqPath
                 df <-
                     DuckDB.query
-                        [sqlUnchecked|
+                        [sql|
                             SELECT DISTINCT variety
                             FROM read_parquet(#{pqTxt})
                             #{tailClause}
                         |]
-                assertRowTexts "sqlUnchecked tail" [["Virginica"], ["Versicolor"]] df
+                assertRowTexts "sql tail" [["Virginica"], ["Versicolor"]] df
         ]
 
 -- * Explicit Connection, Session Default, and Transaction Tests
@@ -693,7 +693,7 @@ adbcAndBackendTests =
                     df <-
                         runGenericBackendQuery
                             conn
-                            [sqlUnchecked|
+                            [sql|
                                 SELECT id, name
                                 FROM `bigquery-public-data.utility_us.us_cities_area`
                             |]
@@ -704,7 +704,7 @@ adbcAndBackendTests =
                     tdf <-
                         ADBC.queryTypedWith @MockAdbcCols
                             conn
-                            [sqlUnchecked| SELECT id, name FROM mock |]
+                            [sql| SELECT id, name FROM mock |]
                     assertRowTexts
                         "typed ADBC rows"
                         [["1", "alpha"], ["2", "beta"]]
@@ -715,20 +715,20 @@ adbcAndBackendTests =
                     dfParam <-
                         ADBC.queryWith
                             conn
-                            [sqlUnchecked| SELECT id, name FROM mock WHERE offset = #{offset} |]
+                            [sql| SELECT id, name FROM mock WHERE offset = #{offset} |]
                     assertRowTexts
                         "parameterized ADBC query"
                         [["101", "alpha"], ["102", "beta"]]
                         dfParam
 
                     -- 0-row schema preservation
-                    emptyDf <- ADBC.queryWith conn [sqlUnchecked| EMPTY |]
+                    emptyDf <- ADBC.queryWith conn [sql| EMPTY |]
                     assertEqual "0 rows, 2 cols" (0, 2) (D.dataframeDimensions emptyDf)
                     assertEqual "column names preserved" ["id", "name"] (D.columnNames emptyDf)
 
                     -- Process-wide generic default connection via DataFrame.Sql
                     Sql.withDefaultConnection conn $ do
-                        dfDef <- Sql.query [sqlUnchecked| SELECT id, name FROM mock |]
+                        dfDef <- Sql.query [sql| SELECT id, name FROM mock |]
                         assertRowTexts "default ADBC query" [["1", "alpha"], ["2", "beta"]] dfDef
 
                     -- Bulk ingestion via ArrowArrayStream
@@ -740,7 +740,7 @@ adbcAndBackendTests =
                     let df0 = sampleDF
                     spliceRes <-
                         try @Sql.SqlException $
-                            ADBC.queryWith conn [sqlUnchecked| SELECT * FROM #{df0} |]
+                            ADBC.queryWith conn [sql| SELECT * FROM #{df0} |]
                     assertEqual
                         "typed UnsupportedTableSplice error"
                         (Left (Sql.UnsupportedTableSplice "ADBC"))
@@ -772,7 +772,7 @@ adbcDesignTests =
                                 }
 
                 -- FR-03: One-shot ADBC.queryOn & DataFrame remains readable
-                oneShotDf <- ADBC.queryOn drv [sqlUnchecked| SELECT id, name FROM mock |]
+                oneShotDf <- ADBC.queryOn drv [sql| SELECT id, name FROM mock |]
                 assertRowTexts
                     "one-shot DataFrame readable post-close"
                     [["1", "alpha"], ["2", "beta"]]
@@ -780,24 +780,24 @@ adbcDesignTests =
 
                 ADBC.withConnection drv $ \conn -> do
                     -- FR-06: Multi-batch forQueryBatches & strict foldQueryWith
-                    eagerDf <- ADBC.queryWith conn [sqlUnchecked| MULTI_BATCH |]
+                    eagerDf <- ADBC.queryWith conn [sql| MULTI_BATCH |]
                     assertEqual "eager 6 rows" (6, 2) (D.dataframeDimensions eagerDf)
 
                     batchCountRef <- newIORef (0 :: Int)
-                    ADBC.forQueryBatches conn [sqlUnchecked| MULTI_BATCH |] $ \batch -> do
+                    ADBC.forQueryBatches conn [sql| MULTI_BATCH |] $ \batch -> do
                         assertEqual "2 rows per batch" (2, 2) (D.dataframeDimensions batch)
                         modifyIORef' batchCountRef (+ 1)
                     batchCount <- readIORef batchCountRef
                     assertEqual "3 batches streamed" 3 batchCount
 
                     totalRows <-
-                        ADBC.foldQueryWith conn [sqlUnchecked| MULTI_BATCH |] (0 :: Int) $ \acc batch ->
+                        ADBC.foldQueryWith conn [sql| MULTI_BATCH |] (0 :: Int) $ \acc batch ->
                             pure (acc + fst (D.dataframeDimensions batch))
                     assertEqual "fold total matches eager" 6 totalRows
 
                     -- Empty stream returns seed without invoking step
                     emptySeed <-
-                        ADBC.foldQueryWith conn [sqlUnchecked| EMPTY |] (99 :: Int) $ \_ _ ->
+                        ADBC.foldQueryWith conn [sql| EMPTY |] (99 :: Int) $ \_ _ ->
                             fail "step must not run on empty stream"
                     assertEqual "empty fold returns seed" 99 emptySeed
 
@@ -805,7 +805,7 @@ adbcDesignTests =
                     dupCbRef <- newIORef (0 :: Int)
                     dupRes <-
                         try @ArrowException $
-                            ADBC.forQueryBatches conn [sqlUnchecked| DUP_COLS EMPTY |] $ \_ ->
+                            ADBC.forQueryBatches conn [sql| DUP_COLS EMPTY |] $ \_ ->
                                 modifyIORef' dupCbRef (+ 1)
                     assertEqual
                         "duplicate column rejected"
@@ -818,7 +818,7 @@ adbcDesignTests =
                     decCbRef <- newIORef (0 :: Int)
                     decRes <-
                         try @ArrowException $
-                            ADBC.forQueryBatches conn [sqlUnchecked| DECIMAL_COL EMPTY |] $ \_ ->
+                            ADBC.forQueryBatches conn [sql| DECIMAL_COL EMPTY |] $ \_ ->
                                 modifyIORef' decCbRef (+ 1)
                     case decRes of
                         Left (UnsupportedArrowFormat col fmt) -> do
@@ -831,7 +831,7 @@ adbcDesignTests =
                     assertEqual "no callback on rejected decimal" 0 decCb
 
                     -- FR-07: Unsupported Arrow format rejected BEFORE first
-                    badRes <- try @ArrowException (ADBC.queryWith conn [sqlUnchecked| BAD_FORMAT |])
+                    badRes <- try @ArrowException (ADBC.queryWith conn [sql| BAD_FORMAT |])
                     assertEqual
                         "unsupported format rejected"
                         (Left (UnsupportedArrowFormat "mystery" "xyz_unsupported"))
@@ -841,7 +841,7 @@ adbcDesignTests =
                     midRef <- newIORef (0 :: Int)
                     midRes <-
                         try @ArrowException $
-                            ADBC.forQueryBatches conn [sqlUnchecked| MID_STREAM_ERROR |] $ \_ ->
+                            ADBC.forQueryBatches conn [sql| MID_STREAM_ERROR |] $ \_ ->
                                 modifyIORef' midRef (+ 1)
                     case midRes of
                         Left (ArrowStreamError _ msg) ->
@@ -855,15 +855,15 @@ adbcDesignTests =
                     -- Section 10: Early callback exception propagates unwrapped
                     cbRes <-
                         try @TestCallbackBoom $
-                            ADBC.forQueryBatches conn [sqlUnchecked| MULTI_BATCH |] $ \_ ->
+                            ADBC.forQueryBatches conn [sql| MULTI_BATCH |] $ \_ ->
                                 throwIO TestCallbackBoom
                     assertEqual "user callback exception preserved" (Left TestCallbackBoom) cbRes
 
                     -- Section 6 / NF-06: Reentrant query on same connection
                     busyRes <-
                         try @ADBC.ConnectionStateError $
-                            ADBC.forQueryBatches conn [sqlUnchecked| MULTI_BATCH |] $ \_ ->
-                                void (ADBC.queryWith conn [sqlUnchecked| SELECT 1 |])
+                            ADBC.forQueryBatches conn [sql| MULTI_BATCH |] $ \_ ->
+                                void (ADBC.queryWith conn [sql| SELECT 1 |])
                     assertEqual
                         "reentrant query returns ConnectionBusy"
                         (Left ADBC.ConnectionBusy)
@@ -872,19 +872,19 @@ adbcDesignTests =
                     -- NF-02: Deterministic cleanup across 100 success & failure
                     forM_ [1 :: Int .. 100] $ \i ->
                         case i `mod` 3 of
-                            0 -> void (ADBC.queryWith conn [sqlUnchecked| MULTI_BATCH |])
+                            0 -> void (ADBC.queryWith conn [sql| MULTI_BATCH |])
                             1 ->
                                 void
-                                    (try @ArrowException (ADBC.queryWith conn [sqlUnchecked| MID_STREAM_ERROR |]))
+                                    (try @ArrowException (ADBC.queryWith conn [sql| MID_STREAM_ERROR |]))
                             _ ->
                                 void
-                                    (try @ArrowException (ADBC.queryWith conn [sqlUnchecked| DECIMAL_COL EMPTY |]))
+                                    (try @ArrowException (ADBC.queryWith conn [sql| DECIMAL_COL EMPTY |]))
 
                 -- Section 6: Escaped connection throws ConnectionClosed
                 escaped <- ADBC.withConnection drv pure
                 closedRes <-
                     try @ADBC.ConnectionStateError
-                        (ADBC.queryWith escaped [sqlUnchecked| SELECT 1 |])
+                        (ADBC.queryWith escaped [sql| SELECT 1 |])
                 assertEqual
                     "escaped connection returns ConnectionClosed"
                     (Left ADBC.ConnectionClosed)
@@ -1055,7 +1055,7 @@ duckdbHardeningTests =
                 _ <- DuckDB.queryWith conn [sql| SELECT count(*) FROM #{df0} |]
                 res999 <-
                     try @Sql.SqlException
-                        (DuckDB.queryWith conn [sqlUnchecked| SELECT * FROM _df_arrow_scan(999) |])
+                        (DuckDB.queryWith conn [sql| SELECT * FROM _df_arrow_scan(999) |])
                 case res999 of
                     Left (Sql.DuckDBBackendError _ msg) ->
                         assertBool
@@ -1066,7 +1066,7 @@ duckdbHardeningTests =
 
                 resNull <-
                     try @Sql.SqlException
-                        (DuckDB.queryWith conn [sqlUnchecked| SELECT * FROM _df_arrow_scan(NULL) |])
+                        (DuckDB.queryWith conn [sql| SELECT * FROM _df_arrow_scan(NULL) |])
                 case resNull of
                     Left (Sql.DuckDBBackendError _ _) -> pure ()
                     other ->
@@ -1235,7 +1235,7 @@ duckdbHardeningTests =
 
                 -- Token-gluing regression: x=#{mInt}AND y=1 must not glue
                 c3 <-
-                    DuckDB.queryWith conn [sqlUnchecked| SELECT (1=#{mInt}AND TRUE) IS NULL AS ok |]
+                    DuckDB.queryWith conn [sql| SELECT (1=#{mInt}AND TRUE) IS NULL AS ok |]
                 assertRowTexts "inline NULL does not glue adjacent tokens" [["True"]] c3
 
                 DuckDB.execWith conn [sql| CREATE TEMP TABLE blobs (id BIGINT, payload BLOB) |]
@@ -1269,7 +1269,7 @@ duckdbHardeningTests =
                 -- Runtime multi-statement rejected
                 multiRes <-
                     try @Sql.SqlException
-                        (DuckDB.execWith conn [sqlUnchecked| SELECT 1; SELECT 2 |])
+                        (DuckDB.execWith conn [sql| SELECT 1; SELECT 2 |])
                 case multiRes of
                     Left (Sql.DuckDBBackendError _ msg) ->
                         assertBool

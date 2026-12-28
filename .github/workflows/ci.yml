@@ -32,14 +32,14 @@ jobs:
             echo "PROJECT_FILE=cabal.project" >> $GITHUB_ENV
           fi
 
-      # dataframe-fusion's DataFusion crate links against bzip2, xz and zlib;
-      # the default ubuntu-latest image doesn't ship the -dev packages.
-      - name: Install system C libraries for dataframe-fusion
+      # Install system C libraries and Z3 (required at compile time by
+      # dataframe-verify's GHC plugin).
+      - name: Install system C libraries and Z3
         if: matrix.ghc != '9.14.1'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libbz2-dev liblzma-dev zlib1g-dev
+            libbz2-dev liblzma-dev zlib1g-dev z3
 
       # The repo's cabal.project already lists every satellite
       # (dataframe-core, dataframe-parsing, dataframe-operations,

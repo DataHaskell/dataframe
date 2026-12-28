@@ -20,18 +20,16 @@ import Data.Function ((&))
 import Data.Int (Int64, Int8)
 import qualified Data.Text as Txt
 import Data.Time (Day, fromGregorian)
-import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import System.Exit (exitFailure)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.QuickCheck hiding ((.&&.))
 
+import DataFrame.Core ((=:))
 import DataFrame.IO.Parquet (writeParquet)
 import DataFrame.Internal.Column (
     TypedColumn (..),
-    fromUnboxedVector,
     fromUnboxedWithValidity,
-    fromVector,
     toVector,
     validityFromNulls,
  )
@@ -418,8 +416,8 @@ prop_conformance_int_expr =
             forAll arbitrary $ \ge -> ioProperty $ do
                 let df =
                         D.fromColumns
-                            [ ("x", fromUnboxedVector (VU.singleton x))
-                            , ("y", fromUnboxedVector (VU.singleton y))
+                            [ "x" =: [x]
+                            , "y" =: [y]
                             ]
                     TExpr raw = toTExpr ge
                 case interpret @Int df raw of
@@ -442,7 +440,7 @@ prop_conformance_text_len :: Property
 prop_conformance_text_len =
     forAll (listOf (elements ['a' .. 'z'])) $ \str -> ioProperty $ do
         let txt = Txt.pack str
-            df = D.fromColumns [("s", fromVector (pure txt))]
+            df = D.fromColumns ["s" =: [txt]]
             TExpr raw = TE.length (T.col @"s" :: TExpr '[ '("s", Txt.Text)] Txt.Text)
         case interpret @Int df raw of
             Left _ -> pure False
@@ -515,27 +513,12 @@ genValidClinicalRow = do
 mkClinicalDF :: [(Txt.Text, Int, Double, Double, Double, Double)] -> D.DataFrame
 mkClinicalDF rows =
     D.fromColumns
-        [
-            ( "patient_id"
-            , fromVector (foldMap (\(a, _, _, _, _, _) -> pure a) rows)
-            )
-        , ("age", fromUnboxedVector (VU.fromList [b | (_, b, _, _, _, _) <- rows]))
-        ,
-            ( "weight_kg"
-            , fromUnboxedVector (VU.fromList [c | (_, _, c, _, _, _) <- rows])
-            )
-        ,
-            ( "creatinine"
-            , fromUnboxedVector (VU.fromList [d | (_, _, _, d, _, _) <- rows])
-            )
-        ,
-            ( "dose_mg"
-            , fromUnboxedVector (VU.fromList [e | (_, _, _, _, e, _) <- rows])
-            )
-        ,
-            ( "max_dose_mg"
-            , fromUnboxedVector (VU.fromList [f | (_, _, _, _, _, f) <- rows])
-            )
+        [ "patient_id" =: [a | (a, _, _, _, _, _) <- rows]
+        , "age" =: [b | (_, b, _, _, _, _) <- rows]
+        , "weight_kg" =: [c | (_, _, c, _, _, _) <- rows]
+        , "creatinine" =: [d | (_, _, _, d, _, _) <- rows]
+        , "dose_mg" =: [e | (_, _, _, _, e, _) <- rows]
+        , "max_dose_mg" =: [f | (_, _, _, _, _, f) <- rows]
         ]
 
 prop_clinical_end_to_end :: Property
@@ -573,27 +556,12 @@ genValidCatalogRow = do
 mkCatalogDF :: [(Txt.Text, Int, Double, Double, Double, Bool)] -> D.DataFrame
 mkCatalogDF rows =
     D.fromColumns
-        [ ("sku", fromVector (foldMap (\(a, _, _, _, _, _) -> pure a) rows))
-        ,
-            ( "customer_age"
-            , fromUnboxedVector (VU.fromList [b | (_, b, _, _, _, _) <- rows])
-            )
-        ,
-            ( "unit_cost"
-            , fromUnboxedVector (VU.fromList [c | (_, _, c, _, _, _) <- rows])
-            )
-        ,
-            ( "list_price"
-            , fromUnboxedVector (VU.fromList [d | (_, _, _, d, _, _) <- rows])
-            )
-        ,
-            ( "discount_pct"
-            , fromUnboxedVector (VU.fromList [e | (_, _, _, _, e, _) <- rows])
-            )
-        ,
-            ( "is_enterprise"
-            , fromUnboxedVector (VU.fromList [f | (_, _, _, _, _, f) <- rows])
-            )
+        [ "sku" =: [a | (a, _, _, _, _, _) <- rows]
+        , "customer_age" =: [b | (_, b, _, _, _, _) <- rows]
+        , "unit_cost" =: [c | (_, _, c, _, _, _) <- rows]
+        , "list_price" =: [d | (_, _, _, d, _, _) <- rows]
+        , "discount_pct" =: [e | (_, _, _, _, e, _) <- rows]
+        , "is_enterprise" =: [f | (_, _, _, _, _, f) <- rows]
         ]
 
 prop_pricing_end_to_end :: Property
@@ -617,27 +585,12 @@ genValidLoanRow = do
 mkLoanDF :: [(Txt.Text, Int, Int, Double, Double, Double)] -> D.DataFrame
 mkLoanDF rows =
     D.fromColumns
-        [
-            ( "applicant_id"
-            , fromVector (foldMap (\(a, _, _, _, _, _) -> pure a) rows)
-            )
-        , ("age", fromUnboxedVector (VU.fromList [b | (_, b, _, _, _, _) <- rows]))
-        ,
-            ( "years_employed"
-            , fromUnboxedVector (VU.fromList [c | (_, _, c, _, _, _) <- rows])
-            )
-        ,
-            ( "annual_income"
-            , fromUnboxedVector (VU.fromList [d | (_, _, _, d, _, _) <- rows])
-            )
-        ,
-            ( "monthly_debt"
-            , fromUnboxedVector (VU.fromList [e | (_, _, _, _, e, _) <- rows])
-            )
-        ,
-            ( "loan_amount"
-            , fromUnboxedVector (VU.fromList [f | (_, _, _, _, _, f) <- rows])
-            )
+        [ "applicant_id" =: [a | (a, _, _, _, _, _) <- rows]
+        , "age" =: [b | (_, b, _, _, _, _) <- rows]
+        , "years_employed" =: [c | (_, _, c, _, _, _) <- rows]
+        , "annual_income" =: [d | (_, _, _, d, _, _) <- rows]
+        , "monthly_debt" =: [e | (_, _, _, _, e, _) <- rows]
+        , "loan_amount" =: [f | (_, _, _, _, _, f) <- rows]
         ]
 
 prop_underwriting_end_to_end :: Property
@@ -649,15 +602,9 @@ prop_underwriting_end_to_end =
 
 testFloatFinitenessAndFpExact :: IO Bool
 testFloatFinitenessAndFpExact = do
-    let badFloatDF =
-            D.fromColumns
-                [("temp_c", fromUnboxedVector (VU.singleton (0.0 / 0.0 :: Float)))]
-        infFloatDF =
-            D.fromColumns
-                [("temp_c", fromUnboxedVector (VU.singleton (1.0 / 0.0 :: Float)))]
-        goodFloatDF =
-            D.fromColumns
-                [("temp_c", fromUnboxedVector (VU.singleton (120.0 :: Float)))]
+    let badFloatDF = D.fromColumns ["temp_c" =: [0.0 / 0.0 :: Float]]
+        infFloatDF = D.fromColumns ["temp_c" =: [1.0 / 0.0 :: Float]]
+        goodFloatDF = D.fromColumns ["temp_c" =: [120.0 :: Float]]
     case freeze @SafeTemp goodFloatDF of
         Left _ -> pure False
         Right okDf -> do
@@ -674,15 +621,15 @@ testMultiTableJoinImpute :: IO Bool
 testMultiTableJoinImpute = do
     let ordersDF =
             D.fromColumns
-                [ ("order_id", fromUnboxedVector (VU.fromList [1, 2 :: Int]))
-                , ("merchant_id", fromVector (foldMap pure ["M-01", "M-02" :: Txt.Text]))
-                , ("gross_amt", fromUnboxedVector (VU.fromList [100.0, 50.0 :: Double]))
-                , ("fee_rate", fromUnboxedVector (VU.fromList [0.10, 0.05 :: Double]))
+                [ "order_id" =: ([1, 2] :: [Int])
+                , "merchant_id" =: (["M-01", "M-02"] :: [Txt.Text])
+                , "gross_amt" =: ([100.0, 50.0] :: [Double])
+                , "fee_rate" =: ([0.10, 0.05] :: [Double])
                 ]
         refundsDF =
             D.fromColumns
-                [ ("order_id", fromUnboxedVector (VU.fromList [1 :: Int]))
-                , ("refund_amt", fromUnboxedVector (VU.fromList [25.0 :: Double]))
+                [ "order_id" =: ([1] :: [Int])
+                , "refund_amt" =: ([25.0] :: [Double])
                 ]
     case (freeze @Orders ordersDF, freeze @Refunds refundsDF) of
         (Right o, Right r) ->
@@ -774,28 +721,20 @@ testLazyParquetNewtypeAgg = withSystemTempDirectory "df-verify-lazy" $ \dir -> d
         badPath = dir ++ "/bad.parquet"
         goodDF =
             D.fromColumns
-                [
-                    ( "domain"
-                    , fromVector @(Maybe Txt.Text)
-                        (V.fromList [Just "bbc.co.uk", Just "bbc.co.uk", Nothing, Just "lemonde.fr"])
-                    )
-                ,
-                    ( "lang"
-                    , fromVector @(Maybe Txt.Text)
-                        (V.fromList [Just "eng", Nothing, Just "eng", Just "fra"])
-                    )
-                , ("warc_off", fromUnboxedVector (VU.fromList [0, 1024, 2048, 4096 :: Int64]))
-                ,
-                    ( "warc_len"
-                    , fromUnboxedVector (VU.fromList [512, 1024, 256, 2048 :: Int64])
-                    )
+                [ "domain"
+                    =: ( [Just "bbc.co.uk", Just "bbc.co.uk", Nothing, Just "lemonde.fr"] ::
+                            [Maybe Txt.Text]
+                       )
+                , "lang" =: ([Just "eng", Nothing, Just "eng", Just "fra"] :: [Maybe Txt.Text])
+                , "warc_off" =: ([0, 1024, 2048, 4096] :: [Int64])
+                , "warc_len" =: ([512, 1024, 256, 2048] :: [Int64])
                 ]
         badDF =
             D.fromColumns
-                [ ("domain", fromVector @(Maybe Txt.Text) (V.singleton (Just "bad.example")))
-                , ("lang", fromVector @(Maybe Txt.Text) (V.singleton (Just "eng")))
-                , ("warc_off", fromUnboxedVector (VU.singleton (-5 :: Int64)))
-                , ("warc_len", fromUnboxedVector (VU.singleton (100 :: Int64)))
+                [ "domain" =: ([Just "bad.example"] :: [Maybe Txt.Text])
+                , "lang" =: ([Just "eng"] :: [Maybe Txt.Text])
+                , "warc_off" =: ([-5] :: [Int64])
+                , "warc_len" =: ([100] :: [Int64])
                 ]
     writeParquet goodPath goodDF
     writeParquet badPath badDF
@@ -1042,54 +981,32 @@ testRuntimeConstraints :: IO Bool
 testRuntimeConstraints = do
     let goodOrdersDF =
             D.fromColumns
-                [ ("order_id", fromUnboxedVector (VU.fromList [1, 2, 3 :: Int]))
-                ,
-                    ( "sku"
-                    , fromVector
-                        (V.fromList ["SKU-1001", "SKU-1002", "SKU-1003" :: Txt.Text])
-                    )
-                , ("region", fromVector (V.fromList ["US", "EU", "US" :: Txt.Text]))
-                , ("amount", fromUnboxedVector (VU.fromList [50.0, 120.0, 80.0 :: Double]))
+                [ "order_id" =: ([1, 2, 3] :: [Int])
+                , "sku" =: (["SKU-1001", "SKU-1002", "SKU-1003"] :: [Txt.Text])
+                , "region" =: (["US", "EU", "US"] :: [Txt.Text])
+                , "amount" =: ([50.0, 120.0, 80.0] :: [Double])
                 ]
         dupOrdersDF =
             D.fromColumns
-                [ ("order_id", fromUnboxedVector (VU.fromList [1, 2, 1 :: Int]))
-                ,
-                    ( "sku"
-                    , fromVector
-                        (V.fromList ["SKU-1001", "SKU-1002", "SKU-1003" :: Txt.Text])
-                    )
-                , ("region", fromVector (V.fromList ["US", "EU", "US" :: Txt.Text]))
-                , ("amount", fromUnboxedVector (VU.fromList [50.0, 120.0, 80.0 :: Double]))
+                [ "order_id" =: ([1, 2, 1] :: [Int])
+                , "sku" =: (["SKU-1001", "SKU-1002", "SKU-1003"] :: [Txt.Text])
+                , "region" =: (["US", "EU", "US"] :: [Txt.Text])
+                , "amount" =: ([50.0, 120.0, 80.0] :: [Double])
                 ]
         merchantsDF =
             D.fromColumns
-                [ ("order_id", fromUnboxedVector (VU.fromList [1, 2, 3 :: Int]))
-                , ("fee", fromUnboxedVector (VU.fromList [1.0, 2.0, 1.5 :: Double]))
+                [ "order_id" =: ([1, 2, 3] :: [Int])
+                , "fee" =: ([1.0, 2.0, 1.5] :: [Double])
                 ]
         daysGood =
             D.fromColumns
-                [
-                    ( "d"
-                    , fromVector
-                        ( V.fromList
-                            [fromGregorian 2026 1 1, fromGregorian 2026 1 2, fromGregorian 2026 1 3]
-                        )
-                    )
-                ,
-                    ( "v"
-                    , fromUnboxedVector
-                        (VU.fromList [10.0, 10.5, 11.0, 10.2, 10.8] :: VU.Vector Double)
-                    )
+                [ "d" =: [fromGregorian 2026 1 1, fromGregorian 2026 1 2, fromGregorian 2026 1 3]
+                , "v" =: ([10.0, 10.5, 11.0, 10.2, 10.8] :: [Double])
                 ]
         daysGap =
             D.fromColumns
-                [
-                    ( "d"
-                    , fromVector
-                        (V.fromList [fromGregorian 2026 1 1, fromGregorian 2026 1 3])
-                    )
-                , ("v", fromUnboxedVector (VU.fromList [10.0, 10.0] :: VU.Vector Double))
+                [ "d" =: [fromGregorian 2026 1 1, fromGregorian 2026 1 3]
+                , "v" =: ([10.0, 10.0] :: [Double])
                 ]
     case (freeze @UniqueOrders goodOrdersDF, freeze @UniqueMerchants merchantsDF) of
         (Right oDf, Right mDf) -> do
@@ -1118,14 +1035,8 @@ testRuntimeConstraints = do
                 daysTypedOk =
                     unsafeFreeze @'[ '("d", Day), '("v", Double)]
                         ( D.fromColumns
-                            [
-                                ( "d"
-                                , fromVector
-                                    ( V.fromList
-                                        [fromGregorian 2026 1 1, fromGregorian 2026 1 2, fromGregorian 2026 1 3]
-                                    )
-                                )
-                            , ("v", fromUnboxedVector (VU.fromList [10.0, 10.5, 11.0 :: Double]))
+                            [ "d" =: [fromGregorian 2026 1 1, fromGregorian 2026 1 2, fromGregorian 2026 1 3]
+                            , "v" =: ([10.0, 10.5, 11.0] :: [Double])
                             ]
                         )
                 daysTypedGap = unsafeFreeze @'[ '("d", Day), '("v", Double)] daysGap
@@ -1164,16 +1075,9 @@ testLazyTableBarrier = withSystemTempDirectory "df-verify-table-lazy" $ \dir -> 
         mkDF :: [Int64] -> D.DataFrame
         mkDF ids =
             D.fromColumns
-                [ ("order_id", fromUnboxedVector (VU.fromList ids))
-                ,
-                    ( "sku"
-                    , fromVector
-                        (V.fromList (replicate (length ids) ("SKU-1234" :: Txt.Text)))
-                    )
-                ,
-                    ( "amount"
-                    , fromUnboxedVector (VU.fromList (replicate (length ids) (100.0 :: Double)))
-                    )
+                [ "order_id" =: ids
+                , "sku" =: replicate (length ids) ("SKU-1234" :: Txt.Text)
+                , "amount" =: replicate (length ids) (100.0 :: Double)
                 ]
     writeParquet goodPath (mkDF [1, 2, 3 :: Int64])
     writeParquet dupPath (mkDF [1, 2, 1 :: Int64])
@@ -1271,21 +1175,21 @@ testDomainIncludeAndDiagnostics :: IO Bool
 testDomainIncludeAndDiagnostics = do
     let rawGood =
             D.fromColumns
-                [ ("audit_id", fromUnboxedVector (VU.fromList [1 :: Int]))
-                , ("tag", fromVector (V.fromList ["C-123" :: Txt.Text]))
-                , ("item_id", fromUnboxedVector (VU.fromList [10 :: Int]))
-                , ("price", fromUnboxedVector (VU.fromList [100.0 :: Double]))
-                , ("discount", fromUnboxedVector (VU.fromList [0.05 :: Double]))
-                , ("net_amt", fromUnboxedVector (VU.fromList [95.0 :: Double]))
+                [ "audit_id" =: ([1] :: [Int])
+                , "tag" =: (["C-123"] :: [Txt.Text])
+                , "item_id" =: ([10] :: [Int])
+                , "price" =: ([100.0] :: [Double])
+                , "discount" =: ([0.05] :: [Double])
+                , "net_amt" =: ([95.0] :: [Double])
                 ]
         rawBadDomain =
             D.fromColumns
-                [ ("audit_id", fromUnboxedVector (VU.fromList [1 :: Int]))
-                , ("tag", fromVector (V.fromList ["BAD" :: Txt.Text]))
-                , ("item_id", fromUnboxedVector (VU.fromList [10 :: Int]))
-                , ("price", fromUnboxedVector (VU.fromList [100.0 :: Double]))
-                , ("discount", fromUnboxedVector (VU.fromList [0.05 :: Double]))
-                , ("net_amt", fromUnboxedVector (VU.fromList [95.0 :: Double]))
+                [ "audit_id" =: ([1] :: [Int])
+                , "tag" =: (["BAD"] :: [Txt.Text])
+                , "item_id" =: ([10] :: [Int])
+                , "price" =: ([100.0] :: [Double])
+                , "discount" =: ([0.05] :: [Double])
+                , "net_amt" =: ([95.0] :: [Double])
                 ]
         okFreeze = case freeze @AuditedItem rawGood of
             Right df ->
@@ -1302,10 +1206,10 @@ testDomainIncludeAndDiagnostics = do
                 && formatModelValForSort SBool "true" == "True"
         okInputDriven = case freeze @ItemBase
             ( D.fromColumns
-                [ ("item_id", fromUnboxedVector (VU.fromList [1 :: Int]))
-                , ("tag", fromVector (V.fromList ["C-001" :: Txt.Text]))
-                , ("price", fromUnboxedVector (VU.fromList [50.0 :: Double]))
-                , ("discount", fromUnboxedVector (VU.fromList [0.10 :: Double]))
+                [ "item_id" =: ([1] :: [Int])
+                , "tag" =: (["C-001"] :: [Txt.Text])
+                , "price" =: ([50.0] :: [Double])
+                , "discount" =: ([0.10] :: [Double])
                 ]
             ) of
             Right df ->

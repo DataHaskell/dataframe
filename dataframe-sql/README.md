@@ -8,9 +8,9 @@
 
 # dataframe-sql
 
-SQL quasiquoters (`[sql| ... |]` and `[sqlFrag| ... |]`) with DuckDB and Apache Arrow ADBC backends for [`dataframe`](../README.md).
+SQL quasiquoters (`[sql| ... |]`, `[ducksql| ... |]`, and `[sqlFrag| ... |]`) with DuckDB and Apache Arrow ADBC backends for [`dataframe`](../README.md).
 
-Queries are syntax-checked at compile time using DuckDB's parser. `#{expr}` binds scalars as prepared-statement parameters, splices in-memory `DataFrame`s into `FROM #{df}` over the Arrow C Data Interface (DuckDB), and inlines composable `SqlFragment` values.
+`[ducksql| ... |]` checks DuckDB syntax at compile time using DuckDB's parser; `[sql| ... |]` is dialect-agnostic for PostgreSQL, BigQuery, Snowflake, SQLite, Flight SQL, or dynamic multi-clause queries. In both, `#{expr}` binds scalars as prepared-statement parameters, splices in-memory `DataFrame`s into `FROM #{df}` over the Arrow C Data Interface (DuckDB), and inlines composable `SqlFragment` values.
 
 Supported databases:
 
@@ -46,13 +46,13 @@ build-depends:
 import Data.Int (Int64)
 import Data.Text (Text)
 import qualified DataFrame as D
-import DataFrame.Sql.DuckDB (SqlFragment, ident, sql, sqlFrag)
+import DataFrame.Sql.DuckDB (SqlFragment, ducksql, ident, sqlFrag)
 import qualified DataFrame.Sql.DuckDB as DuckDB
 import qualified DataFrame.Typed as DT
 
 minWidth = 3.5 :: Double
 
-wide <- DuckDB.query [sql|
+wide <- DuckDB.query [ducksql|
     SELECT "sepal.length" AS sepal_length,
            "sepal.width"  AS sepal_width,
            "petal.length" AS petal_length,
@@ -82,7 +82,7 @@ Splice any `DataFrame` or `TypedDataFrame` into `FROM #{df}` or `JOIN #{df2}`. D
 ```haskell
 top5 = D.take 5 wide
 
-summary <- DuckDB.query [sql|
+summary <- DuckDB.query [ducksql|
     SELECT variety,
            round(avg(petal_length), 2) AS mean_petal,
            count(*)                    AS n
@@ -101,7 +101,7 @@ D.toMarkdown' summary
 
 ## Fragments and dynamic identifiers
 
-Use `[sqlFrag| ... |]` for reusable predicates and `ident` for safely quoted column or table names. For dialect-specific SQL (such as BigQuery backtick identifiers) or multi-clause dynamic tails, use `[sqlUnchecked| ... |]`.
+Use `[sqlFrag| ... |]` for reusable predicates and `ident` for safely quoted column or table names. For multi-clause dynamic tails (such as optional `ORDER BY ... LIMIT ...`), use `[sql| ... |]`.
 
 ```haskell
 filterByVariety :: Maybe Text -> SqlFragment
@@ -111,7 +111,7 @@ filterByVariety (Just v) = [sqlFrag| variety = #{v} |]
 col = ident "petal.length"
 flt = filterByVariety (Just "Setosa")
 
-setosa <- DuckDB.query [sql|
+setosa <- DuckDB.query [ducksql|
     SELECT variety,
            round(avg(#{col}), 2) AS avg_len,
            count(*)              AS n
@@ -138,7 +138,7 @@ type VarietyCounts =
      , '("n", Int64)
      ]
 
-typedCounts <- DuckDB.queryTyped @VarietyCounts [sql|
+typedCounts <- DuckDB.queryTyped @VarietyCounts [ducksql|
     SELECT variety, count(*) AS n
     FROM './data/iris.parquet'
     GROUP BY variety
@@ -163,13 +163,13 @@ Note: DuckDB `HUGEINT` results (such as `SUM(BIGINT)`) decode as `Double` over A
 
 ```haskell
 DuckDB.withConnection ":memory:" $ \conn -> do
-    DuckDB.execWith conn [sql|
+    DuckDB.execWith conn [ducksql|
         CREATE TEMP TABLE metrics (label VARCHAR, value BIGINT)
     |]
-    DuckDB.execWith conn [sql|
+    DuckDB.execWith conn [ducksql|
         INSERT INTO metrics VALUES ('a', 10), ('b', 25), ('c', 15)
     |]
-    res <- DuckDB.queryWith conn [sql|
+    res <- DuckDB.queryWith conn [ducksql|
         SELECT count(*) AS n, CAST(sum(value) AS BIGINT) AS total
         FROM metrics
     |]
@@ -202,7 +202,7 @@ rows <- ADBC.queryOn pg [sql|
 BigQuery and local DuckDB:
 
 ```text
-import DataFrame.Sql (sql, sqlUnchecked)
+import DataFrame.Sql (ducksql, sql)
 import qualified DataFrame.Sql.ADBC as ADBC
 import qualified DataFrame.Sql.DuckDB as DuckDB
 
@@ -212,14 +212,14 @@ let bq = (ADBC.bigQuery "my-project")
             , ADBC.bqLocation  = Just "US"
             }
 
-cities <- ADBC.queryOn (ADBC.BigQuery bq) [sqlUnchecked|
+cities <- ADBC.queryOn (ADBC.BigQuery bq) [sql|
     SELECT name, area_type, CAST(area_land_meters AS FLOAT64) AS area_land_meters
     FROM `bigquery-public-data.utility_us.us_cities_area`
     ORDER BY area_land_meters DESC
     LIMIT 20
   |]
 
-summary <- DuckDB.query [sql|
+summary <- DuckDB.query [ducksql|
     SELECT area_type, count(*) AS n_cities
     FROM #{cities}
     GROUP BY area_type
@@ -237,10 +237,10 @@ ADBC.withConnectionOn (ADBC.SQLite ADBC.sqliteMemory) $ \conn -> do
 
 ## Compile-time syntax checks
 
-Invalid SQL in `[sql| ... |]` fails during compilation:
+Invalid SQL in `[ducksql| ... |]` fails during compilation:
 
 ```text
-bad = [sql| SELEC * FORM 'data/iris.parquet' |]
+bad = [ducksql| SELEC * FORM 'data/iris.parquet' |]
 -- Main.hs:12:7: SQL syntax error:
 -- Parser Error: syntax error at or near "SELEC"
 ```

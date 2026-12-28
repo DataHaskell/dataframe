@@ -50,11 +50,11 @@ jobs:
             ["src/", "app/", "benchmark/", "examples/", "tests/",
             "dataframe-arrow/", "dataframe-arrow-bridge/",
             "dataframe-core/", "dataframe-csv/",
-            "dataframe-csv-th/",
+            "dataframe-csv-th/", "dataframe-flow/",
             "dataframe-json/", "dataframe-lazy/",
             "dataframe-learn/", "dataframe-operations/", "dataframe-parquet/",
             "dataframe-parquet-th/", "dataframe-parsing/", "dataframe-sql/",
-            "dataframe-th/", "dataframe-viz/"]
+            "dataframe-th/", "dataframe-verify/", "dataframe-viz/"]
           fail-on: warning
 
   lint-comments:

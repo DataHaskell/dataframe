@@ -3,7 +3,7 @@
 
 module Main (main) where
 
-import DataFrame.Sql (sql, sqlUnchecked)
+import DataFrame.Sql (ducksql, sql)
 import qualified DataFrame.Sql.ADBC as ADBC
 import qualified DataFrame.Sql.DuckDB as DuckDB
 
@@ -20,7 +20,7 @@ main = do
     cities <-
         ADBC.queryOn
             (ADBC.BigQuery bq)
-            [sqlUnchecked|
+            [sql|
                 SELECT urban_area_code,
                        geo_code,
                        name,
@@ -37,7 +37,7 @@ main = do
     -- Query the fetched DataFrame locally in DuckDB
     summary <-
         DuckDB.query
-            [sql|
+            [ducksql|
                 SELECT area_type,
                        count(*)                              AS n_cities,
                        round(avg(area_land_meters) / 1e6, 1) AS avg_km2

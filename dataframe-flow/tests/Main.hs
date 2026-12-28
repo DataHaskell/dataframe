@@ -4,21 +4,21 @@
 
 module Main (main) where
 
+import Control.Monad (when)
 import Data.Function ((&))
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as M
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
-import qualified Data.Vector as V
 import System.Environment (setEnv, unsetEnv)
 import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.HUnit
 
-import qualified DataFrame.Internal.Column as C
-import qualified DataFrame.Internal.DataFrame as D
+import DataFrame.Core ((=:))
+import qualified DataFrame.Core as D
 import DataFrame.Typed.Expr ((.*.), (.>.))
 import qualified DataFrame.Typed.Expr as DT
 import DataFrame.Typed.Freeze (freezeOrThrow)
@@ -44,12 +44,9 @@ mkSampleRaw :: IO (TypedDataFrame RawSchema)
 mkSampleRaw =
     freezeOrThrow @RawSchema $
         D.fromColumns
-            [ ("id", C.fromVector (V.fromList ([1, 2, 3] :: [Int])))
-            ,
-                ( "city"
-                , C.fromVector (V.fromList (["CDMX", "Monterrey", "Guadalajara"] :: [Text]))
-                )
-            , ("val", C.fromVector (V.fromList ([10.0, 25.0, -5.0] :: [Double])))
+            [ "id" =: ([1, 2, 3] :: [Int])
+            , "city" =: (["CDMX", "Monterrey", "Guadalajara"] :: [Text])
+            , "val" =: ([10.0, 25.0, -5.0] :: [Double])
             ]
 
 cleanTransform :: TypedDataFrame RawSchema -> TypedDataFrame CleanSchema
@@ -231,4 +228,4 @@ main = do
                 , TestLabel "check_failure" testCheckFailure
                 , TestLabel "static_exports_and_dagster_pipes" testStaticExportsAndDagsterPipes
                 ]
-    Control.Monad.when (errors testCounts + failures testCounts > 0) exitFailure
+    when (errors testCounts + failures testCounts > 0) exitFailure

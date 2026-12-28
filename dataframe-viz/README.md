@@ -31,7 +31,7 @@ In the REPL, `showChart` and `showInDefaultBrowser` open the chart in your brows
 -- cabal: packages: ../dataframe-operations, ../dataframe-viz
 -- cabal: default-extensions: OverloadedStrings, TypeApplications, OverloadedLabels
 -- cabal: default-extensions: DataKinds, TypeOperators, FlexibleContexts, PatternSynonyms
-import DataFrame.Core (DataFrame, fromColumns, fromList)
+import DataFrame.Core (DataFrame, fromColumns, (=:))
 import DataFrame.Expression.Operators ((|>))
 import qualified DataFrame.Functions as F
 import DataFrame.Typed.Types (TypedDataFrame)
@@ -48,9 +48,9 @@ import qualified Data.Map.Strict as M
 import qualified Data.Text.Lazy as TL
 
 df = fromColumns
-    [ ("income", fromList [1.5, 2.0, 3.1, 4.2, 5.0, 2.2, 3.3, 1.1 :: Double])
-    , ("value",  fromList [100, 150, 200, 250, 300, 180, 220, 90 :: Double])
-    , ("region", fromList (["INLAND","NEAR BAY","INLAND","NEAR OCEAN","ISLAND","INLAND","NEAR BAY","INLAND"] :: [Text]))
+    [ "income" =: ([1.5, 2.0, 3.1, 4.2, 5.0, 2.2, 3.3, 1.1] :: [Double])
+    , "value"  =: ([100, 150, 200, 250, 300, 180, 220, 90] :: [Double])
+    , "region" =: (["INLAND","NEAR BAY","INLAND","NEAR OCEAN","ISLAND","INLAND","NEAR BAY","INLAND"] :: [Text])
     ]
 
 income = F.double "income"

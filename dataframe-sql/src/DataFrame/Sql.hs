@@ -37,7 +37,7 @@ module DataFrame.Sql (
 
     -- * Re-exports for single-import convenience
     sql,
-    sqlUnchecked,
+    ducksql,
     sqlFrag,
     SqlQuery (..),
     SqlFragment (..),
@@ -81,7 +81,7 @@ import DataFrame.Sql.Query (
     sqlLit,
     unsafeRaw,
  )
-import DataFrame.Sql.Quote (sql, sqlFrag, sqlUnchecked)
+import DataFrame.Sql.Quote (ducksql, sql, sqlFrag)
 
 -- | Minimal interface implemented by SQL execution backends (DuckDB, ADBC
 class SqlBackend conn where

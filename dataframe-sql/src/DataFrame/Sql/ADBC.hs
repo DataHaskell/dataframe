@@ -90,7 +90,6 @@ module DataFrame.Sql.ADBC (
     ADBC.AdbcException (..),
     ADBC.ConnectionStateError (..),
     sql,
-    sqlUnchecked,
     sqlFrag,
     SqlQuery (..),
     SqlFragment (..),
@@ -137,7 +136,7 @@ import DataFrame.Sql.Query (
     sqlLit,
     unsafeRaw,
  )
-import DataFrame.Sql.Quote (sql, sqlFrag, sqlUnchecked)
+import DataFrame.Sql.Quote (sql, sqlFrag)
 
 -- | Placeholder syntax used when binding @#{param}@ splices against an ADBC
 data ParamStyle
