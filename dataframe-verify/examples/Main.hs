@@ -1,5 +1,6 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE OverloadedLabels #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE QuasiQuotes #-}
 {-# LANGUAGE TypeApplications #-}
@@ -13,7 +14,7 @@ import Data.Function ((&))
 import qualified Data.Text as Txt
 import qualified Data.Text.IO as TIO
 
-import DataFrame ((=:))
+import DataFrame.Core ((=:))
 import DataFrame.IO.CSV (readCsv)
 import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Typed.Aggregate as TA
@@ -62,19 +63,19 @@ DosedCohort where
 adjustClinicalDosing ::
     TypedDataFrame ClinicalTrial -> TypedDataFrame DosedCohort
 adjustClinicalDosing df =
-    let rawDose = T.col @"weight_kg" * T.lit 1.5 / T.col @"creatinine"
+    let rawDose = #weight_kg * T.lit 1.5 / #creatinine
         cappedDose =
             T.ifThenElse
-                (rawDose .>. T.col @"max_dose_mg")
-                (T.col @"max_dose_mg")
+                (rawDose .>. #max_dose_mg)
+                #max_dose_mg
                 rawDose
      in df
             -- Filter strengthens age >= 21 and creatinine >= 0.5
-            & T.filter (T.col @"age" .>=. 21 .&&. T.col @"creatinine" .>=. 0.5)
+            & T.filter (#age .>=. 21 .&&. #creatinine .>=. 0.5)
             -- Safe div by creatinine; cap ensures dose_mg <= max_dose_mg
             & T.replaceColumn @"dose_mg" cappedDose
             -- Propagates age >= 21 ==> years_adult >= 3 automatically
-            & T.derive @"years_adult" (T.col @"age" - 18)
+            & T.derive @"years_adult" (#age - 18)
 
 -- * Example 2: B2B SaaS / E-Commerce Tiered Pricing & Margin Guardrails
 
@@ -107,20 +108,20 @@ applyTieredPricing df =
         -- Enterprise <= 15%, senior (65+) +5% capped at 15%, standard <= 10%.
         effectiveDiscount =
             T.ifThenElse
-                (T.col @"is_enterprise")
-                (T.col @"discount_pct")
+                #is_enterprise
+                #discount_pct
                 ( T.ifThenElse
-                    (T.col @"customer_age" .>=. 65)
-                    (TE.min (T.col @"discount_pct" + 0.05) 0.15)
-                    (TE.min (T.col @"discount_pct") 0.10)
+                    (#customer_age .>=. 65)
+                    (TE.min (#discount_pct + 0.05) 0.15)
+                    (TE.min #discount_pct 0.10)
                 )
-        netPrice = T.col @"list_price" * (1.0 - effectiveDiscount)
+        netPrice = #list_price * (1.0 - effectiveDiscount)
      in
         df
             & T.derive @"net_price" netPrice
             -- Safe div (> 0.0); 1.2 * 0.85 = 1.02 >= 1.0 proves margin >= 0.
             & T.derive @"margin_pct"
-                ((T.col @"net_price" - T.col @"unit_cost") / T.col @"unit_cost")
+                ((#net_price - #unit_cost) / #unit_cost)
 
 -- * Example 3: Mortgage Underwriting & QM Regulatory Compliance
 
@@ -155,18 +156,18 @@ underwritePrime ::
 underwritePrime df =
     df
         & T.filter
-            ( T.col @"age"
+            ( #age
                 .>=. 21
-                .&&. T.col @"years_employed"
+                .&&. #years_employed
                 .>=. 2
-                .&&. T.col @"annual_income"
+                .&&. #annual_income
                 .>=. 36000.0
-                .&&. (T.col @"monthly_debt" * 12.0)
-                .<=. (T.col @"annual_income" * 0.43)
+                .&&. (#monthly_debt * 12.0)
+                .<=. (#annual_income * 0.43)
             )
-        & T.derive @"monthly_income" (T.col @"annual_income" / 12.0)
-        & T.derive @"dti_ratio" ((T.col @"monthly_debt" * 12.0) / T.col @"annual_income")
-        & T.derive @"lti_ratio" (T.col @"loan_amount" / T.col @"annual_income")
+        & T.derive @"monthly_income" (#annual_income / 12.0)
+        & T.derive @"dti_ratio" ((#monthly_debt * 12.0) / #annual_income)
+        & T.derive @"lti_ratio" (#loan_amount / #annual_income)
 
 -- * Example 4: E-Commerce Order & Regional Revenue Reconciliation
 
@@ -217,8 +218,8 @@ reconcileRegionalRevenue orders merchants =
      in enriched
             & TA.groupBy @'["region"]
             & TA.aggregate
-                ( TA.as @"total_gross" (T.sum (T.col @"gross_amt"))
-                    . TA.as @"avg_gross" (T.mean (T.col @"gross_amt"))
+                ( TA.as @"total_gross" (T.sum #gross_amt)
+                    . TA.as @"avg_gross" (T.mean #gross_amt)
                     . TA.as @"order_count" T.countAll
                 )
 
