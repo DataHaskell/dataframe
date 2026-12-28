@@ -3,7 +3,8 @@ module DataFrame.Verify (
     -- * GHC Plugin
     plugin,
 
-    -- * Schema quasiquoter
+    -- * Schema & domain quasiquoters
+    domain,
     schema,
 
     -- * SQL / DataFrame expression helpers
@@ -127,6 +128,7 @@ import DataFrame.Verify.Schema (
     Rule,
     assumeVerified,
     checkConstraints,
+    domain,
     enforce,
     enforceChecked,
     enforceOrThrow,

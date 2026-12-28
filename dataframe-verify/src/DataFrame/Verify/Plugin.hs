@@ -394,15 +394,47 @@ verifyModule cfg guts = do
     if M.null schemas
         then pure guts
         else do
+            schemaFailures <- checkSchemasConsistent cfg topExprs (M.elems localSchemas)
             results <- mapM (verifyBind cfg schemas topExprs) allBinds
             let verifiedFns = [fn | (Just fn, []) <- results]
-                failures = concatMap snd results
+                failures = schemaFailures ++ concatMap snd results
             unless (null failures) $ do
                 let doc = if vcJson cfg then renderFailuresJson failures else renderFailures failures
                 liftIO $ throwGhcExceptionIO (PprProgramError "DataFrame.Verify" doc)
             when (vcJson cfg && not (null verifiedFns)) $
                 putMsg (renderVerifiedJson verifiedFns)
             pure guts
+
+-- | Reject locally-defined schemas whose combined row refinements are UNSAT
+checkSchemasConsistent ::
+    VerifyConfig -> M.Map Var CoreExpr -> [LoadedSchema] -> CoreM [VerifyFailure]
+checkSchemasConsistent cfg topExprs = fmap concat . mapM checkOne
+  where
+    checkOne spec
+        | null (lsRules spec) = pure []
+        | otherwise = do
+            let st = initStateFromSchema cfg topExprs spec
+            res <- liftIO (checkSat (stVars st) (stAsserts st))
+            case res of
+                Proven ->
+                    pure
+                        [ VerifyFailure
+                            { vfFunc = "<schema>"
+                            , vfSpan = Nothing
+                            , vfSchema = lsName spec
+                            , vfColumn = "<schema>"
+                            , vfRequired = "satisfiable schema refinements (at least one valid row can exist)"
+                            , vfDerived = Nothing
+                            , vfModel = []
+                            , vfNote =
+                                Just
+                                    ( "Combined refinements in schema `"
+                                        ++ lsName spec
+                                        ++ "` are contradictory (UNSAT), which would make all downstream proofs vacuous."
+                                    )
+                            }
+                        ]
+                _ -> pure []
 
 mergeSchemas :: LoadedSchema -> LoadedSchema -> LoadedSchema
 mergeSchemas a b =
@@ -1045,23 +1077,32 @@ verifyBind cfg schemas topExprs (bndr, rhs) = do
         fnTy = idType bndr
         (_, retTy) = splitFunTys (dropForAlls fnTy)
         mRetSchema = lookupSchemaType schemas retTy
+        (lams, body) = collectBinders rhs
+        valLams = [v | v <- lams, not (isTyVar v)]
+        localVars = S.fromList valLams
+        initDfEnv =
+            M.fromList
+                [ ( v
+                  , prefixSymState ("p" ++ show i ++ "_") "" (initStateFromSchema cfg topExprs sp)
+                  )
+                | (i, v) <- zip [(0 :: Int) ..] valLams
+                , Just sp <- [lookupSchemaType schemas (idType v)]
+                ]
     when (vcDebug cfg) $
         putMsg
             (text ("  bind " ++ fnName ++ " -> retSchema=" ++ show (fmap lsName mRetSchema)))
     case mRetSchema of
-        Nothing -> pure (Nothing, [])
+        Nothing
+            | not (M.null initDfEnv) && isTypedDfType retTy -> do
+                (mSt, callFailures) <-
+                    execDF cfg schemas topExprs localVars initDfEnv M.empty fnName fnSpan body
+                case mSt of
+                    Nothing -> pure (Just fnName, callFailures)
+                    Just finalSt -> do
+                        sideFailures <- checkSideObligs fnName fnSpan "<inferred>" finalSt
+                        pure (Just fnName, callFailures ++ sideFailures)
+            | otherwise -> pure (Nothing, [])
         Just retSpec -> do
-            let (lams, body) = collectBinders rhs
-                valLams = [v | v <- lams, not (isTyVar v)]
-                localVars = S.fromList valLams
-                initDfEnv =
-                    M.fromList
-                        [ ( v
-                          , prefixSymState ("p" ++ show i ++ "_") "" (initStateFromSchema cfg topExprs sp)
-                          )
-                        | (i, v) <- zip [(0 :: Int) ..] valLams
-                        , Just sp <- [lookupSchemaType schemas (idType v)]
-                        ]
             (mSt, callFailures) <-
                 execDF cfg schemas topExprs localVars initDfEnv M.empty fnName fnSpan body
             case mSt of
@@ -1089,6 +1130,12 @@ verifyBind cfg schemas topExprs (bndr, rhs) = do
                     retFailures <-
                         checkStateAgainstSchema cfg topExprs fnName fnSpan retSpec finalSt
                     pure (Just fnName, callFailures ++ retFailures)
+
+isTypedDfType :: Type -> Bool
+isTypedDfType ty = case snd (splitForAllTyCoVars ty) of
+    TyConApp tc [_] ->
+        occNameString (getOccName tc) `elem` ["TypedDataFrame", "TypedLazyDataFrame"]
+    _ -> False
 
 -- * Recognizing TypedDataFrame <Schema> and column types
 
@@ -5199,7 +5246,18 @@ checkSideObligs ::
 checkSideObligs fnName mSpan schemaName st = do
     sideFailures <- forM (stObligs st) $ \(obCat, desc, preAsserts, obSmt) -> do
         res <- liftIO (checkObligation (SmtQuery (stVars st) preAsserts obSmt))
-        pure $ toFailure fnName mSpan schemaName obCat desc Nothing Nothing st res
+        pure $
+            toFailureForOblig
+                (Just obSmt)
+                fnName
+                mSpan
+                schemaName
+                obCat
+                desc
+                Nothing
+                Nothing
+                st
+                res
     pure (catMaybes sideFailures)
 
 checkStateAgainstSchema ::
@@ -5252,39 +5310,52 @@ checkExprAgainstState ::
     CoreExpr ->
     CoreM [VerifyFailure]
 checkExprAgainstState cfg exprEnv topExprs fnName mSpan schemaName origin st ruleExpr =
-    case coreToSmtEx cfg exprEnv topExprs st ruleExpr of
-        Nothing ->
-            pure
-                [ VerifyFailure
-                    { vfFunc = fnName
-                    , vfSpan = mSpan
-                    , vfSchema = schemaName
-                    , vfColumn = origin
-                    , vfRequired = "<untranslatable predicate>"
-                    , vfDerived = M.lookup origin (stDerived st)
-                    , vfModel = []
-                    , vfNote = Just "Target predicate could not be translated to SMT (fail-closed)."
-                    }
-                ]
-        Just r -> do
-            let st' = mergeExprAux r st
-            ruleSideFs <- forM (trObligs r) $ \(obCat, desc, rObSmt) -> do
-                res <- liftIO (checkObligation (SmtQuery (stVars st') (stAsserts st') rObSmt))
-                pure $ toFailure fnName mSpan schemaName obCat desc Nothing Nothing st' res
-            res <-
-                liftIO (checkObligation (SmtQuery (stVars st') (stAsserts st') (trSmt r)))
-            let mainF =
-                    toFailure
-                        fnName
-                        mSpan
-                        schemaName
-                        origin
-                        (trPretty r)
-                        (M.lookup origin (stDerived st))
-                        Nothing
-                        st'
-                        res
-            pure (catMaybes (ruleSideFs ++ [mainF]))
+    let (baseCol, _) = splitProvenance origin
+     in case coreToSmtEx cfg exprEnv topExprs st ruleExpr of
+            Nothing ->
+                pure
+                    [ VerifyFailure
+                        { vfFunc = fnName
+                        , vfSpan = mSpan
+                        , vfSchema = schemaName
+                        , vfColumn = origin
+                        , vfRequired = "<untranslatable predicate>"
+                        , vfDerived = M.lookup baseCol (stDerived st)
+                        , vfModel = []
+                        , vfNote = Just "Target predicate could not be translated to SMT (fail-closed)."
+                        }
+                    ]
+            Just r -> do
+                let st' = mergeExprAux r st
+                ruleSideFs <- forM (trObligs r) $ \(obCat, desc, rObSmt) -> do
+                    res <- liftIO (checkObligation (SmtQuery (stVars st') (stAsserts st') rObSmt))
+                    pure $
+                        toFailureForOblig
+                            (Just rObSmt)
+                            fnName
+                            mSpan
+                            schemaName
+                            obCat
+                            desc
+                            Nothing
+                            Nothing
+                            st'
+                            res
+                res <-
+                    liftIO (checkObligation (SmtQuery (stVars st') (stAsserts st') (trSmt r)))
+                let mainF =
+                        toFailureForOblig
+                            (Just (trSmt r))
+                            fnName
+                            mSpan
+                            schemaName
+                            origin
+                            (trPretty r)
+                            (M.lookup baseCol (stDerived st))
+                            Nothing
+                            st'
+                            res
+                pure (catMaybes (ruleSideFs ++ [mainF]))
 
 checkConstraintsAgainstState ::
     VerifyConfig ->
@@ -5466,10 +5537,25 @@ toFailure ::
     SymState ->
     SmtResult ->
     Maybe VerifyFailure
-toFailure _ _ _ _ _ _ _ _ Proven = Nothing
-toFailure fn sp sch col req drv note st (Counterexample model) =
-    Just (VerifyFailure fn sp sch col req drv (relevantModel st model) note)
-toFailure fn sp sch col req drv _ _ (SolverUnknown errMsg) =
+toFailure = toFailureForOblig Nothing
+
+toFailureForOblig ::
+    Maybe String ->
+    String ->
+    Maybe String ->
+    String ->
+    String ->
+    String ->
+    Maybe String ->
+    Maybe String ->
+    SymState ->
+    SmtResult ->
+    Maybe VerifyFailure
+toFailureForOblig _ _ _ _ _ _ _ _ _ Proven = Nothing
+toFailureForOblig mOb fn sp sch col req drv note st (Counterexample model) =
+    Just
+        (VerifyFailure fn sp sch col req drv (relevantModelForOblig st mOb model) note)
+toFailureForOblig _ fn sp sch col req drv _ _ (SolverUnknown errMsg) =
     Just
         ( VerifyFailure
             fn
@@ -5481,16 +5567,245 @@ toFailure fn sp sch col req drv _ _ (SolverUnknown errMsg) =
             []
             (Just ("Z3 returned unknown: " ++ errMsg))
         )
-toFailure fn sp sch col req drv _ _ (SolverError errMsg) =
+toFailureForOblig _ fn sp sch col req drv _ _ (SolverError errMsg) =
     Just (VerifyFailure fn sp sch col req drv [] (Just ("Z3 error: " ++ errMsg)))
 
-relevantModel :: SymState -> [(String, String)] -> [(String, String)]
-relevantModel st model =
+relevantModelForOblig ::
+    SymState -> Maybe String -> [(String, String)] -> [(String, String)]
+relevantModelForOblig st mOb model =
     let m = M.fromList model
-     in [ (M.findWithDefault (svName v) (svName v) (stVarLabels st), val)
-        | v <- stVars st
-        , Just val <- [M.lookup (svName v) m]
-        ]
+        allVarNames = S.fromList (map svName (stVars st))
+        slicedVars = case mOb of
+            Nothing -> allVarNames
+            Just obSmt ->
+                let seed = S.intersection allVarNames (smtIdentTokens obSmt)
+                    depMap = buildDefDeps allVarNames (stAsserts st)
+                    reached = reachDeps depMap seed
+                 in if S.null reached then allVarNames else reached
+        entries =
+            [ ( M.findWithDefault (svName v) (svName v) (stVarLabels st)
+              , formatModelValForSort (svSort v) val
+              )
+            | v <- stVars st
+            , S.member (svName v) slicedVars
+            , Just val <- [M.lookup (svName v) m]
+            ]
+     in if null entries
+            then
+                [ ( M.findWithDefault (svName v) (svName v) (stVarLabels st)
+                  , formatModelValForSort (svSort v) val
+                  )
+                | v <- stVars st
+                , Just val <- [M.lookup (svName v) m]
+                ]
+            else entries
+
+-- | Extract identifier tokens from an SMT-LIB2 S-expression (ignoring string
+smtIdentTokens :: String -> S.Set String
+smtIdentTokens = go S.empty
+  where
+    go acc [] = acc
+    go acc ('"' : rest) = go acc (skipStr rest)
+    go acc (c : cs)
+        | isIdentStart c =
+            let (tok, rest) = span isIdentChar (c : cs)
+             in go (S.insert tok acc) rest
+        | otherwise = go acc cs
+    skipStr [] = []
+    skipStr ('"' : '"' : rest) = skipStr rest
+    skipStr ('"' : rest) = rest
+    skipStr (_ : rest) = skipStr rest
+    isIdentStart ch = isAlphaNum ch || ch == '_'
+    isIdentChar ch = isAlphaNum ch || ch == '_'
+
+-- | Map each SSA variable defined by @(= v rhs)@ to the variables referenced in
+buildDefDeps :: S.Set String -> [String] -> M.Map String (S.Set String)
+buildDefDeps allVars = foldl addAssert M.empty
+  where
+    addAssert mp a = case stripPrefixStr "(= " a of
+        Just rest ->
+            let (lhs, rhs) = span (\c -> isAlphaNum c || c == '_') rest
+             in if not (null lhs) && S.member lhs allVars
+                    then
+                        let refs = S.delete lhs (S.intersection allVars (smtIdentTokens rhs))
+                         in M.insertWith S.union lhs refs mp
+                    else mp
+        Nothing -> mp
+
+stripPrefixStr :: String -> String -> Maybe String
+stripPrefixStr [] ys = Just ys
+stripPrefixStr (x : xs) (y : ys) | x == y = stripPrefixStr xs ys
+stripPrefixStr _ _ = Nothing
+
+reachDeps :: M.Map String (S.Set String) -> S.Set String -> S.Set String
+reachDeps depMap = go
+  where
+    go seen =
+        let next =
+                S.unions
+                    [ M.findWithDefault S.empty v depMap
+                    | v <- S.toList seen
+                    ]
+            grown = S.union seen next
+         in if S.size grown == S.size seen then seen else go grown
+
+-- | Split @"col | via domain Positive, included from Catalog"@ into @("col"
+splitProvenance :: String -> (String, Maybe String)
+splitProvenance s = case findSep s of
+    Nothing -> (s, Nothing)
+    Just (a, b) -> (a, Just b)
+  where
+    findSep [] = Nothing
+    findSep (' ' : '|' : ' ' : rest) = Just ("", rest)
+    findSep (c : cs) = case findSep cs of
+        Nothing -> Nothing
+        Just (a, b) -> Just (c : a, b)
+
+isInfixStr :: String -> String -> Bool
+isInfixStr needle haystack = any (isPrefixStr needle) (tailsStr haystack)
+  where
+    isPrefixStr [] _ = True
+    isPrefixStr (x : xs) (y : ys) = x == y && isPrefixStr xs ys
+    isPrefixStr _ [] = False
+    tailsStr [] = [[]]
+    tailsStr xs@(_ : t) = xs : tailsStr t
+
+-- | Classify a 'VerifyFailure' into @(errorCode, title, repairDirectives)@
+classifyAndRepair :: VerifyFailure -> (String, String, [String])
+classifyAndRepair f =
+    let (col, mProv) = splitProvenance (vfColumn f)
+        req = vfRequired f
+        fn = vfFunc f
+        sch = vfSchema f
+        provSuffix = maybe "" (\p -> " (" ++ p ++ ")") mProv
+     in if col == "<schema>"
+            then
+                ( "DF-VERIFY-E013"
+                , "Contradictory refinements in schema `" ++ sch ++ "` (no valid row can exist)"
+                ,
+                    [ "Remove or relax one of the conflicting predicates in `[schema| "
+                        ++ sch
+                        ++ " ... |]`."
+                    , "If an included column's bound was tightened in a conflicting way, use `replace <col> : <Type> where ...`."
+                    ]
+                )
+            else
+                if col == "<division>" || isInfixStr "/= 0" req || isInfixStr "div by zero" req
+                    then
+                        ( "DF-VERIFY-E002"
+                        , "Possible division by zero"
+                        ,
+                            [ "Filter out zero divisors BEFORE the division in `"
+                                ++ fn
+                                ++ "`: `& T.filter (T.col @\"<divisor>\" ./=. 0)`"
+                            , "Or guard the division with `T.ifThenElse (T.col @\"<divisor>\" .==. 0) (T.lit 0) (<num> / T.col @\"<divisor>\")`."
+                            , "Or strengthen the divisor column in the input schema to exclude 0."
+                            ]
+                        )
+                    else
+                        if col == "<overflow>" || isInfixStr "integer overflow" req
+                            then
+                                ( "DF-VERIFY-E003"
+                                , "Fixed-width integer overflow"
+                                ,
+                                    [ "Filter inputs to safe bounds BEFORE the arithmetic in `" ++ fn ++ "`."
+                                    , "Or tighten upper/lower bounds on the input schema columns."
+                                    , "Or widen to `Integer` or `Double` (`T.toDouble`) before computing."
+                                    ]
+                                )
+                            else
+                                if isInfixStr "isJust" req || isInfixStr "fromJust" req
+                                    then
+                                        ( "DF-VERIFY-E004"
+                                        , "Nullable column may be Nothing"
+                                        ,
+                                            [ "Impute a valid default in `"
+                                                ++ fn
+                                                ++ "`: `& T.impute @\""
+                                                ++ col
+                                                ++ "\" <valid_default>`"
+                                            , "Or drop null rows before returning: `& T.filterJust @\"" ++ col ++ "\"`"
+                                            ]
+                                        )
+                                    else
+                                        if isInfixStr "unique:" col
+                                            || col == "nrows"
+                                            || isInfixStr "increasing" req
+                                            || isInfixStr "decreasing" req
+                                            || isInfixStr "covers " req
+                                            || isInfixStr "noDateGaps" req
+                                            || isInfixStr "rollingZScore" req
+                                            then
+                                                ( "DF-VERIFY-E005"
+                                                , "Table constraint not statically guaranteed"
+                                                ,
+                                                    [ "Establish the constraint in `"
+                                                        ++ fn
+                                                        ++ "` (e.g. `T.distinct`, `T.sortBy`, or `sameRowCount` after a 1-to-1 `leftJoin`)."
+                                                    , "Or validate empirically at runtime with `enforce [...]` / `enforceChecked [...]`."
+                                                    ]
+                                                )
+                                            else
+                                                if col == "<pipeline>"
+                                                    || col == "<call>"
+                                                    || isInfixStr "untranslatable" req
+                                                    || maybe False (isInfixStr "fail-closed") (vfNote f)
+                                                    then
+                                                        ( "DF-VERIFY-E006"
+                                                        , "Pipeline cannot be statically verified (fail-closed)"
+                                                        ,
+                                                            [ "Ingest untyped data with `freeze @" ++ sch ++ "` instead of `unsafeFreeze`."
+                                                            , "Or validate the output at runtime with `validate @"
+                                                                ++ sch
+                                                                ++ "` / `enforceChecked [...]`."
+                                                            , "Or mark an intentional trusted boundary explicitly with `assumeVerified`."
+                                                            ]
+                                                        )
+                                                    else case vfDerived f of
+                                                        Just _ ->
+                                                            ( "DF-VERIFY-E001"
+                                                            , "Postcondition might fail"
+                                                            ,
+                                                                [ "Clamp or cap `"
+                                                                    ++ col
+                                                                    ++ "` in `"
+                                                                    ++ fn
+                                                                    ++ "` (e.g. `TE.min` / `TE.max` / `T.ifThenElse`) so `"
+                                                                    ++ req
+                                                                    ++ "` always holds."
+                                                                , "Or filter rows in `"
+                                                                    ++ fn
+                                                                    ++ "` before returning: `& T.filter (<predicate establishing "
+                                                                    ++ req
+                                                                    ++ ">)`"
+                                                                , "Or relax `"
+                                                                    ++ req
+                                                                    ++ "` in schema `"
+                                                                    ++ sch
+                                                                    ++ "`"
+                                                                    ++ provSuffix
+                                                                    ++ "."
+                                                                ]
+                                                            )
+                                                        Nothing ->
+                                                            ( "DF-VERIFY-E001"
+                                                            , "Postcondition might fail"
+                                                            ,
+                                                                [ "Add a filter in `"
+                                                                    ++ fn
+                                                                    ++ "` to establish `"
+                                                                    ++ req
+                                                                    ++ "` (e.g. `& T.filter (...)`)."
+                                                                , "Or strengthen the input schema so `" ++ req ++ "` holds on all input rows."
+                                                                , "Or relax `"
+                                                                    ++ req
+                                                                    ++ "` in schema `"
+                                                                    ++ sch
+                                                                    ++ "`"
+                                                                    ++ provSuffix
+                                                                    ++ "."
+                                                                ]
+                                                            )
 
 -- * Human-readable & JSON diagnostics
 
@@ -5505,25 +5820,60 @@ renderFailures fs =
             ++ concatMap renderOne fs
   where
     renderOne f =
-        [ text
-            ("  Function: " ++ vfFunc f ++ maybe "" (\s -> " (" ++ s ++ ")") (vfSpan f))
-        , text ("  Schema:   " ++ vfSchema f ++ " (column: " ++ vfColumn f ++ ")")
-        , text ("  Required: " ++ vfRequired f)
-        ]
-            ++ maybe
-                []
-                (\d -> [text ("  Derived:  " ++ vfColumn f ++ " = " ++ d)])
-                (vfDerived f)
-            ++ maybe [] (\n -> [text ("  Note:     " ++ n)]) (vfNote f)
-            ++ ( if null (vfModel f)
-                    then []
-                    else
-                        text "  Counterexample:"
-                            : [text ("    " ++ pad 24 k ++ " = " ++ v) | (k, v) <- vfModel f]
-               )
-            ++ [text ""]
+        let (col, mProv) = splitProvenance (vfColumn f)
+            (errCode, title, repairs) = classifyAndRepair f
+            (computedVars, inputVars) = partitionComputed (vfModel f)
+         in [ text ("[" ++ errCode ++ "] " ++ title)
+            , text
+                ( "  Location:   "
+                    ++ maybe "" (++ " ") (vfSpan f)
+                    ++ "in function `"
+                    ++ vfFunc f
+                    ++ "`"
+                )
+            , text ("  Target:     schema `" ++ vfSchema f ++ "`, column `" ++ col ++ "`")
+            , text
+                ( "  Violated:   "
+                    ++ vfRequired f
+                    ++ maybe "" (\p -> "  (" ++ p ++ ")") mProv
+                )
+            ]
+                ++ maybe
+                    []
+                    (\d -> [text ("  Expression: " ++ col ++ " = " ++ d)])
+                    (vfDerived f)
+                ++ maybe [] (\n -> [text ("  Note:       " ++ n)]) (vfNote f)
+                ++ ( if null (vfModel f)
+                        then []
+                        else
+                            text "  Counterexample:"
+                                : [ text
+                                        ( "    Input row:  "
+                                            ++ intercalate ", " [k ++ " = " ++ v | (k, v) <- inputVars]
+                                        )
+                                  | not (null inputVars)
+                                  ]
+                                ++ [ text
+                                        ( "    Computed:   "
+                                            ++ intercalate ", " [k ++ " = " ++ v | (k, v) <- computedVars]
+                                        )
+                                   | not (null computedVars)
+                                   ]
+                   )
+                ++ ( if null repairs
+                        then []
+                        else
+                            text "  Repair (choose one):"
+                                : [ text ("    " ++ show idx ++ ". " ++ r)
+                                  | (idx, r) <- zip [(1 :: Int) ..] repairs
+                                  ]
+                   )
+                ++ [text ""]
 
-    pad n s = s ++ replicate (max 1 (n - length s)) ' '
+    partitionComputed [] = ([], [])
+    partitionComputed (kv@(k, _) : rest) =
+        let (cs, is) = partitionComputed rest
+         in if isInfixStr " (" k then (kv : cs, is) else (cs, kv : is)
 
 renderFailuresJson :: [VerifyFailure] -> SDoc
 renderFailuresJson fs =
@@ -5534,21 +5884,27 @@ renderFailuresJson fs =
         )
   where
     one f =
-        "{"
-            ++ intercalate
-                ","
-                [ "\"function\":" ++ jStr (vfFunc f)
-                , "\"span\":" ++ maybe "null" jStr (vfSpan f)
-                , "\"schema\":" ++ jStr (vfSchema f)
-                , "\"column\":" ++ jStr (vfColumn f)
-                , "\"required\":" ++ jStr (vfRequired f)
-                , "\"derived\":" ++ maybe "null" jStr (vfDerived f)
-                , "\"note\":" ++ maybe "null" jStr (vfNote f)
-                , "\"counterexample\":{"
-                    ++ intercalate "," [jStr k ++ ":" ++ jStr v | (k, v) <- vfModel f]
-                    ++ "}"
-                ]
-            ++ "}"
+        let (col, mProv) = splitProvenance (vfColumn f)
+            (errCode, title, repairs) = classifyAndRepair f
+         in "{"
+                ++ intercalate
+                    ","
+                    [ "\"error_code\":" ++ jStr errCode
+                    , "\"title\":" ++ jStr title
+                    , "\"function\":" ++ jStr (vfFunc f)
+                    , "\"span\":" ++ maybe "null" jStr (vfSpan f)
+                    , "\"schema\":" ++ jStr (vfSchema f)
+                    , "\"column\":" ++ jStr col
+                    , "\"provenance\":" ++ maybe "null" jStr mProv
+                    , "\"required\":" ++ jStr (vfRequired f)
+                    , "\"derived\":" ++ maybe "null" jStr (vfDerived f)
+                    , "\"note\":" ++ maybe "null" jStr (vfNote f)
+                    , "\"counterexample\":{"
+                        ++ intercalate "," [jStr k ++ ":" ++ jStr v | (k, v) <- vfModel f]
+                        ++ "}"
+                    , "\"repairs\":[" ++ intercalate "," (map jStr repairs) ++ "]"
+                    ]
+                ++ "}"
 
 renderWarningJson :: String -> Maybe String -> String -> String -> SDoc
 renderWarningJson fn sp flt msgStr =

@@ -59,7 +59,7 @@ import Control.Exception (Exception)
 import Data.Int (Int16, Int32, Int64, Int8)
 import Data.Kind (Type)
 import Data.List (intercalate)
-import Data.Maybe (catMaybes, isNothing, mapMaybe)
+import Data.Maybe (catMaybes)
 import Data.Proxy (Proxy (..))
 import qualified Data.Set as S
 import qualified Data.Text as T
@@ -69,15 +69,12 @@ import Data.Time (
     addGregorianMonthsClip,
     addGregorianYearsClip,
  )
-import Data.Type.Equality (testEquality, type (:~:) (Refl))
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word16, Word32, Word64, Word8)
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
-import Type.Reflection (typeRep)
 
 import qualified DataFrame.Internal.Column as C
-import DataFrame.Internal.Column.Bitmap (Bitmap, bitmapTestBit)
 import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Internal.Grouping as G
 import DataFrame.Internal.Interpreter (Ctx (..), Value (..), eval)
@@ -489,7 +486,9 @@ checkUnique df policy cols
          in if dfRows subDf <= 1
                 then []
                 else
-                    let (D.Grouped _ _ vis os _) = G.groupBy cols subDf
+                    let gl = G.materializeGroupLayout (G.groupBy cols subDf)
+                        vis = G.glGroupedRows gl
+                        os = G.glGroupOffsets gl
                         nGroups = VU.length os - 1
                      in if nGroups == dfRows subDf
                             then []
@@ -526,37 +525,34 @@ checkOrdered df colName isAsc isStrict =
                 ]
 
 checkColOrdered :: C.Column -> Bool -> Bool -> [Int]
-checkColOrdered col isAsc isStrict = case col of
-    C.UnboxedColumn mBm (v :: VU.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int) -> scanUnboxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int8) -> scanUnboxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int16) -> scanUnboxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int32) -> scanUnboxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int64) -> scanUnboxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word) -> scanUnboxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word8) -> scanUnboxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word16) -> scanUnboxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word32) -> scanUnboxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word64) -> scanUnboxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Double) -> scanUnboxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Float) -> scanUnboxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Bool) -> scanUnboxed mBm v
-    C.BoxedColumn mBm (v :: V.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) -> scanBoxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Day) -> scanBoxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Integer) -> scanBoxed mBm v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Int)) ->
-            scanMaybeBoxed v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Double)) ->
-            scanMaybeBoxed v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe T.Text)) ->
-            scanMaybeBoxed v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Day)) ->
-            scanMaybeBoxed v
-    _ -> case C.toVector @T.Text @V.Vector col of
-        Right v -> scanBoxed Nothing v
-        Left _ -> []
+checkColOrdered col isAsc isStrict =
+    firstMatch
+        [ scanU <$> C.toVector @Int @VU.Vector col
+        , scanU <$> C.toVector @Int8 @VU.Vector col
+        , scanU <$> C.toVector @Int16 @VU.Vector col
+        , scanU <$> C.toVector @Int32 @VU.Vector col
+        , scanU <$> C.toVector @Int64 @VU.Vector col
+        , scanU <$> C.toVector @Word @VU.Vector col
+        , scanU <$> C.toVector @Word8 @VU.Vector col
+        , scanU <$> C.toVector @Word16 @VU.Vector col
+        , scanU <$> C.toVector @Word32 @VU.Vector col
+        , scanU <$> C.toVector @Word64 @VU.Vector col
+        , scanU <$> C.toVector @Double @VU.Vector col
+        , scanU <$> C.toVector @Float @VU.Vector col
+        , scanU <$> C.toVector @Bool @VU.Vector col
+        , scanB <$> C.toVector @T.Text @V.Vector col
+        , scanB <$> C.toVector @Day @V.Vector col
+        , scanB <$> C.toVector @Integer @V.Vector col
+        , scanMaybeB <$> C.toVector @(Maybe Int) @V.Vector col
+        , scanMaybeB <$> C.toVector @(Maybe Double) @V.Vector col
+        , scanMaybeB <$> C.toVector @(Maybe T.Text) @V.Vector col
+        , scanMaybeB <$> C.toVector @(Maybe Day) @V.Vector col
+        ]
   where
+    firstMatch [] = []
+    firstMatch (Right res : _) = res
+    firstMatch (Left _ : rest) = firstMatch rest
+
     ok :: (Ord x) => x -> x -> Bool
     ok a b = case (isAsc, isStrict) of
         (True, True) -> a < b
@@ -564,42 +560,22 @@ checkColOrdered col isAsc isStrict = case col of
         (False, True) -> a > b
         (False, False) -> a >= b
 
-    scanUnboxed :: (Ord x, VU.Unbox x) => Maybe Bitmap -> VU.Vector x -> [Int]
-    scanUnboxed mBm vec =
-        let n = VU.length vec
-            go _ [] = []
-            go Nothing ((_, x) : rest) = go (Just x) rest
-            go (Just prev) ((i, x) : rest) =
-                if ok prev x then go (Just x) rest else i : go (Just x) rest
-            valid =
-                [ (i, vec VU.! i)
-                | i <- [0 .. n - 1]
-                , maybe True (`bitmapTestBit` i) mBm
-                ]
-         in go Nothing valid
+    scanPairs :: (Ord x) => [(Int, x)] -> [Int]
+    scanPairs = go Nothing
+      where
+        go _ [] = []
+        go Nothing ((_, x) : rest) = go (Just x) rest
+        go (Just prev) ((i, x) : rest) =
+            if ok prev x then go (Just x) rest else i : go (Just x) rest
 
-    scanBoxed :: (Ord x) => Maybe Bitmap -> V.Vector x -> [Int]
-    scanBoxed mBm vec =
-        let n = V.length vec
-            go _ [] = []
-            go Nothing ((_, x) : rest) = go (Just x) rest
-            go (Just prev) ((i, x) : rest) =
-                if ok prev x then go (Just x) rest else i : go (Just x) rest
-            valid =
-                [ (i, vec V.! i)
-                | i <- [0 .. n - 1]
-                , maybe True (`bitmapTestBit` i) mBm
-                ]
-         in go Nothing valid
+    scanU :: (Ord x, VU.Unbox x) => VU.Vector x -> [Int]
+    scanU vec = scanPairs [(i, vec VU.! i) | i <- [0 .. VU.length vec - 1]]
 
-    scanMaybeBoxed :: (Ord x) => V.Vector (Maybe x) -> [Int]
-    scanMaybeBoxed vec =
-        let valid = [(i, x) | (i, Just x) <- zip [0 :: Int ..] (V.toList vec)]
-            go _ [] = []
-            go Nothing ((_, x) : rest) = go (Just x) rest
-            go (Just prev) ((i, x) : rest) =
-                if ok prev x then go (Just x) rest else i : go (Just x) rest
-         in go Nothing valid
+    scanB :: (Ord x) => V.Vector x -> [Int]
+    scanB vec = scanPairs [(i, vec V.! i) | i <- [0 .. V.length vec - 1]]
+
+    scanMaybeB :: (Ord x) => V.Vector (Maybe x) -> [Int]
+    scanMaybeB vec = scanPairs [(i, x) | (i, Just x) <- zip [0 :: Int ..] (V.toList vec)]
 
 checkCovers :: D.DataFrame -> T.Text -> [TableLit] -> [Violation]
 checkCovers df colName expected =
@@ -707,7 +683,9 @@ checkPerGroup :: D.DataFrame -> [T.Text] -> Constraint cols -> [Violation]
 checkPerGroup df keys inner
     | dfRows df == 0 = []
     | otherwise =
-        let (D.Grouped _ _ vis os _) = G.groupBy keys df
+        let gl = G.materializeGroupLayout (G.groupBy keys df)
+            vis = G.glGroupedRows gl
+            os = G.glGroupOffsets gl
             nGroups = VU.length os - 1
             checkOne g =
                 let s = os VU.! g
@@ -726,18 +704,8 @@ checkPerGroup df keys inner
 
 rowIsNull :: D.DataFrame -> T.Text -> Int -> Bool
 rowIsNull df colName i = case D.getColumn colName df of
-    Just (C.UnboxedColumn (Just bm) _) -> not (bitmapTestBit bm i)
-    Just (C.BoxedColumn (Just bm) _) -> not (bitmapTestBit bm i)
-    Just (C.BoxedColumn Nothing (v :: V.Vector a))
-        | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Int)) ->
-            isNothing (v V.! i)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Double)) ->
-            isNothing (v V.! i)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe T.Text)) ->
-            isNothing (v V.! i)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Day)) ->
-            isNothing (v V.! i)
-    _ -> False
+    Just col -> not (C.validityIsValidAt (C.columnValidity col) i)
+    Nothing -> False
 
 gatherRows :: VU.Vector Int -> D.DataFrame -> D.DataFrame
 gatherRows ixs df =
@@ -764,84 +732,58 @@ columnTableLits :: C.Column -> [TableLit]
 columnTableLits col = catMaybes (columnMaybeTableLits (C.columnLength col) col)
 
 columnMaybeTableLits :: Int -> C.Column -> [Maybe TableLit]
-columnMaybeTableLits n col = case col of
-    C.UnboxedColumn mBm (v :: VU.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int) ->
-            unboxedLits mBm (TLInt . fromIntegral) v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int8) ->
-            unboxedLits mBm (TLInt . fromIntegral) v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int16) ->
-            unboxedLits mBm (TLInt . fromIntegral) v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int32) ->
-            unboxedLits mBm (TLInt . fromIntegral) v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int64) ->
-            unboxedLits mBm (TLInt . fromIntegral) v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word) ->
-            unboxedLits mBm (TLInt . fromIntegral) v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word8) ->
-            unboxedLits mBm (TLInt . fromIntegral) v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word16) ->
-            unboxedLits mBm (TLInt . fromIntegral) v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word32) ->
-            unboxedLits mBm (TLInt . fromIntegral) v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word64) ->
-            unboxedLits mBm (TLInt . fromIntegral) v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Double) ->
-            unboxedLits mBm TLDouble v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Float) ->
-            unboxedLits mBm (TLDouble . realToFrac) v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Bool) ->
-            unboxedLits mBm TLBool v
-    C.BoxedColumn mBm (v :: V.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) ->
-            boxedLits mBm TLText v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Integer) ->
-            boxedLits mBm TLInt v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Day) ->
-            boxedLits mBm (TLDay . toModifiedJulianDay) v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe T.Text)) ->
-            map (fmap TLText) (V.toList v)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Int)) ->
-            map (fmap (TLInt . fromIntegral)) (V.toList v)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Double)) ->
-            map (fmap TLDouble) (V.toList v)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Day)) ->
-            map (fmap (TLDay . toModifiedJulianDay)) (V.toList v)
-    _ -> case C.toVector @T.Text @V.Vector col of
-        Right v -> map (Just . TLText) (V.toList v)
-        Left _ -> replicate n Nothing
+columnMaybeTableLits n col =
+    firstMatch
+        [ map (Just . TLInt . fromIntegral) . VU.toList <$> C.toVector @Int @VU.Vector col
+        , map (Just . TLInt . fromIntegral) . VU.toList
+            <$> C.toVector @Int8 @VU.Vector col
+        , map (Just . TLInt . fromIntegral) . VU.toList
+            <$> C.toVector @Int16 @VU.Vector col
+        , map (Just . TLInt . fromIntegral) . VU.toList
+            <$> C.toVector @Int32 @VU.Vector col
+        , map (Just . TLInt . fromIntegral) . VU.toList
+            <$> C.toVector @Int64 @VU.Vector col
+        , map (Just . TLInt . fromIntegral) . VU.toList
+            <$> C.toVector @Word @VU.Vector col
+        , map (Just . TLInt . fromIntegral) . VU.toList
+            <$> C.toVector @Word8 @VU.Vector col
+        , map (Just . TLInt . fromIntegral) . VU.toList
+            <$> C.toVector @Word16 @VU.Vector col
+        , map (Just . TLInt . fromIntegral) . VU.toList
+            <$> C.toVector @Word32 @VU.Vector col
+        , map (Just . TLInt . fromIntegral) . VU.toList
+            <$> C.toVector @Word64 @VU.Vector col
+        , map (Just . TLDouble) . VU.toList <$> C.toVector @Double @VU.Vector col
+        , map (Just . TLDouble . realToFrac) . VU.toList
+            <$> C.toVector @Float @VU.Vector col
+        , map (Just . TLBool) . VU.toList <$> C.toVector @Bool @VU.Vector col
+        , map (Just . TLText) . V.toList <$> C.toVector @T.Text @V.Vector col
+        , map (Just . TLInt) . V.toList <$> C.toVector @Integer @V.Vector col
+        , map (Just . TLDay . toModifiedJulianDay) . V.toList
+            <$> C.toVector @Day @V.Vector col
+        , map (fmap TLText) . V.toList <$> C.toVector @(Maybe T.Text) @V.Vector col
+        , map (fmap (TLInt . fromIntegral)) . V.toList
+            <$> C.toVector @(Maybe Int) @V.Vector col
+        , map (fmap TLDouble) . V.toList <$> C.toVector @(Maybe Double) @V.Vector col
+        , map (fmap (TLDay . toModifiedJulianDay)) . V.toList
+            <$> C.toVector @(Maybe Day) @V.Vector col
+        ]
   where
-    unboxedLits mBm f vec =
-        [ if maybe True (`bitmapTestBit` i) mBm then Just (f (vec VU.! i)) else Nothing
-        | i <- [0 .. VU.length vec - 1]
-        ]
-    boxedLits mBm f vec =
-        [ if maybe True (`bitmapTestBit` i) mBm then Just (f (vec V.! i)) else Nothing
-        | i <- [0 .. V.length vec - 1]
-        ]
+    firstMatch [] = replicate n Nothing
+    firstMatch (Right res : _) = res
+    firstMatch (Left _ : rest) = firstMatch rest
 
 extractDays :: C.Column -> [Day]
-extractDays col = case col of
-    C.BoxedColumn mBm (v :: V.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Day) ->
-            [v V.! i | i <- [0 .. V.length v - 1], maybe True (`bitmapTestBit` i) mBm]
-        | Just Refl <- testEquality (typeRep @a) (typeRep @(Maybe Day)) ->
-            catMaybes (V.toList v)
-    _ -> []
+extractDays col = case C.toVector @Day @V.Vector col of
+    Right v -> V.toList v
+    Left _ -> case C.toVector @(Maybe Day) @V.Vector col of
+        Right v -> catMaybes (V.toList v)
+        Left _ -> []
 
 extractDoubles :: C.Column -> Maybe (VU.Vector Double)
-extractDoubles col = case col of
-    C.UnboxedColumn Nothing (v :: VU.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Double) -> Just v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Float) ->
-            Just (VU.map realToFrac v)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int) ->
-            Just (VU.map fromIntegral v)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int64) ->
-            Just (VU.map fromIntegral v)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int32) ->
-            Just (VU.map fromIntegral v)
-    _ -> Nothing
+extractDoubles col = case C.toDoubleVector col of
+    Right v -> Just v
+    Left _ -> Nothing
 
 showLit :: TableLit -> String
 showLit (TLInt n) = show n

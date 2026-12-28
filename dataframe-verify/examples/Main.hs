@@ -7,17 +7,14 @@
 
 {-# HLINT ignore "Unused LANGUAGE pragma" #-}
 
--- | Real-world verified TypedDataFrame pipelines.
 module Main (main) where
 
 import Data.Function ((&))
 import qualified Data.Text as Txt
 import qualified Data.Text.IO as TIO
-import qualified Data.Vector as V
-import qualified Data.Vector.Unboxed as VU
 
+import DataFrame ((=:))
 import DataFrame.IO.CSV (readCsv)
-import DataFrame.Internal.Column (Column (..))
 import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Typed.Aggregate as TA
 import DataFrame.Typed.Expr ((.&&.), (.<=.), (.>.), (.>=.))
@@ -28,16 +25,25 @@ import qualified DataFrame.Typed.Operations as T
 import DataFrame.Typed.Types (TypedDataFrame)
 import DataFrame.Verify
 
+-- * Shared Domain Refinements
+
+[domain|
+  Positive   x = Double where x > 0.0
+  NonNeg     x = Double where x >= 0.0
+  MerchantId m = Text   where m =~ "^M-[0-9]{4}$"
+  Region     r = Text   where r in ["US", "EU", "APAC"]
+|]
+
 -- * Example 1: Clinical Trial Eligibility & Renal-Adjusted Dosing
 
 [schema|
 ClinicalTrial where
-  patient_id  : Text   where length patient_id >= 4 && length patient_id <= 20
-  age         : Int    where 18 <= age && age <= 90
-  weight_kg   : Double where 30.0 <= weight_kg && weight_kg <= 250.0
-  creatinine  : Double where creatinine > 0.0
-  dose_mg     : Double where dose_mg > 0.0
-  max_dose_mg : Double where max_dose_mg > 0.0 && max_dose_mg <= 1000.0
+  patient_id  : Text     where length patient_id between (4, 20)
+  age         : Int      where age between (18, 90)
+  weight_kg   : Double   where weight_kg between (30.0, 250.0)
+  creatinine  : Positive
+  dose_mg     : Positive
+  max_dose_mg : Positive where max_dose_mg <= 1000.0
 
   where
     dose_mg <= max_dose_mg
@@ -45,16 +51,12 @@ ClinicalTrial where
 
 [schema|
 DosedCohort where
-  patient_id    : Text   where length patient_id >= 4 && length patient_id <= 20
-  age           : Int    where 21 <= age && age <= 90
-  weight_kg     : Double where 30.0 <= weight_kg && weight_kg <= 250.0
-  creatinine    : Double where creatinine >= 0.5
-  dose_mg       : Double where dose_mg > 0.0
-  max_dose_mg   : Double where max_dose_mg > 0.0 && max_dose_mg <= 1000.0
-  years_adult   : Int    where years_adult >= 3
+  include ClinicalTrial
+  years_adult : Int where years_adult >= 3
 
   where
-    dose_mg <= max_dose_mg
+    age >= 21
+    creatinine >= 0.5
 |]
 
 adjustClinicalDosing ::
@@ -78,11 +80,11 @@ adjustClinicalDosing df =
 
 [schema|
 Catalog where
-  sku           : Text   where length sku >= 3 && length sku <= 16
-  customer_age  : Int    where customer_age >= 18
-  unit_cost     : Double where unit_cost > 0.0
-  list_price    : Double where list_price > 0.0
-  discount_pct  : Double where 0.0 <= discount_pct && discount_pct <= 0.15
+  sku           : Text     where length sku between (3, 16)
+  customer_age  : Int      where customer_age >= 18
+  unit_cost     : Positive
+  list_price    : Positive
+  discount_pct  : Double   where discount_pct between (0.0, 0.15)
   is_enterprise : Bool
 
   where
@@ -91,14 +93,9 @@ Catalog where
 
 [schema|
 PricedCatalog where
-  sku           : Text   where length sku >= 3 && length sku <= 16
-  customer_age  : Int    where customer_age >= 18
-  unit_cost     : Double where unit_cost > 0.0
-  list_price    : Double where list_price > 0.0
-  discount_pct  : Double where 0.0 <= discount_pct && discount_pct <= 0.15
-  is_enterprise : Bool
-  net_price     : Double where net_price > 0.0
-  margin_pct    : Double where margin_pct >= 0.0
+  include Catalog
+  net_price  : Positive
+  margin_pct : NonNeg
 
   where
     net_price >= unit_cost
@@ -129,12 +126,12 @@ applyTieredPricing df =
 
 [schema|
 LoanApplications where
-  applicant_id   : Text   where length applicant_id >= 5 && length applicant_id <= 16
-  age            : Int    where 18 <= age && age <= 85
-  years_employed : Int    where years_employed >= 0
-  annual_income  : Double where annual_income > 0.0
-  monthly_debt   : Double where monthly_debt >= 0.0
-  loan_amount    : Double where loan_amount > 0.0
+  applicant_id   : Text     where length applicant_id between (5, 16)
+  age            : Int      where age between (18, 85)
+  years_employed : Int      where years_employed >= 0
+  annual_income  : Positive
+  monthly_debt   : NonNeg
+  loan_amount    : Positive
 
   where
     years_employed <= age - 14
@@ -142,18 +139,15 @@ LoanApplications where
 
 [schema|
 PrimeApproved where
-  applicant_id   : Text   where length applicant_id >= 5 && length applicant_id <= 16
-  age            : Int    where 21 <= age && age <= 85
-  years_employed : Int    where years_employed >= 2
-  annual_income  : Double where annual_income >= 36000.0
-  monthly_debt   : Double where monthly_debt >= 0.0
-  loan_amount    : Double where loan_amount > 0.0
+  include LoanApplications
   monthly_income : Double where monthly_income >= 3000.0
-  dti_ratio      : Double where 0.0 <= dti_ratio && dti_ratio <= 0.43
-  lti_ratio      : Double where lti_ratio > 0.0
+  dti_ratio      : Double where dti_ratio between (0.0, 0.43)
+  lti_ratio      : Positive
 
   where
-    years_employed <= age - 14
+    age >= 21
+    years_employed >= 2
+    annual_income >= 36000.0
 |]
 
 underwritePrime ::
@@ -178,8 +172,8 @@ underwritePrime df =
 
 [schema|
 MerchantDim where
-  merchant_id : Text   where merchant_id =~ "^M-[0-9]{4}$"
-  region      : Text   where region in ["US", "EU", "APAC"]
+  merchant_id : MerchantId
+  region      : Region
   fee_rate    : Double where fee_rate between (0.01, 0.15)
 
   table
@@ -189,10 +183,10 @@ MerchantDim where
 
 [schema|
 OrderFact where
-  order_id    : Int    where order_id >= 1
-  merchant_id : Text   where merchant_id =~ "^M-[0-9]{4}$"
-  sku         : Text   where sku like "SKU-%"
-  gross_amt   : Double where gross_amt between (10.0, 5000.0)
+  order_id    : Int        where order_id >= 1
+  merchant_id : MerchantId
+  sku         : Text       where sku like "SKU-%"
+  gross_amt   : Double     where gross_amt between (10.0, 5000.0)
 
   table
     countAll >= 1
@@ -201,10 +195,10 @@ OrderFact where
 
 [schema|
 RegionalSummary where
-  region       : Text   where region in ["US", "EU", "APAC"]
-  order_count  : Int    where order_count >= 1
-  avg_gross    : Double where avg_gross between (10.0, 5000.0)
-  total_gross  : Double where total_gross >= 10.0
+  region      : Region
+  order_count : Int      where order_count >= 1
+  avg_gross   : Double   where avg_gross between (10.0, 5000.0)
+  total_gross : Positive where total_gross >= 10.0
 
   table
     countAll >= 1
@@ -259,28 +253,16 @@ main = do
     putStrLn "\n=== 4. E-Commerce Order & Regional Revenue Reconciliation ==="
     let rawMerchants =
             D.fromColumns
-                [
-                    ( "merchant_id"
-                    , BoxedColumn Nothing (V.fromList ["M-1001", "M-1002" :: Txt.Text])
-                    )
-                , ("region", BoxedColumn Nothing (V.fromList ["US", "EU" :: Txt.Text]))
-                , ("fee_rate", UnboxedColumn Nothing (VU.fromList [0.05, 0.08 :: Double]))
+                [ "merchant_id" =: ["M-1001", "M-1002" :: Txt.Text]
+                , "region" =: ["US", "EU" :: Txt.Text]
+                , "fee_rate" =: [0.05, 0.08 :: Double]
                 ]
         rawOrders =
             D.fromColumns
-                [ ("order_id", UnboxedColumn Nothing (VU.fromList [101, 102, 103 :: Int]))
-                ,
-                    ( "merchant_id"
-                    , BoxedColumn Nothing (V.fromList ["M-1001", "M-1002", "M-1001" :: Txt.Text])
-                    )
-                ,
-                    ( "sku"
-                    , BoxedColumn Nothing (V.fromList ["SKU-A1", "SKU-B2", "SKU-C3" :: Txt.Text])
-                    )
-                ,
-                    ( "gross_amt"
-                    , UnboxedColumn Nothing (VU.fromList [120.0, 250.0, 80.0 :: Double])
-                    )
+                [ "order_id" =: [101, 102, 103 :: Int]
+                , "merchant_id" =: ["M-1001", "M-1002", "M-1001" :: Txt.Text]
+                , "sku" =: ["SKU-A1", "SKU-B2", "SKU-C3" :: Txt.Text]
+                , "gross_amt" =: [120.0, 250.0, 80.0 :: Double]
                 ]
     case (freeze @OrderFact rawOrders, freeze @MerchantDim rawMerchants) of
         (Right oDf, Right mDf) -> print (reconcileRegionalRevenue oDf mDf)

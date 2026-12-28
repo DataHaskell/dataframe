@@ -1,5 +1,7 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveDataTypeable #-}
+{-# LANGUAGE DeriveLift #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE KindSignatures #-}
@@ -9,9 +11,10 @@
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeOperators #-}
 
--- | @[schema| ... |]@ quasiquoter, runtime validation, and checkpoints.
+-- | @[domain| ... |]@ and @[schema| ... |]@ quasiquoters, runtime validation
 module DataFrame.Verify.Schema (
-    -- * Quasiquoter
+    -- * Quasiquoters
+    domain,
     schema,
 
     -- * Runtime boundary validation
@@ -35,7 +38,16 @@ module DataFrame.Verify.Schema (
     assumeVerified,
     renderVerifyError,
 
+    -- * Metadata types (used in TH annotations)
+    DomainSpec (..),
+    SchemaColSpec (..),
+    SchemaRuleSpec (..),
+    SchemaSpec (..),
+    SchemaItem (..),
+    ParsedSchema (..),
+
     -- * Exposed for testing
+    parseDomainBlock,
     parseSchemaBlock,
     compilePredToTH,
     compileTableClauseToTH,
@@ -43,19 +55,21 @@ module DataFrame.Verify.Schema (
 
 import Control.Exception (throw, throwIO)
 import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace, toLower)
+import Data.Data (Data)
 import Data.Kind (Type)
-import Data.List (dropWhileEnd)
+import Data.List (dropWhileEnd, intercalate, nub)
+import qualified Data.Map.Strict as M
 import Data.Ratio ((%))
+import qualified Data.Set as S
 import qualified Data.Text as T
-import Data.Type.Equality (testEquality, type (:~:) (Refl))
+import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import GHC.TypeLits (Symbol)
 import qualified Language.Haskell.TH as TH
 import Language.Haskell.TH.Quote (QuasiQuoter (..))
-import Type.Reflection (typeRep)
+import qualified Language.Haskell.TH.Syntax as THS
 
 import qualified DataFrame.Internal.Column as C
-import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
 import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Typed.Expr as TE
 import qualified DataFrame.Typed.Expr.Extra as TEX
@@ -150,26 +164,38 @@ validateWithConstraints rules cs typed =
         finiteViols :: [Violation]
         finiteViols = concatMap checkFinite (D.columnNames df)
         checkFinite name = case D.getColumn name df of
-            Just (C.UnboxedColumn mBm (vec :: VU.Vector c))
-                | Just Refl <- testEquality (typeRep @c) (typeRep @Double) ->
-                    mkFiniteViol name (badNonFinite mBm vec)
-                | Just Refl <- testEquality (typeRep @c) (typeRep @Float) ->
-                    mkFiniteViol name (badNonFinite mBm vec)
-            _ -> []
-        badNonFinite mBm =
-            VU.imapMaybe
-                ( \i x ->
-                    let isValid = maybe True (`bitmapTestBit` i) mBm
-                     in if isValid && (isNaN x || isInfinite x) then Just i else Nothing
-                )
+            Just col -> case C.toVector @Double @VU.Vector col of
+                Right vec -> mkFiniteViol name (badUnboxed vec)
+                Left _ -> case C.toVector @(Maybe Double) @V.Vector col of
+                    Right vec -> mkFiniteViol name (badMaybe vec)
+                    Left _ -> case C.toVector @Float @VU.Vector col of
+                        Right vec -> mkFiniteViol name (badUnboxed vec)
+                        Left _ -> case C.toVector @(Maybe Float) @V.Vector col of
+                            Right vec -> mkFiniteViol name (badMaybe vec)
+                            Left _ -> []
+            Nothing -> []
+        badUnboxed :: (RealFloat a, VU.Unbox a) => VU.Vector a -> [Int]
+        badUnboxed vec =
+            [ i
+            | i <- [0 .. VU.length vec - 1]
+            , let x = vec VU.! i
+            , isNaN x || isInfinite x
+            ]
+        badMaybe :: (RealFloat a) => V.Vector (Maybe a) -> [Int]
+        badMaybe vec =
+            [ i
+            | i <- [0 .. V.length vec - 1]
+            , Just x <- [vec V.! i]
+            , isNaN x || isInfinite x
+            ]
         mkFiniteViol name bad =
             [ Violation
                 { violOrigin = name
                 , violRule = name <> " is finite (not NaN/Inf)"
-                , violCount = VU.length bad
-                , violRows = VU.toList (VU.take 5 bad)
+                , violCount = length bad
+                , violRows = take 5 bad
                 }
-            | not (VU.null bad)
+            | not (null bad)
             ]
         ruleViols = concatMap (uncurry (evalExprRule df)) rules
         tableViols = evalConstraints df cs
@@ -226,6 +252,207 @@ assumeVerified :: TypedDataFrame cols -> TypedDataFrame cols
 assumeVerified = id
 {-# NOINLINE assumeVerified #-}
 
+-- * Compile-time metadata for [domain| ... |] & [schema| ... |] composition
+
+data DomainSpec = DomainSpec
+    { dsName :: String
+    , dsBinder :: String
+    , dsBaseType :: String
+    , dsPred :: String
+    }
+    deriving (Eq, Show, Data, THS.Lift)
+
+data SchemaColSpec = SchemaColSpec
+    { scName :: String
+    , scType :: String
+    , scOrigin :: String
+    }
+    deriving (Eq, Show, Data, THS.Lift)
+
+data SchemaRuleSpec = SchemaRuleSpec
+    { srOriginCol :: String
+    , srProvenance :: [String]
+    , srPred :: String
+    , srRefCols :: [String]
+    }
+    deriving (Eq, Show, Data, THS.Lift)
+
+data SchemaSpec = SchemaSpec
+    { ssName :: String
+    , ssCols :: [SchemaColSpec]
+    , ssRules :: [SchemaRuleSpec]
+    }
+    deriving (Eq, Show, Data, THS.Lift)
+
+newtype DomainRegistry = DomainRegistry (M.Map String DomainSpec)
+    deriving (Show)
+
+newtype SchemaRegistry = SchemaRegistry (M.Map String SchemaSpec)
+    deriving (Show)
+
+registerDomainSpec :: DomainSpec -> TH.Q ()
+registerDomainSpec ds = do
+    mReg <- THS.getQ
+    let reg = case mReg of
+            Just (DomainRegistry m) -> m
+            Nothing -> M.empty
+    THS.putQ (DomainRegistry (M.insert (dsName ds) ds reg))
+
+lookupDomainSpec :: String -> TH.Q (Maybe DomainSpec)
+lookupDomainSpec dName = do
+    mReg <- THS.getQ
+    let local = case mReg of
+            Just (DomainRegistry m) -> M.lookup dName m
+            Nothing -> Nothing
+    case local of
+        Just ds -> pure (Just ds)
+        Nothing -> do
+            mNm <- TH.lookupTypeName dName
+            case mNm of
+                Nothing -> pure Nothing
+                Just nm -> do
+                    anns <- THS.reifyAnnotations (THS.AnnLookupName nm) :: TH.Q [DomainSpec]
+                    pure $ case anns of
+                        (ds : _) -> Just ds
+                        [] -> Nothing
+
+registerSchemaSpec :: SchemaSpec -> TH.Q ()
+registerSchemaSpec ss = do
+    mReg <- THS.getQ
+    let reg = case mReg of
+            Just (SchemaRegistry m) -> m
+            Nothing -> M.empty
+    THS.putQ (SchemaRegistry (M.insert (ssName ss) ss reg))
+
+lookupSchemaSpec :: String -> TH.Q (Maybe SchemaSpec)
+lookupSchemaSpec sName = do
+    mReg <- THS.getQ
+    let local = case mReg of
+            Just (SchemaRegistry m) -> M.lookup sName m
+            Nothing -> Nothing
+    case local of
+        Just ss -> pure (Just ss)
+        Nothing -> do
+            mNm <- TH.lookupTypeName sName
+            case mNm of
+                Nothing -> pure Nothing
+                Just nm -> do
+                    anns <- THS.reifyAnnotations (THS.AnnLookupName nm) :: TH.Q [SchemaSpec]
+                    pure $ case anns of
+                        (ss : _) -> Just ss
+                        [] -> Nothing
+
+knownLocalSchemaNames :: TH.Q [String]
+knownLocalSchemaNames = do
+    mReg <- THS.getQ
+    pure $ case mReg of
+        Just (SchemaRegistry m) -> M.keys m
+        Nothing -> []
+
+-- * [domain| ... |] QuasiQuoter
+
+domain :: QuasiQuoter
+domain =
+    QuasiQuoter
+        { quoteExp = const (fail "[domain| ... |] is a declaration quasiquoter")
+        , quotePat = const (fail "[domain| ... |] is a declaration quasiquoter")
+        , quoteType = const (fail "[domain| ... |] is a declaration quasiquoter")
+        , quoteDec = quoteDomainDec
+        }
+
+parseDomainBlock :: String -> Either String [DomainSpec]
+parseDomainBlock input = do
+    let ls = filter (not . null) (map stripComment (lines input))
+    if null ls
+        then Left "empty [domain| ... |] block"
+        else mapM parseDomainLine ls
+  where
+    stripComment = trim . takeWhileNotComment
+    takeWhileNotComment [] = []
+    takeWhileNotComment ('-' : '-' : _) = []
+    takeWhileNotComment (c : cs) = c : takeWhileNotComment cs
+
+    parseDomainLine l = case break (== '=') l of
+        (lhs, '=' : rhs) -> case words (trim lhs) of
+            [dName, binder] ->
+                if binder `elem` reservedPredIdents
+                    then
+                        Left
+                            ( "[DF-VERIFY-E014] Reserved keyword '"
+                                ++ binder
+                                ++ "' cannot be used as domain binder in '"
+                                ++ l
+                                ++ "'.\n  Repair: choose a variable name such as `x`, `v`, or `s`."
+                            )
+                    else
+                        let ws = words (trim rhs)
+                            (tyWords, rest) = break (== "where") ws
+                         in case (tyWords, rest) of
+                                ([], _) ->
+                                    Left
+                                        ( "[DF-VERIFY-E014] Missing base type for domain '"
+                                            ++ dName
+                                            ++ "'.\n  Repair: write `"
+                                            ++ dName
+                                            ++ " "
+                                            ++ binder
+                                            ++ " = Double where "
+                                            ++ binder
+                                            ++ " > 0.0`."
+                                        )
+                                (_, "where" : pWords)
+                                    | not (null pWords) ->
+                                        let pStr = unwords pWords
+                                         in case compilePredToTH pStr of
+                                                Left err ->
+                                                    Left
+                                                        ( "[DF-VERIFY-E014] Invalid predicate in domain '"
+                                                            ++ dName
+                                                            ++ "': "
+                                                            ++ err
+                                                        )
+                                                Right _ ->
+                                                    Right (DomainSpec dName binder (unwords tyWords) pStr)
+                                _ ->
+                                    Left
+                                        ( "[DF-VERIFY-E014] Missing `where <predicate>` in domain '"
+                                            ++ dName
+                                            ++ "'.\n  Repair: write `"
+                                            ++ dName
+                                            ++ " "
+                                            ++ binder
+                                            ++ " = "
+                                            ++ unwords tyWords
+                                            ++ " where "
+                                            ++ binder
+                                            ++ " ...`."
+                                        )
+            _ ->
+                Left
+                    ( "[DF-VERIFY-E014] Expected `<DomainName> <var> = <Type> where <pred>`, got: "
+                        ++ l
+                        ++ "\n  Repair: bind an explicit variable name, e.g. `Positive x = Double where x > 0.0`."
+                    )
+        _ ->
+            Left
+                ( "[DF-VERIFY-E014] Expected `<DomainName> <var> = <Type> where <pred>`, got: "
+                    ++ l
+                )
+
+quoteDomainDec :: String -> TH.Q [TH.Dec]
+quoteDomainDec raw = case parseDomainBlock raw of
+    Left err -> fail err
+    Right specs -> concat <$> mapM emitDomain specs
+  where
+    emitDomain ds = do
+        registerDomainSpec ds
+        let nm = TH.mkName (dsName ds)
+        baseTy <- parseTHType (dsBaseType ds)
+        annExp <- THS.lift ds
+        let synDec = TH.TySynD nm [] baseTy
+            annDec = TH.PragmaD (TH.AnnP (TH.TypeAnnotation nm) annExp)
+        pure [synDec, annDec]
+
 -- * [schema| ... |] QuasiQuoter
 
 schema :: QuasiQuoter
@@ -237,21 +464,42 @@ schema =
         , quoteDec = quoteSchemaDec
         }
 
+data SchemaItem
+    = SIInclude String [String]
+    | SICol String String (Maybe String)
+    | SIReplace String String (Maybe String)
+    deriving (Eq, Show)
+
+data ParsedSchema = ParsedSchema
+    { psName :: String
+    , psItems :: [SchemaItem]
+    , psWheres :: [String]
+    , psTables :: [String]
+    }
+    deriving (Eq, Show)
+
 quoteSchemaDec :: String -> TH.Q [TH.Dec]
 quoteSchemaDec raw = case parseSchemaBlock raw of
-    Left err -> fail ("Invalid [schema| ... |] block: " ++ err)
-    Right (sName, cols, whereStrs, tableStrs) -> do
-        let name = TH.mkName sName
+    Left err -> fail ("Invalid [schema| ... |] block:\n" ++ err)
+    Right ps -> do
+        let sName = psName ps
+            name = TH.mkName sName
             rulesName = TH.mkName (lowerFirst sName ++ "Rules")
             constraintsName = TH.mkName (lowerFirst sName ++ "Constraints")
-        colPairs <- mapM (\(cName, tyStr, _) -> (,) cName <$> parseTHType tyStr) cols
+        (resolvedCols, resolvedRules) <-
+            resolveSchemaItems sName (psItems ps) (psWheres ps)
+        let colNames = map scName resolvedCols
+        validateRuleColumns sName colNames resolvedRules
+        validateTableColumns sName colNames (psTables ps)
+        colPairs <- mapM (\c -> (,) (scName c) <$> parseTHType (scType c)) resolvedCols
         let schemaListTy = foldr consCol TH.PromotedNilT colPairs
             typeDec = TH.TySynD name [] schemaListTy
-            rawRules =
-                [(cName, pStr) | (cName, _, Just pStr) <- cols]
-                    ++ [("where", wStr) | wStr <- whereStrs]
-        ruleExps <- mapM compileRule rawRules
-        tableExps <- mapM compileTable tableStrs
+            spec = SchemaSpec sName resolvedCols resolvedRules
+        registerSchemaSpec spec
+        annExp <- THS.lift spec
+        let annDec = TH.PragmaD (TH.AnnP (TH.TypeAnnotation name) annExp)
+        ruleExps <- mapM (compileRule sName) resolvedRules
+        tableExps <- mapM compileTable (psTables ps)
         let rulesListExp = TH.ListE ruleExps
             rulesSig =
                 TH.SigD rulesName (TH.AppT TH.ListT (TH.AppT (TH.ConT ''Rule) (TH.ConT name)))
@@ -276,6 +524,7 @@ quoteSchemaDec raw = case parseSchemaBlock raw of
                     ]
         pure
             [ typeDec
+            , annDec
             , rulesSig
             , rulesVal
             , rulesInl
@@ -292,21 +541,344 @@ quoteSchemaDec raw = case parseSchemaBlock raw of
                     ty
          in TH.AppT (TH.AppT TH.PromotedConsT pairTy) rest
 
-    compileRule (origin, pStr) = case compilePredToTH pStr of
-        Left err -> fail ("Invalid predicate '" ++ pStr ++ "': " ++ err)
-        Right pExp ->
-            pure $
-                TH.TupE
-                    [ Just (TH.AppE (TH.VarE 'T.pack) (TH.LitE (TH.StringL origin)))
-                    , Just pExp
-                    ]
+    compileRule sName sr =
+        let originLabel =
+                if null (srProvenance sr)
+                    then srOriginCol sr
+                    else srOriginCol sr ++ " | " ++ intercalate ", " (srProvenance sr)
+         in case compilePredToTH (srPred sr) of
+                Left err ->
+                    fail
+                        ( "[DF-VERIFY-E014] Invalid predicate `"
+                            ++ srPred sr
+                            ++ "` in schema `"
+                            ++ sName
+                            ++ "`:\n  "
+                            ++ err
+                        )
+                Right pExp ->
+                    pure $
+                        TH.TupE
+                            [ Just (TH.AppE (TH.VarE 'T.pack) (TH.LitE (TH.StringL originLabel)))
+                            , Just pExp
+                            ]
 
     compileTable tStr = case compileTableClauseToTH tStr of
-        Left err -> fail ("Invalid table constraint '" ++ tStr ++ "': " ++ err)
+        Left err ->
+            fail ("[DF-VERIFY-E014] Invalid table constraint `" ++ tStr ++ "`:\n  " ++ err)
         Right cExp -> pure cExp
 
     lowerFirst [] = "schema"
     lowerFirst (c : cs) = toLower c : cs
+
+resolveSchemaItems ::
+    String ->
+    [SchemaItem] ->
+    [String] ->
+    TH.Q ([SchemaColSpec], [SchemaRuleSpec])
+resolveSchemaItems sName items whereStrs = do
+    (cols, rules) <- go [] [] items
+    if null cols
+        then
+            fail
+                ( "[DF-VERIFY-E014] Schema `"
+                    ++ sName
+                    ++ "` must declare or include at least one column."
+                )
+        else do
+            let whereRules =
+                    [ SchemaRuleSpec
+                        { srOriginCol = "where"
+                        , srProvenance = []
+                        , srPred = wStr
+                        , srRefCols = extractRefCols wStr
+                        }
+                    | wStr <- whereStrs
+                    ]
+            pure (cols, rules ++ whereRules)
+  where
+    go cols rules [] = pure (cols, rules)
+    go cols rules (item : rest) = case item of
+        SIInclude baseName withoutCols -> do
+            mSpec <- lookupSchemaSpec baseName
+            spec <- case mSpec of
+                Just sp -> pure sp
+                Nothing -> do
+                    avail <- knownLocalSchemaNames
+                    let sug =
+                            maybe
+                                ""
+                                (\x -> "\n  Did you mean: `" ++ x ++ "`?")
+                                (closestMatch baseName avail)
+                    fail
+                        ( "[DF-VERIFY-E014] Unknown schema `"
+                            ++ baseName
+                            ++ "` in `include "
+                            ++ baseName
+                            ++ "` inside schema `"
+                            ++ sName
+                            ++ "`."
+                            ++ sug
+                            ++ "\n  Repair: define `[schema| "
+                            ++ baseName
+                            ++ " where ... |]` above `"
+                            ++ sName
+                            ++ "` or import it."
+                        )
+            let baseColNames = map scName (ssCols spec)
+            mapM_
+                ( \wc ->
+                    if wc `elem` baseColNames
+                        then pure ()
+                        else
+                            let sug =
+                                    maybe
+                                        ""
+                                        (\x -> "\n  Did you mean: `" ++ x ++ "`?")
+                                        (closestMatch wc baseColNames)
+                             in fail
+                                    ( "[DF-VERIFY-E010] Unknown column `"
+                                        ++ wc
+                                        ++ "` in `include "
+                                        ++ baseName
+                                        ++ " without [...]` inside schema `"
+                                        ++ sName
+                                        ++ "`.\n  Available in `"
+                                        ++ baseName
+                                        ++ "`: "
+                                        ++ intercalate ", " baseColNames
+                                        ++ sug
+                                        ++ "\n  Repair: remove `"
+                                        ++ wc
+                                        ++ "` from `without [...]` or fix the column name."
+                                    )
+                )
+                withoutCols
+            let dropSet = S.fromList withoutCols
+                keptCols = [c | c <- ssCols spec, not (S.member (scName c) dropSet)]
+                keptRules =
+                    [ r{srProvenance = appendProv ("included from " ++ baseName) (srProvenance r)}
+                    | r <- ssRules spec
+                    , not (S.member (srOriginCol r) dropSet)
+                    , not (any (`S.member` dropSet) (srRefCols r))
+                    ]
+            mapM_
+                ( \kc -> case filter (\c -> scName c == scName kc) cols of
+                    (prev : _) ->
+                        fail
+                            ( "[DF-VERIFY-E011] Duplicate column `"
+                                ++ scName kc
+                                ++ "` in schema `"
+                                ++ sName
+                                ++ "`\n  Included from: `"
+                                ++ scOrigin prev
+                                ++ "` ("
+                                ++ scName prev
+                                ++ " : "
+                                ++ scType prev
+                                ++ ") and `"
+                                ++ baseName
+                                ++ "` ("
+                                ++ scName kc
+                                ++ " : "
+                                ++ scType kc
+                                ++ ")\n  Repair (choose one to pick column position):\n    1. Keep `"
+                                ++ scOrigin prev
+                                ++ "`'s column slot:   `include "
+                                ++ baseName
+                                ++ " without ["
+                                ++ scName kc
+                                ++ "]`\n    2. Keep `"
+                                ++ baseName
+                                ++ "`'s column slot: `include "
+                                ++ scOrigin prev
+                                ++ " without ["
+                                ++ scName kc
+                                ++ "]`"
+                            )
+                    [] -> pure ()
+                )
+                keptCols
+            go (cols ++ keptCols) (rules ++ keptRules) rest
+        SICol cName tyStr mPred -> do
+            case filter (\c -> scName c == cName) cols of
+                (prev : _) ->
+                    if scOrigin prev == sName
+                        then
+                            fail
+                                ( "[DF-VERIFY-E011] Duplicate column `"
+                                    ++ cName
+                                    ++ "` declared twice in schema `"
+                                    ++ sName
+                                    ++ "`.\n  Repair: remove one of the `"
+                                    ++ cName
+                                    ++ "` declarations."
+                                )
+                        else
+                            fail
+                                ( "[DF-VERIFY-E012] Column `"
+                                    ++ cName
+                                    ++ "` is already included from `"
+                                    ++ scOrigin prev
+                                    ++ "` in schema `"
+                                    ++ sName
+                                    ++ "`.\n  Repair (choose one):\n    1. To narrow `"
+                                    ++ cName
+                                    ++ "` (keeping existing bounds), move the refinement to the `where` section.\n    2. To overwrite `"
+                                    ++ cName
+                                    ++ "`'s type or rule in-place, write: `replace "
+                                    ++ cName
+                                    ++ " : "
+                                    ++ tyStr
+                                    ++ maybe "" (" where " ++) mPred
+                                    ++ "`\n    3. To drop it from `"
+                                    ++ scOrigin prev
+                                    ++ "` and re-append at the end, write: `include "
+                                    ++ scOrigin prev
+                                    ++ " without ["
+                                    ++ cName
+                                    ++ "]`"
+                                )
+                [] -> do
+                    (baseTy, newRules) <- expandColTypeAndRules cName tyStr mPred
+                    let newCol = SchemaColSpec cName baseTy sName
+                    go (cols ++ [newCol]) (rules ++ newRules) rest
+        SIReplace cName tyStr mPred -> do
+            let colNames = map scName cols
+            if cName `notElem` colNames
+                then
+                    let sug =
+                            maybe
+                                ""
+                                (\x -> "\n  Did you mean: `" ++ x ++ "`?")
+                                (closestMatch cName colNames)
+                     in fail
+                            ( "[DF-VERIFY-E010] Cannot `replace` unknown column `"
+                                ++ cName
+                                ++ "` in schema `"
+                                ++ sName
+                                ++ "`.\n  Available: "
+                                ++ intercalate ", " colNames
+                                ++ sug
+                                ++ "\n  Repair: declare a new column without `replace` (`"
+                                ++ cName
+                                ++ " : "
+                                ++ tyStr
+                                ++ "`), or fix the column name."
+                            )
+                else do
+                    (baseTy, newRules) <- expandColTypeAndRules cName tyStr mPred
+                    let cols' =
+                            [ if scName c == cName then SchemaColSpec cName baseTy sName else c
+                            | c <- cols
+                            ]
+                        rules' = [r | r <- rules, srOriginCol r /= cName] ++ newRules
+                    go cols' rules' rest
+
+expandColTypeAndRules ::
+    String -> String -> Maybe String -> TH.Q (String, [SchemaRuleSpec])
+expandColTypeAndRules cName tyStr mPred = do
+    mDom <- case words tyStr of
+        [dName] -> lookupDomainSpec dName
+        _ -> pure Nothing
+    let (baseTy, domRules) = case mDom of
+            Just ds ->
+                let expandedPred = substIdent (dsBinder ds) cName (dsPred ds)
+                 in ( dsBaseType ds
+                    ,
+                        [ SchemaRuleSpec
+                            { srOriginCol = cName
+                            , srProvenance = ["via domain " ++ dsName ds]
+                            , srPred = expandedPred
+                            , srRefCols = extractRefCols expandedPred
+                            }
+                        ]
+                    )
+            Nothing -> (tyStr, [])
+        inlineRules = case mPred of
+            Nothing -> []
+            Just pStr ->
+                [ SchemaRuleSpec
+                    { srOriginCol = cName
+                    , srProvenance = []
+                    , srPred = pStr
+                    , srRefCols = extractRefCols pStr
+                    }
+                ]
+    pure (baseTy, domRules ++ inlineRules)
+
+appendProv :: String -> [String] -> [String]
+appendProv p ps = if p `elem` ps then ps else ps ++ [p]
+
+validateRuleColumns :: String -> [String] -> [SchemaRuleSpec] -> TH.Q ()
+validateRuleColumns sName colNames = mapM_ checkOne
+  where
+    colSet = S.fromList colNames
+    checkOne sr =
+        mapM_
+            ( \ref ->
+                if S.member ref colSet
+                    then pure ()
+                    else
+                        let sug =
+                                maybe "" (\x -> "\n  Did you mean: `" ++ x ++ "`?") (closestMatch ref colNames)
+                            fixHint = case closestMatch ref colNames of
+                                Just best ->
+                                    "Replace `"
+                                        ++ ref
+                                        ++ "` with `"
+                                        ++ best
+                                        ++ "` in `[schema| "
+                                        ++ sName
+                                        ++ " ... |]`."
+                                Nothing ->
+                                    "Declare column `"
+                                        ++ ref
+                                        ++ "` in schema `"
+                                        ++ sName
+                                        ++ "` or remove it from the predicate."
+                         in fail
+                                ( "[DF-VERIFY-E010] Unknown column `"
+                                    ++ ref
+                                    ++ "` in schema `"
+                                    ++ sName
+                                    ++ "`\n  Clause:     "
+                                    ++ srPred sr
+                                    ++ "\n  Available:  "
+                                    ++ intercalate ", " colNames
+                                    ++ sug
+                                    ++ "\n  Repair:\n    "
+                                    ++ fixHint
+                                )
+            )
+            (srRefCols sr)
+
+validateTableColumns :: String -> [String] -> [String] -> TH.Q ()
+validateTableColumns sName colNames = mapM_ checkOne
+  where
+    colSet = S.fromList colNames
+    checkOne tStr =
+        mapM_
+            ( \ref ->
+                if S.member ref colSet
+                    then pure ()
+                    else
+                        let sug =
+                                maybe "" (\x -> "\n  Did you mean: `" ++ x ++ "`?") (closestMatch ref colNames)
+                         in fail
+                                ( "[DF-VERIFY-E010] Unknown column `"
+                                    ++ ref
+                                    ++ "` in `table` clause of schema `"
+                                    ++ sName
+                                    ++ "`\n  Clause:     "
+                                    ++ tStr
+                                    ++ "\n  Available:  "
+                                    ++ intercalate ", " colNames
+                                    ++ sug
+                                    ++ "\n  Repair:\n    Use one of the declared columns in `table`."
+                                )
+            )
+            (extractTableRefCols tStr)
 
 -- | Parse an open Haskell type expression (e.g. @Double@, @Maybe Int@, @Day@).
 parseTHType :: String -> TH.Q TH.Type
@@ -324,9 +896,7 @@ parseTHType s = case words s of
 
 -- * Schema block & predicate-to-TH-TExpr parser
 
-parseSchemaBlock ::
-    String ->
-    Either String (String, [(String, String, Maybe String)], [String], [String])
+parseSchemaBlock :: String -> Either String ParsedSchema
 parseSchemaBlock input = do
     let ls = filter (not . null) (map stripComment (lines input))
     case ls of
@@ -336,30 +906,52 @@ parseSchemaBlock input = do
                 [n, "where"] -> Right n
                 [n] -> Right n
                 _ -> Left ("expected '<SchemaName> where', got: " ++ hdr)
-            (cols, wheres, tables) <- goCols [] rest
-            if null cols
-                then Left "schema must declare at least one column"
-                else Right (name, cols, wheres, tables)
+            (items, wheres, tables) <- goItems [] rest
+            if null items
+                then Left "schema must declare or include at least one column"
+                else Right (ParsedSchema name items wheres tables)
   where
     stripComment = trim . takeWhileNotComment
     takeWhileNotComment [] = []
     takeWhileNotComment ('-' : '-' : _) = []
     takeWhileNotComment (c : cs) = c : takeWhileNotComment cs
 
-    goCols acc [] = Right (reverse acc, [], [])
-    goCols acc (l : ls)
+    goItems acc [] = Right (reverse acc, [], [])
+    goItems acc (l : ls)
         | l == "where" = goWheres (reverse acc) [] ls
         | l == "table" = Right (reverse acc, [], ls)
         | otherwise = do
-            c <- parseColLine l
-            goCols (c : acc) ls
+            it <- parseSchemaItemLine l
+            goItems (it : acc) ls
 
-    goWheres cols acc [] = Right (cols, reverse acc, [])
-    goWheres cols acc (l : ls)
-        | l == "table" = Right (cols, reverse acc, ls)
-        | otherwise = goWheres cols (l : acc) ls
+    goWheres items acc [] = Right (items, reverse acc, [])
+    goWheres items acc (l : ls)
+        | l == "table" = Right (items, reverse acc, ls)
+        | otherwise = goWheres items (l : acc) ls
 
-    parseColLine l = case break (== ':') l of
+    parseSchemaItemLine l = case words l of
+        ["include", baseName] -> Right (SIInclude baseName [])
+        ("include" : baseName : "without" : restWords) -> do
+            toks <- tokenize (unwords restWords)
+            (dropCols, trailing) <- parseIdentList toks
+            if null trailing
+                then Right (SIInclude baseName dropCols)
+                else
+                    Left
+                        ("unexpected trailing text in `include " ++ baseName ++ " without [...]`: " ++ l)
+        ("include" : _) ->
+            Left
+                ( "expected `include <Schema>` or `include <Schema> without [col1, ...]`, got: "
+                    ++ l
+                )
+        ("replace" : restWords) -> do
+            (cName, tyStr, mPred) <- parseColParts (unwords restWords)
+            Right (SIReplace cName tyStr mPred)
+        _ -> do
+            (cName, tyStr, mPred) <- parseColParts l
+            Right (SICol cName tyStr mPred)
+
+    parseColParts l = case break (== ':') l of
         (lhs, ':' : rhs) ->
             let cName = trim lhs
                 ws = words (trim rhs)
@@ -369,7 +961,141 @@ parseSchemaBlock input = do
                     (_, []) -> Right (cName, unwords tyWords, Nothing)
                     (_, "where" : pWords) -> Right (cName, unwords tyWords, Just (unwords pWords))
                     _ -> Left ("unexpected syntax in column line: " ++ l)
-        _ -> Left ("expected 'col : Type [where pred]', got: " ++ l)
+        _ ->
+            Left ("expected 'col : Type [where pred]' or 'include <Schema>', got: " ++ l)
+
+-- * Identifier substitution, column extraction & Levenshtein suggestions
+
+substIdent :: String -> String -> String -> String
+substIdent target replacement = go
+  where
+    go [] = []
+    go ('"' : rest) = '"' : copyStr rest
+    go (c : cs)
+        | isAlpha c || c == '_' =
+            let (ident, rest) = span (\x -> isAlphaNum x || x == '_') (c : cs)
+                out = if ident == target then replacement else ident
+             in out ++ go rest
+        | otherwise = c : go cs
+
+    copyStr [] = []
+    copyStr ('\\' : c : rest) = '\\' : c : copyStr rest
+    copyStr ('"' : rest) = '"' : go rest
+    copyStr (c : rest) = c : copyStr rest
+
+reservedPredIdents :: [String]
+reservedPredIdents =
+    [ "in"
+    , "notIn"
+    , "like"
+    , "notLike"
+    , "between"
+    , "not"
+    , "True"
+    , "False"
+    , "length"
+    , "abs"
+    , "toDouble"
+    , "relu"
+    , "isNull"
+    , "isNotNull"
+    , "isJust"
+    , "isNothing"
+    , "isLower"
+    , "isUpper"
+    , "isAlphaText"
+    , "startsWith"
+    , "endsWith"
+    , "contains"
+    , "fromMaybe"
+    , "div"
+    , "mod"
+    , "allDistinct"
+    , "countAll"
+    , "count"
+    , "countDistinct"
+    , "sum"
+    , "mean"
+    , "median"
+    , "minimum"
+    , "maximum"
+    , "stddev"
+    , "variance"
+    , "mode"
+    , "zScore"
+    , "percentile"
+    , "mostly"
+    , "if"
+    , "then"
+    , "else"
+    ]
+
+reservedTableIdents :: [String]
+reservedTableIdents =
+    reservedPredIdents
+        ++ [ "unique"
+           , "uniqueNotNull"
+           , "uniqueIgnoreAnyNull"
+           , "increasing"
+           , "strictlyIncreasing"
+           , "decreasing"
+           , "strictlyDecreasing"
+           , "covers"
+           , "noDateGaps"
+           , "day"
+           , "days"
+           , "week"
+           , "weeks"
+           , "month"
+           , "months"
+           , "year"
+           , "years"
+           , "rollingZScore"
+           , "whereRows"
+           , "perGroup"
+           ]
+
+extractRefCols :: String -> [String]
+extractRefCols s = case tokenize s of
+    Left _ -> []
+    Right toks -> nub [ident | TIdent ident <- toks, ident `notElem` reservedPredIdents]
+
+extractTableRefCols :: String -> [String]
+extractTableRefCols s = case tokenize s of
+    Left _ -> []
+    Right toks -> nub [ident | TIdent ident <- toks, ident `notElem` reservedTableIdents]
+
+closestMatch :: String -> [String] -> Maybe String
+closestMatch _ [] = Nothing
+closestMatch target candidates =
+    let scored = [(editDist target c, c) | c <- candidates]
+        (bestDist, bestName) = minimum scored
+        threshold = max 2 (length target `div` 2)
+     in if bestDist <= threshold then Just bestName else Nothing
+
+editDist :: String -> String -> Int
+editDist a b = go (length a) (length b)
+  where
+    la = length a
+    lb = length b
+    go i j = table M.! (i, j)
+    table =
+        M.fromList
+            [ ((i, j), cell i j)
+            | i <- [0 .. la]
+            , j <- [0 .. lb]
+            ]
+    cell 0 j = j
+    cell i 0 = i
+    cell i j
+        | a !! (i - 1) == b !! (j - 1) = table M.! (i - 1, j - 1)
+        | otherwise =
+            1
+                + minimum
+                    [ table M.! (i - 1, j)
+                    , table M.! (i, j - 1)
+                    , table M.! (i - 1, j - 1)
+                    ]
 
 trim :: String -> String
 trim = dropWhileEnd isSpace . dropWhile isSpace
@@ -597,6 +1323,23 @@ parseTableLit (TIdent "False" : rest) =
     Right (TH.AppE (TH.ConE 'TLBool) (TH.ConE 'False), rest)
 parseTableLit toks = Left ("expected literal in covers list, got: " ++ show (take 2 toks))
 
+-- | Format tokens for human/LLM-readable syntax errors (no raw AST dumps).
+prettyTok :: Tok -> String
+prettyTok (TIdent s) = s
+prettyTok (TIntLit n) = show n
+prettyTok (TRealLit r) = show (fromRational r :: Double)
+prettyTok (TStrLit s) = show s
+prettyTok (TOp op) = op
+prettyTok TLParen = "("
+prettyTok TRParen = ")"
+prettyTok TLBrack = "["
+prettyTok TRBrack = "]"
+prettyTok TComma = ","
+
+prettyToks :: [Tok] -> String
+prettyToks [] = "<end of expression>"
+prettyToks ts = unwords (map prettyTok ts)
+
 -- | Compile a predicate string directly into a TH @TExpr cols Bool@ expression.
 compilePredToTH :: String -> Either String TH.Exp
 compilePredToTH s = do
@@ -604,7 +1347,7 @@ compilePredToTH s = do
     (e, rest) <- pImp toks
     case rest of
         [] -> Right e
-        _ -> Left ("unexpected trailing tokens: " ++ unwords (map show rest))
+        _ -> Left ("unexpected syntax near `" ++ prettyToks (take 5 rest) ++ "`")
 
 pImp :: [Tok] -> Either String (TH.Exp, [Tok])
 pImp toks = do
@@ -884,7 +1627,12 @@ pAtom (TLParen : rest) = do
     case rest' of
         (TRParen : rest'') -> Right (e, rest'')
         _ -> Left "missing closing ')'"
-pAtom toks = Left ("unexpected token: " ++ show (take 3 toks))
+pAtom toks =
+    Left
+        ( "expected column name, literal, or '(' near `"
+            ++ prettyToks (take 3 toks)
+            ++ "`"
+        )
 
 packStrE :: String -> TH.Exp
 packStrE s = TH.AppE (TH.VarE 'T.pack) (TH.LitE (TH.StringL s))

@@ -18,6 +18,7 @@ module DataFrame.Verify.SMT (
     escapeStr,
     parseModel,
     formatModelVal,
+    formatModelValForSort,
 ) where
 
 import Data.Char (isSpace)
@@ -267,6 +268,18 @@ formatModelVal :: String -> String
 formatModelVal s = case parseSmtNum (trim s) of
     Just d -> showDouble d
     Nothing -> trim s
+
+-- | Format a Z3 model value according to its 'SmtSort' so integers render as
+formatModelValForSort :: SmtSort -> String -> String
+formatModelValForSort (SInt _) s = case parseSmtNum (trim s) of
+    Just d | fromIntegral (round d :: Integer) == d -> show (round d :: Integer)
+    _ -> trim s
+formatModelValForSort SBool s = case trim s of
+    "true" -> "True"
+    "false" -> "False"
+    other -> other
+formatModelValForSort SString s = trim s
+formatModelValForSort _ s = formatModelVal s
 
 parseSmtNum :: String -> Maybe Double
 parseSmtNum s
