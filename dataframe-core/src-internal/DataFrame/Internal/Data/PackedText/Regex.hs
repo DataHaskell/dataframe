@@ -42,20 +42,21 @@ import Data.Text.Internal.Encoding.Utf8 (
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
+import DataFrame.Internal.Column.Physical (
+    ByteOffsets (..),
+    IndexVector,
+    PackedBytes (..),
+    PackedTextView (..),
+    byteOffsetAt,
+    byteOffsetsCount,
+    indexVecAt,
+    mkPackedBytes,
+    packedTextViewLength,
+ )
 import DataFrame.Internal.Control.Parallel (
     chunksFor,
     parChunksWith,
     parThreshold,
- )
-import DataFrame.Internal.Data.PackedText (
-    PackedOffsets (..),
-    PackedSel,
-    PackedTextData (..),
-    mkPackedContiguous,
-    offAt,
-    offCount,
-    packedLength,
-    selAt,
  )
 import GHC.Conc (pseq)
 import GHC.Exts (Int (I#), indexWord8ArrayAsWord64#)
@@ -939,23 +940,23 @@ regexReplace !pat !repl =
                                 pure (Text farr 0 tot)
 
 -- | Replace packed matches without unpacking text or discarding dictionaries.
-packedRegexReplace :: T.Text -> T.Text -> PackedTextData -> PackedTextData
-packedRegexReplace !pat !repl p@(PackedTextData arr offs msel _)
+packedRegexReplace :: T.Text -> T.Text -> PackedTextView -> PackedTextView
+packedRegexReplace !pat !repl p@(PackedTextView pb@(PackedBytes _ offs) msel _)
     | Just sel <- msel
-    , let !dictN = max 0 (offCount offs - 1)
-          !nRows = packedLength p
+    , let !dictN = max 0 (byteOffsetsCount offs - 1)
+          !nRows = packedTextViewLength p
     , dictN > 0
     , dictN * 2 <= nRows =
-        let PackedTextData dArr' dOffs' _ _ =
-                packedRegexReplace pat repl (PackedTextData arr offs Nothing False)
-         in PackedTextData dArr' dOffs' (Just sel) False
+        let PackedTextView pb' _ _ =
+                packedRegexReplace pat repl (PackedTextView pb Nothing False)
+         in PackedTextView pb' (Just sel) False
     | otherwise =
         let (re, !nGroups) = case parseRegex (T.unpack pat) of
                 Left err -> error err
                 Right x -> x
             !prog = compile re
             !parts = parseReplacement repl
-            !n = packedLength p
+            !n = packedTextViewLength p
          in case (parts, compileOnePass re) of
                 ([ReplGroup 1], Just opProg) ->
                     runSubsliceReplace
@@ -970,11 +971,11 @@ packedRegexReplace !pat !repl p@(PackedTextData arr offs msel _)
 -- | Reuse input slices in parallel when each result is a span of its input.
 runSubsliceReplace ::
     Int ->
-    PackedTextData ->
+    PackedTextView ->
     (A.Array -> Int -> Int -> (# Int, Int #)) ->
-    PackedTextData
-runSubsliceReplace !n (PackedTextData arr offs msel _) spanFn
-    | n <= 0 = mkPackedContiguous arr (VU.singleton 0)
+    PackedTextView
+runSubsliceReplace !n (PackedTextView (PackedBytes arr offs) msel _) spanFn
+    | n <= 0 = PackedTextView (mkPackedBytes arr (VU.singleton 0)) Nothing False
     | otherwise =
         let chunks =
                 parChunksWith
@@ -987,15 +988,15 @@ runSubsliceReplace !n (PackedTextData arr offs msel _) spanFn
   where
     rowOff :: Int -> (# Int, Int #)
     rowOff = case (msel, offs) of
-        (Nothing, Offs32 o) -> \i ->
+        (Nothing, Offsets32 o) -> \i ->
             let !s = fromIntegral (VU.unsafeIndex o i)
                 !e = fromIntegral (VU.unsafeIndex o (i + 1))
              in (# s, e - s #)
-        (Nothing, Offs64 o) -> \i ->
-            let !s = VU.unsafeIndex o i
-                !e = VU.unsafeIndex o (i + 1)
+        (Nothing, Offsets64 o) -> \i ->
+            let !s = fromIntegral (VU.unsafeIndex o i)
+                !e = fromIntegral (VU.unsafeIndex o (i + 1))
              in (# s, e - s #)
-        (Just sel, Offs32 o) -> \i ->
+        (Just sel, Offsets32 o) -> \i ->
             let !r = selIdx sel i
              in if r < 0
                     then (# 0, 0 #)
@@ -1003,17 +1004,17 @@ runSubsliceReplace !n (PackedTextData arr offs msel _) spanFn
                         let !s = fromIntegral (VU.unsafeIndex o r)
                             !e = fromIntegral (VU.unsafeIndex o (r + 1))
                          in (# s, e - s #)
-        (Just sel, Offs64 o) -> \i ->
+        (Just sel, Offsets64 o) -> \i ->
             let !r = selIdx sel i
              in if r < 0
                     then (# 0, 0 #)
                     else
-                        let !s = VU.unsafeIndex o r
-                            !e = VU.unsafeIndex o (r + 1)
+                        let !s = fromIntegral (VU.unsafeIndex o r)
+                            !e = fromIntegral (VU.unsafeIndex o (r + 1))
                          in (# s, e - s #)
 
-    selIdx :: PackedSel -> Int -> Int
-    selIdx = selAt
+    selIdx :: IndexVector -> Int -> Int
+    selIdx = indexVecAt
 
     packSpanChunk !lo !hi = runST $ do
         let !cnt = hi - lo
@@ -1047,13 +1048,13 @@ runSubsliceReplace !n (PackedTextData arr offs msel _) spanFn
 
 runGeneralReplace ::
     Int ->
-    PackedTextData ->
+    PackedTextView ->
     V.Vector Inst ->
     Int ->
     [ReplPart] ->
-    PackedTextData
-runGeneralReplace !n (PackedTextData arr offs msel _) prog !nGroups parts
-    | n <= 0 = mkPackedContiguous arr (VU.singleton 0)
+    PackedTextView
+runGeneralReplace !n (PackedTextView (PackedBytes arr offs) msel _) prog !nGroups parts
+    | n <= 0 = PackedTextView (mkPackedBytes arr (VU.singleton 0)) Nothing False
     | otherwise =
         let chunks =
                 parChunksWith
@@ -1069,12 +1070,12 @@ runGeneralReplace !n (PackedTextData arr offs msel _) prog !nGroups parts
             rowSlices = V.generate cnt $ \j ->
                 let !r = case msel of
                         Nothing -> lo + j
-                        Just s -> selAt s (lo + j)
+                        Just s -> indexVecAt s (lo + j)
                  in if r < 0
                         then []
                         else
-                            let !ro = offAt offs r
-                                !rl = offAt offs (r + 1) - ro
+                            let !ro = byteOffsetAt offs r
+                                !rl = byteOffsetAt offs (r + 1) - ro
                              in replaceAllBytes prog nGroups parts arr ro rl
             rowLens =
                 VU.generate
@@ -1097,7 +1098,7 @@ runGeneralReplace !n (PackedTextData arr offs msel _) prog !nGroups parts
                 A.unsafeFreeze m
          in (cArr, cOffs)
 
-spliceChunks :: Int -> Int -> [(A.Array, VU.Vector Int)] -> PackedTextData
+spliceChunks :: Int -> Int -> [(A.Array, VU.Vector Int)] -> PackedTextView
 spliceChunks !totalBytes !totalRows chunks = runST $ do
     arr <- A.new (max 1 totalBytes)
     offs <- VUM.unsafeNew (totalRows + 1)
@@ -1117,7 +1118,7 @@ spliceChunks !totalBytes !totalRows chunks = runST $ do
     splice 0 0 chunks
     fArr <- A.unsafeFreeze arr
     fOffs <- VU.unsafeFreeze offs
-    pure (mkPackedContiguous fArr fOffs)
+    pure (PackedTextView (mkPackedBytes fArr fOffs) Nothing False)
 
 -- * Public Compatibility API
 

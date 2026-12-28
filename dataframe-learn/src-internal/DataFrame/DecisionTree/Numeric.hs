@@ -248,7 +248,8 @@ numExprsOfColumn df colName =
         numExprOf @b colName bm
 
 -- | Numbers need no ordering registry; categories return 'Unsplittable'.
-numExprOf :: forall b. (Columnable b) => T.Text -> Maybe Bitmap -> [NumExpr]
+numExprOf ::
+    forall b. (Columnable b) => T.Text -> Maybe ValidityMask -> [NumExpr]
 numExprOf c bm = case columnKind @b mempty of
     Ordered num ->
         [ maybe

@@ -47,7 +47,6 @@ import DataFrame.DecisionTree.Types (CarePoint (..), Direction (..))
 import DataFrame.Expression.Operators
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Internal.Column as DI
-import DataFrame.Internal.Data.PackedText (mkPackedContiguous)
 import DataFrame.Internal.Expression (Expr (..), eqExpr, getColumns)
 import DataFrame.Internal.Interpreter (interpret)
 import qualified DataFrame.LinearSolver
@@ -648,13 +647,19 @@ observedOnlyThresholdsTest = TestCase $ do
     assertBool "no null-skewed threshold (10)" (not (any (`eqExpr` leqAt 10) conds))
 
 packedFromTexts :: Maybe [Int] -> [T.Text] -> DI.Column
-packedFromTexts nullIdxs ts =
-    DI.PackedText bm (mkPackedContiguous arr (VU.fromList offs))
+packedFromTexts nullIdxs ts = case nullIdxs of
+    Nothing -> DI.mkTextColumn n DI.AllValid pb
+    Just ns ->
+        let vm = DI.validityFromNulls n (VU.fromList ns)
+         in DI.Column
+                (DI.LNullable DI.LText)
+                (DI.mkPhysicalArray n vm (DI.PackedBytesStorage pb))
   where
+    n = length ts
     bytess = map (B.unpack . encodeUtf8) ts
     offs = scanl (+) 0 (map length bytess)
     arr = arrayFromBytes (concat bytess)
-    bm = DI.buildBitmapFromNulls (length ts) <$> nullIdxs
+    pb = DI.mkPackedBytes arr (VU.fromList offs)
 
 arrayFromBytes :: [Word8] -> A.Array
 arrayFromBytes ws = A.run $ do
@@ -662,7 +667,7 @@ arrayFromBytes ws = A.run $ do
     zipWithM_ (A.unsafeWrite m) [0 ..] ws
     pure m
 
--- Nullable PackedText columns get a missingness candidate; others do not.
+-- Nullable packed text columns get a missingness candidate; others do not.
 packedMissingnessTest :: Test
 packedMissingnessTest = TestCase $ do
     let df =
@@ -670,12 +675,12 @@ packedMissingnessTest = TestCase $ do
                 [("s", packedFromTexts (Just [1, 3]) ["yes", "", "no", ""])]
         isMissingS = F.isNothing (F.maybeText "s")
         conds = missingnessConditions df
-    assertEqual "one missingness cond for nullable PackedText" 1 (length conds)
+    assertEqual "one missingness cond for nullable packed text" 1 (length conds)
     case conds of
         [c] -> assertBool "cond is isNothing s" (eqExpr c isMissingS)
         _ -> assertFailure "expected exactly one condition"
     assertBool
-        "no missingness cond for non-nullable PackedText"
+        "no missingness cond for non-nullable packed text"
         ( null
             ( missingnessConditions
                 (D.fromColumns [("t", packedFromTexts Nothing ["a", "b"])])
@@ -687,7 +692,7 @@ packedMissingnessTest = TestCase $ do
                 "isNothing vector marks null slots"
                 (VU.fromList [False, True, False, True])
                 (cvVec cv)
-        [] -> assertFailure "no isNothing CondVec for PackedText column"
+        [] -> assertFailure "no isNothing CondVec for packed text column"
 
 probsFromIndicesBasic :: Test
 probsFromIndicesBasic = TestCase $ do

@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE ExplicitNamespaces #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
@@ -49,6 +50,7 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Type.Equality (TestEquality (testEquality), type (:~:) (Refl))
 import DataFrame.Errors (DataFrameException (..))
 import DataFrame.Internal.Column
+import DataFrame.Internal.Control.Parallel (parChunks, parThreshold)
 import DataFrame.Internal.DataFrame (
     DataFrame (..),
     columnNames,
@@ -59,6 +61,7 @@ import DataFrame.Internal.DataFrame (
 import DataFrame.Internal.Expression
 import DataFrame.Internal.Expression.Operators.Nullable (BaseType)
 import DataFrame.Internal.Interpreter
+import DataFrame.Internal.Interpreter.Kernels (parSumBy)
 import DataFrame.Internal.Row (showValue, toAny)
 import DataFrame.Internal.Statistics
 import DataFrame.Operations.Core
@@ -110,7 +113,22 @@ meanMaybe ::
 meanMaybe expr df = case interpret @(Maybe a) df expr of
     Left e -> throw e
     Right (TColumn col) ->
-        either throw meanMaybeFinal (foldlColumn @(Maybe a) meanMaybeStep (0, 0) col)
+        let !cnt = numElements col
+         in if cnt <= 0
+                then Nothing
+                else case testEquality (typeRep @a) (typeRep @Double) of
+                    Just Refl
+                        | Just s <- sumPrimitiveColumn @Double col ->
+                            Just (s / fromIntegral cnt)
+                    _ -> case testEquality (typeRep @a) (typeRep @Int) of
+                        Just Refl
+                            | Just s <- sumPrimitiveColumn @Int col ->
+                                Just (fromIntegral s / fromIntegral cnt)
+                        _ ->
+                            either
+                                throw
+                                meanMaybeFinal
+                                (foldlColumn @a (\(!s, !c) x -> (s + realToFrac x, c + 1)) (0, 0) col)
 
 -- | Calculates the median of a given column as a standalone value.
 median ::
@@ -214,17 +232,10 @@ correlation first second df = do
 
 _getColumnAsDouble :: T.Text -> DataFrame -> Maybe (VU.Vector Double)
 _getColumnAsDouble name df = case getColumn name df of
-    Just (UnboxedColumn _ (f :: VU.Vector a)) -> case testEquality (typeRep @a) (typeRep @Double) of
-        Just Refl -> Just f
-        Nothing -> case sIntegral @a of
-            STrue -> Just (VU.map fromIntegral f)
-            SFalse -> case sFloating @a of
-                STrue -> Just (VU.map realToFrac f)
-                SFalse -> Nothing
+    Just col -> either (const Nothing) Just (toDoubleVector col)
     Nothing ->
         throw $
             ColumnsNotFoundException [name] "_getColumnAsDouble" (M.keys $ columnIndices df)
-    _ -> Nothing
 {-# INLINE _getColumnAsDouble #-}
 
 -- | Calculates the sum of a given column as a standalone value.
@@ -232,19 +243,111 @@ sum ::
     forall a. (Columnable a, Num a) => Expr a -> DataFrame -> a
 sum (Col name) df = case getColumn name df of
     Nothing -> throw $ ColumnsNotFoundException [name] "sum" (M.keys $ columnIndices df)
-    Just ((UnboxedColumn _ (column :: VU.Vector a'))) -> case testEquality (typeRep @a') (typeRep @a) of
-        Just Refl -> VG.sum column
-        Nothing -> 0
-    Just ((BoxedColumn _ (column :: V.Vector a'))) -> case testEquality (typeRep @a') (typeRep @a) of
-        Just Refl -> VG.sum column
-        Nothing -> 0
-    Just (PackedText _ _) -> 0
-    Just (MergedColumn _ _) -> 0 -- matches the old eager These column
+    Just col -> case sumPrimitiveColumn @a col of
+        Just s -> s
+        Nothing -> case toVector @a @V.Vector col of
+            Right v -> VG.sum v
+            Left _ -> 0
 sum expr df = case interpret df expr of
     Left e -> throw e
-    Right (TColumn xs) -> case toVector @a @V.Vector xs of
-        Left e -> throw e
-        Right xs' -> VG.sum xs'
+    Right (TColumn xs) -> case sumPrimitiveColumn @a xs of
+        Just s -> s
+        Nothing -> case toVector @a @V.Vector xs of
+            Left e -> throw e
+            Right xs' -> VG.sum xs'
+
+sumPrimitiveColumn :: forall a. (Columnable a, Num a) => Column -> Maybe a
+sumPrimitiveColumn (Column lt pa) = case lt of
+    LPrimitive tag -> sumWithTag tag pa
+    LNullable (LPrimitive tag) -> sumWithTag tag pa
+    _ -> Nothing
+  where
+    sumWithTag :: forall b. PrimitiveTag b -> PhysicalArray -> Maybe a
+    sumWithTag tag (PhysicalArray !n vm st) =
+        case testEquality (typeRep @a) (logicalTypeRep (LPrimitive tag)) of
+            Nothing -> Nothing
+            Just Refl
+                | n <= 0 -> Just 0
+                | AllNull <- vm -> Just 0
+                | otherwise -> case st of
+                    EmptyStorage -> Just 0
+                    BroadcastStorage val1 ->
+                        withPrimVec tag (arrayStorage val1) $ \v1 ->
+                            let !validCnt = n - validityNullCount n vm
+                             in fromIntegral validCnt * VU.unsafeIndex v1 0
+                    PrimitiveStorage pb ->
+                        withPrimVec tag (PrimitiveStorage pb) (parSumMasked n vm)
+                    DictionaryStorage ixs _ vals ->
+                        withPrimVec tag (arrayStorage vals) (parSumDict n vm ixs)
+                    _ -> Nothing
+
+    withPrimVec ::
+        forall r.
+        PrimitiveTag a ->
+        PhysicalStorage ->
+        ((VU.Unbox a) => VU.Vector a -> r) ->
+        Maybe r
+    withPrimVec tag (PrimitiveStorage pb) k = case (tag, pb) of
+        (PInt, PrimI64 v) -> Just (k (primI64ToIntVec v))
+        (PInt8, PrimI8 v) -> Just (k v)
+        (PInt16, PrimI16 v) -> Just (k v)
+        (PInt32, PrimI32 v) -> Just (k v)
+        (PInt64, PrimI64 v) -> Just (k v)
+        (PWord, PrimU64 v) -> Just (k (primU64ToWordVec v))
+        (PWord8, PrimU8 v) -> Just (k v)
+        (PWord16, PrimU16 v) -> Just (k v)
+        (PWord32, PrimU32 v) -> Just (k v)
+        (PWord64, PrimU64 v) -> Just (k v)
+        (PFloat, PrimF32 v) -> Just (k v)
+        (PDouble, PrimF64 v) -> Just (k v)
+        _ -> Nothing
+    withPrimVec _ _ _ = Nothing
+{-# INLINE sumPrimitiveColumn #-}
+
+parSumMasked :: (VU.Unbox a, Num a) => Int -> ValidityMask -> VU.Vector a -> a
+parSumMasked !n vm v = case vm of
+    AllValid -> parSumBy id v
+    AllNull -> 0
+    SomeValid bs _ ->
+        sumStrict 0 $
+            parChunks parThreshold n $ \lo hi ->
+                foldlSetBits
+                    (\acc rel -> acc + VU.unsafeIndex v (lo + rel))
+                    0
+                    (sliceBits lo (hi - lo) bs)
+  where
+    sumStrict !acc [] = acc
+    sumStrict !acc (x : xs) = sumStrict (acc + x) xs
+{-# INLINE parSumMasked #-}
+
+parSumDict ::
+    (VU.Unbox a, Num a) => Int -> ValidityMask -> IndexVector -> VU.Vector a -> a
+parSumDict !n vm ixs dictV = case (vm, ixs) of
+    (AllNull, _) -> 0
+    (AllValid, Indices32 s) ->
+        parSumBy (VU.unsafeIndex dictV . fromIntegral) s
+    (AllValid, Indices64 s) ->
+        parSumBy (VU.unsafeIndex dictV . fromIntegral) s
+    (SomeValid bs _, Indices32 s) ->
+        sumStrict 0 $
+            parChunks parThreshold n $ \lo hi ->
+                foldlSetBits
+                    ( \acc rel -> acc + VU.unsafeIndex dictV (fromIntegral (VU.unsafeIndex s (lo + rel)))
+                    )
+                    0
+                    (sliceBits lo (hi - lo) bs)
+    (SomeValid bs _, Indices64 s) ->
+        sumStrict 0 $
+            parChunks parThreshold n $ \lo hi ->
+                foldlSetBits
+                    ( \acc rel -> acc + VU.unsafeIndex dictV (fromIntegral (VU.unsafeIndex s (lo + rel)))
+                    )
+                    0
+                    (sliceBits lo (hi - lo) bs)
+  where
+    sumStrict !acc [] = acc
+    sumStrict !acc (x : xs) = sumStrict (acc + x) xs
+{-# INLINE parSumDict #-}
 
 -- | /O(n)/ Impute missing values in a column using a derived scalar.
 instance {-# OVERLAPPING #-} (Columnable b) => ImputeOp (Maybe b) where

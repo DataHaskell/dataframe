@@ -67,7 +67,7 @@ tests =
         "column kinds: custom ColumnOrdering reaches CART and classifier"
         customOrderingSplits
     , TestLabel
-        "column kinds: MergedColumn is consistent across learners"
+        "column kinds: merged (These) column is consistent across learners"
         mergedColumnSplits
     ]
 
@@ -180,12 +180,12 @@ customOrderingSplits = TestCase $ do
         (VU.fromList y)
         (rfFitted regFit)
 
--- | MergedColumn (These Int Int) splits consistently across learners.
+-- | Merged (These Int Int) column splits consistently across learners.
 mergedColumnSplits :: Test
 mergedColumnSplits = TestCase $ do
     let leftCol = DI.fromList [if p then 1 else 0 :: Int | p <- positives]
         rightCol = DI.fromList [if p then 9 else 2 :: Int | p <- positives]
-        merged = DI.mkMergedColumns leftCol rightCol
+        merged = DI.zipTheseColumns leftCol rightCol
         labels = [if p then "pos" else "neg" :: T.Text | p <- positives]
         df = D.fromColumns ["label" =: labels, ("m", merged)]
         ords = defaultColumnOrdering <> orderable @(These Int Int)

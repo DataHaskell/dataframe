@@ -39,9 +39,11 @@ import Control.Applicative ((<|>))
 import Control.Exception (throw)
 import Control.Monad (forM_, when)
 import Control.Monad.ST (ST, runST)
-import Data.Bits (popCount, unsafeShiftL, unsafeShiftR, xor, (.&.), (.|.))
+import Data.Bits (popCount, unsafeShiftL, unsafeShiftR, (.&.), (.|.))
+import Data.Int (Int32)
+import qualified Data.List as L
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.STRef (newSTRef, readSTRef, writeSTRef)
 import qualified Data.Set as S
 import qualified Data.Text as T
@@ -49,39 +51,37 @@ import Data.Type.Equality (TestEquality (..))
 import qualified Data.Vector as VB
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
-import Data.Word (Word64)
 import DataFrame.Errors (
     DataFrameException (ColumnsNotFoundException),
  )
 import qualified DataFrame.Internal.Algorithms.Sort as VA
 import DataFrame.Internal.Algorithms.Sort.Radix.Parallel (
-    parSortByHash,
     parSortThreshold,
  )
 import DataFrame.Internal.Column as D (
-    Column (BoxedColumn, UnboxedColumn),
+    Column (..),
     atIndicesStable,
+    atIndicesStableSeq,
     columnTypeString,
-    forceColumnSpine,
-    fromUnboxedVector,
+    columnWorkingSetBytes,
+    ensureNullable,
+    forceColumn,
     fromVector,
     gatherWithSentinel,
-    isPackedText,
-    materializePacked,
-    mkMergedColumns,
-    parBitmapNonNeg,
-    seqAtIndicesStable,
-    seqGatherWithSentinelWithBm,
+    gatherWithSentinelVm,
+    isMonotonicSample,
+    l3WorkingSetBudget,
+    parValidityNonNeg,
+    toVector,
+    zipTheseColumns,
  )
-import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
+import DataFrame.Internal.Column.Logical (LogicalType (..), logicalTypeRep)
 import DataFrame.Internal.Control.Parallel (
     capabilities,
     chunksFor,
-    concatUnboxed,
     parChunksWith,
     parIndicesWith,
     parMapWith,
-    parPair,
     parThreshold,
     rwhnfUnit,
     shouldParallelize,
@@ -91,13 +91,18 @@ import DataFrame.Operations.Aggregation as D
 import DataFrame.Operations.Core as D
 import DataFrame.Operations.Join.Parallel (
     ProbeTable (..),
+    SegTable (..),
     parInnerProbe,
     parInnerProbeCols,
     parLeftProbe,
     parLeftProbeCols,
+    segHashProd,
+    segIdFor,
+    segLookupRun,
     shouldParallelizeJoin,
     shouldParallelizeSmallBuildProbe,
  )
+import GHC.Conc (pseq)
 import Type.Reflection
 
 -- | Equivalent to SQL join types.
@@ -138,13 +143,10 @@ joinOn jt keyPairs left right =
 joinStrategyThreshold :: Int
 joinStrategyThreshold = 500_000
 
--- | Maps hash values to contiguous slices of original row indices.
+-- | Maps hash values to contiguous slices of original 'Int32' row indices
 data CompactIndex = CompactIndex
-    { ciSortedIndices :: {-# UNPACK #-} !(VU.Vector Int)
-    , ciKeys :: {-# UNPACK #-} !(VU.Vector Int)
-    , ciRuns :: {-# UNPACK #-} !(VU.Vector Int)
-    -- ^ @(start, len)@ of each run packed 32/32 into one 'Int'; @-1@ = empty.
-    , ciMask :: {-# UNPACK #-} !Int
+    { ciSegs :: !(VB.Vector SegTable)
+    , ciSegBits :: {-# UNPACK #-} !Int
     }
 
 -- | Pack a run's @(start, len)@ 32\/32 into one non-negative 'Int'.
@@ -162,43 +164,16 @@ ciRunLen :: Int -> Int
 ciRunLen !w = w .&. 0xFFFF_FFFF
 {-# INLINE ciRunLen #-}
 
--- | Home slot of a hash: top bits of a Fibonacci multiply, not low bits.
-ciSlot :: Int -> Int -> Int
-ciSlot !shift !h =
-    fromIntegral
-        ((fromIntegral h * (0x9E37_79B9_7F4A_7C15 :: Word64)) `unsafeShiftR` shift)
-{-# INLINE ciSlot #-}
-
--- | @64 - log2 cap@ for a table with slot mask @mask@ (@cap@ a power of two).
-ciShiftFor :: Int -> Int
-ciShiftFor !mask = 64 - popCount mask
-{-# INLINE ciShiftFor #-}
-
--- | Segment wrap mask: 64 disjoint probe segments once @cap >= 65536@.
-ciSegMaskFor :: Int -> Int
-ciSegMaskFor !mask
-    | mask >= 65_535 = mask `unsafeShiftR` 6
-    | otherwise = mask
-{-# INLINE ciSegMaskFor #-}
-
--- | Look up a hash, returning the run's (start, len) or (-1, 0) on a miss.
-ciLookup :: CompactIndex -> Int -> (Int, Int)
-ciLookup ci !h = go (ciSlot shift h)
-  where
-    !mask = ciMask ci
-    !segMask = ciSegMaskFor mask
-    !baseMask = mask `xor` segMask
-    !shift = ciShiftFor mask
-    !keys = ciKeys ci
-    !runs = ciRuns ci
-    go !slot =
-        let !w = runs `VU.unsafeIndex` slot
-         in if w < 0
-                then (-1, 0)
-                else
-                    if keys `VU.unsafeIndex` slot == h
-                        then (ciRunStart w, ciRunLen w)
-                        else go ((slot .&. baseMask) .|. ((slot + 1) .&. segMask))
+-- | Look up a hash, returning @(segRows, start, len)@ with @start = -1@ on a
+ciLookup :: CompactIndex -> Int -> (VU.Vector Int32, Int, Int)
+ciLookup (CompactIndex segs segBits) !h =
+    let !u = segHashProd h
+        !s = segIdFor segBits u
+        !seg = VB.unsafeIndex segs s
+        !w = segLookupRun seg h u
+     in if w < 0
+            then (VU.empty, -1, 0)
+            else (stRows seg, ciRunStart w, ciRunLen w)
 {-# INLINE ciLookup #-}
 
 -- | Smallest power of two strictly greater than @n@, at least 2.
@@ -209,116 +184,66 @@ nextPow2Above n = go 2
         | p > n = p
         | otherwise = go (p * 2)
 
--- | Build a compact index from row hashes by sorting and scanning for runs.
+-- | Force all unboxed backing vectors of a 'SegTable' inside its worker spark.
+forceSegTable :: SegTable -> ()
+forceSegTable (SegTable k r rows _ _) = k `pseq` r `pseq` rows `pseq` ()
+
+-- | Per-chunk radix-scattered @(hash, rowIdx :: Int32)@ buckets for 256
+data BuildBucket = BuildBucket
+    { bbOffs :: !(VU.Vector Int)
+    , bbHashes :: !(VU.Vector Int)
+    , bbRows :: !(VU.Vector Int32)
+    }
+
+forceBuildBucket :: BuildBucket -> ()
+forceBuildBucket (BuildBucket o h r) = o `pseq` h `pseq` r `pseq` ()
+
+-- | Build a segmented compact index from row hashes:
+
+--   * For large builds (@n >= parSortThreshold@ on multi-core): 1-pass parallel
+-- radix scatter into 256 segments + per-segment L2 sort & table build (zero
+
+--   * For small builds: single-segment in-place L2 sort & table build.
 buildCompactIndex :: VU.Vector Int -> CompactIndex
 buildCompactIndex hashes
     | VU.length hashes > 0x7FFF_FFFF =
         error
             "buildCompactIndex: build side exceeds 2^31 rows (packed run fields are 32-bit)"
 buildCompactIndex hashes =
-    let n = VU.length hashes
-        (sortedHashes, sortedIndices) = parSortByHash n hashes
-        !cap = nextPow2Above (2 * n)
-        !mask = cap - 1
-        !shift = ciShiftFor mask
-        (keys, runs)
-            | n >= parSortThreshold && capabilities > 1 && mask >= 65_535
-            , Just kr <- parBuildCompactTable n cap mask shift sortedHashes =
-                kr
-            | otherwise = seqBuildCompactTable n cap mask shift sortedHashes
-     in CompactIndex sortedIndices keys runs mask
-
--- | Per-chunk hash runs partitioned across the 64 compact-table segments.
-data RunBucket = RunBucket
-    { rbSegOffs :: !(VU.Vector Int)
-    , rbHashes :: !(VU.Vector Int)
-    , rbPackedRuns :: !(VU.Vector Int)
-    }
-
--- | One open-addressing hash segment and whether all runs fit without overflow.
-data SegTable = SegTable
-    { stKeys :: !(VU.Vector Int)
-    , stRuns :: !(VU.Vector Int)
-    , stValid :: !Bool
-    }
-
-seqBuildCompactTable ::
-    Int -> Int -> Int -> Int -> VU.Vector Int -> (VU.Vector Int, VU.Vector Int)
-seqBuildCompactTable n cap mask shift sortedHashes = runST $ do
-    let !segMask = ciSegMaskFor mask
-        !baseMask = mask `xor` segMask
-    mKeys <- VUM.unsafeNew cap
-    mRuns <- VUM.replicate cap (-1)
-    let insert !i
-            | i >= n = return ()
-            | otherwise = do
-                let !h = sortedHashes `VU.unsafeIndex` i
-                    !end = findGroupEnd sortedHashes h (i + 1) n
-                probe h (ciSlot shift h) i (end - i)
-                insert end
-        probe !h !slot !start !len = do
-            w <- VUM.unsafeRead mRuns slot
-            if w < 0
-                then do
-                    VUM.unsafeWrite mKeys slot h
-                    VUM.unsafeWrite mRuns slot (ciPackRun start len)
-                else
-                    probe
-                        h
-                        ((slot .&. baseMask) .|. ((slot + 1) .&. segMask))
-                        start
-                        len
-    insert 0
-    (,) <$> VU.unsafeFreeze mKeys <*> VU.unsafeFreeze mRuns
-
--- | Parallel 64-segment L3-resident hash table construction over sorted runs.
-parBuildCompactTable ::
-    Int ->
-    Int ->
-    Int ->
-    Int ->
-    VU.Vector Int ->
-    Maybe (VU.Vector Int, VU.Vector Int)
-parBuildCompactTable n cap mask shift sortedHashes =
-    let !nSegs = 64
-        !segCap = cap `unsafeShiftR` 6
-        !segMask = ciSegMaskFor mask
-        !localBits = popCount segMask
-        buckets =
-            parChunksWith
-                rwhnfUnit
-                (chunksFor parThreshold n)
-                (bucketRunsBySegment nSegs shift localBits n sortedHashes)
-        segs =
-            parIndicesWith
-                rwhnfUnit
-                nSegs
-                (buildSegmentTable segCap segMask shift buckets)
-     in if all stValid segs
+    let !n = VU.length hashes
+     in if n >= parSortThreshold && capabilities > 1
             then
-                Just $
-                    parPair
-                        (\() -> concatUnboxed (map stKeys segs))
-                        (\() -> concatUnboxed (map stRuns segs))
-            else Nothing
+                let !segBits = 8
+                    !nSegs = 256
+                    buckets =
+                        parChunksWith
+                            forceBuildBucket
+                            (chunksFor parThreshold n)
+                            (radixScatterBuild segBits hashes)
+                    segs =
+                        parIndicesWith
+                            forceSegTable
+                            nSegs
+                            (buildSegFromBuckets segBits buckets)
+                 in CompactIndex (VB.fromListN nSegs segs) segBits
+            else
+                let !seg = buildSingleSegTable hashes
+                 in CompactIndex (VB.singleton seg) 0
 
-bucketRunsBySegment ::
-    Int -> Int -> Int -> Int -> VU.Vector Int -> Int -> Int -> RunBucket
-bucketRunsBySegment !nSegs !shift !localBits !n sortedHashes !lo !hi = runST $ do
-    let !start0 =
-            if lo <= 0
-                then 0
-                else findGroupEnd sortedHashes (VU.unsafeIndex sortedHashes (lo - 1)) lo n
+-- | Scatter @[lo, hi)@ of @hashes@ into @2^segBits@ buckets storing @(hash
+radixScatterBuild :: Int -> VU.Vector Int -> Int -> Int -> BuildBucket
+radixScatterBuild !segBits hashes !lo !hi = runST $ do
+    let !nSegs = 1 `unsafeShiftL` segBits
+        !len = hi - lo
     hist <- VUM.replicate nSegs (0 :: Int)
-    let countRuns !i !tot
-            | i >= hi = pure tot
+    let countLoop !i
+            | i >= hi = pure ()
             | otherwise = do
-                let !h = VU.unsafeIndex sortedHashes i
-                    !end = findGroupEnd sortedHashes h (i + 1) n
-                    !seg = ciSlot shift h `unsafeShiftR` localBits
-                VUM.unsafeModify hist (+ 1) seg
-                countRuns end (tot + 1)
-    nRuns <- countRuns start0 0
+                let !s = segIdFor segBits (segHashProd (VU.unsafeIndex hashes i))
+                c <- VUM.unsafeRead hist s
+                VUM.unsafeWrite hist s (c + 1)
+                countLoop (i + 1)
+    countLoop lo
     bOffs <- VUM.unsafeNew (nSegs + 1)
     let prefix !s !acc
             | s >= nSegs = VUM.unsafeWrite bOffs nSegs acc
@@ -328,58 +253,105 @@ bucketRunsBySegment !nSegs !shift !localBits !n sortedHashes !lo !hi = runST $ d
                 VUM.unsafeWrite hist s acc
                 prefix (s + 1) (acc + c)
     prefix 0 0
-    hsM <- VUM.unsafeNew nRuns
-    wsM <- VUM.unsafeNew nRuns
-    let scatterRuns !i
+    mH <- VUM.unsafeNew len
+    mR <- VUM.unsafeNew len
+    let scatterLoop !i
             | i >= hi = pure ()
             | otherwise = do
-                let !h = VU.unsafeIndex sortedHashes i
-                    !end = findGroupEnd sortedHashes h (i + 1) n
-                    !seg = ciSlot shift h `unsafeShiftR` localBits
-                pos <- VUM.unsafeRead hist seg
-                VUM.unsafeWrite hist seg (pos + 1)
-                VUM.unsafeWrite hsM pos h
-                VUM.unsafeWrite wsM pos (ciPackRun i (end - i))
-                scatterRuns end
-    scatterRuns start0
-    RunBucket
+                let !h = VU.unsafeIndex hashes i
+                    !s = segIdFor segBits (segHashProd h)
+                p <- VUM.unsafeRead hist s
+                VUM.unsafeWrite hist s (p + 1)
+                VUM.unsafeWrite mH p h
+                VUM.unsafeWrite mR p (fromIntegral i :: Int32)
+                scatterLoop (i + 1)
+    scatterLoop lo
+    BuildBucket
         <$> VU.unsafeFreeze bOffs
-        <*> VU.unsafeFreeze hsM
-        <*> VU.unsafeFreeze wsM
+        <*> VU.unsafeFreeze mH
+        <*> VU.unsafeFreeze mR
 
-buildSegmentTable :: Int -> Int -> Int -> [RunBucket] -> Int -> SegTable
-buildSegmentTable !segCap !segMask !shift buckets !s = runST $ do
-    let !totalSegRuns =
+-- | Assemble, L2-sort, and index one self-contained segment from all worker
+buildSegFromBuckets :: Int -> [BuildBucket] -> Int -> SegTable
+buildSegFromBuckets !segBits buckets !s = runST $ do
+    let !m =
             sum
-                [ VU.unsafeIndex (rbSegOffs b) (s + 1) - VU.unsafeIndex (rbSegOffs b) s
+                [ VU.unsafeIndex (bbOffs b) (s + 1) - VU.unsafeIndex (bbOffs b) s
                 | b <- buckets
                 ]
-    if totalSegRuns >= segCap
-        then pure (SegTable VU.empty VU.empty False)
+    if m == 0
+        then
+            pure
+                (SegTable (VU.replicate 2 0) (VU.replicate 2 (-1)) VU.empty 1 (63 - segBits))
         else do
-            mKeys <- VUM.unsafeNew segCap
-            mRuns <- VUM.replicate segCap (-1)
-            let probe !h !w !slot = do
-                    cur <- VUM.unsafeRead mRuns slot
-                    if cur < 0
-                        then do
-                            VUM.unsafeWrite mKeys slot h
-                            VUM.unsafeWrite mRuns slot w
-                        else probe h w ((slot + 1) .&. segMask)
-            forM_ buckets $ \(RunBucket bo hs ws) -> do
-                let !loB = VU.unsafeIndex bo s
-                    !hiB = VU.unsafeIndex bo (s + 1)
-                    ins !p
-                        | p >= hiB = pure ()
-                        | otherwise = do
-                            let !h = VU.unsafeIndex hs p
-                            probe h (VU.unsafeIndex ws p) (ciSlot shift h .&. segMask)
-                            ins (p + 1)
-                ins loB
-            SegTable
-                <$> VU.unsafeFreeze mKeys
-                <*> VU.unsafeFreeze mRuns
-                <*> pure True
+            pairs <- VUM.unsafeNew m
+            let copyAll [] !_ = pure ()
+                copyAll (BuildBucket bo bh br : rest) !dst0 = do
+                    let !loB = VU.unsafeIndex bo s
+                        !hiB = VU.unsafeIndex bo (s + 1)
+                        copyOne !src !dst
+                            | src >= hiB = copyAll rest dst
+                            | otherwise = do
+                                VUM.unsafeWrite
+                                    pairs
+                                    dst
+                                    (VU.unsafeIndex bh src, VU.unsafeIndex br src)
+                                copyOne (src + 1) (dst + 1)
+                    copyOne loB dst0
+            copyAll buckets 0
+            buildSegFromMutablePairs segBits m pairs
+
+-- | Single-segment build for small build tables (@n < parSortThreshold@).
+buildSingleSegTable :: VU.Vector Int -> SegTable
+buildSingleSegTable hashes = runST $ do
+    let !n = VU.length hashes
+    if n == 0
+        then pure (SegTable (VU.replicate 2 0) (VU.replicate 2 (-1)) VU.empty 1 63)
+        else do
+            pairs <- VUM.unsafeNew n
+            let fill !i
+                    | i >= n = pure ()
+                    | otherwise = do
+                        VUM.unsafeWrite pairs i (VU.unsafeIndex hashes i, fromIntegral i :: Int32)
+                        fill (i + 1)
+            fill 0
+            buildSegFromMutablePairs 0 n pairs
+
+-- | Sort @(hash, rowIdx :: Int32)@ pairs in-place in L2 and populate a
+buildSegFromMutablePairs ::
+    Int -> Int -> VUM.MVector s (Int, Int32) -> ST s SegTable
+buildSegFromMutablePairs !segBits !m pairs = do
+    VA.sortBy (\(a, _) (b, _) -> compare a b) pairs
+    frozenPairs <- VU.unsafeFreeze pairs
+    let (!sortedH, !sortedR) = VU.unzip frozenPairs
+        !segCap = nextPow2Above (2 * m)
+        !segMask = segCap - 1
+        !localBits = popCount segMask
+        !segShift = max 0 (64 - segBits - localBits)
+    mKeys <- VUM.unsafeNew segCap
+    mRuns <- VUM.replicate segCap (-1)
+    let insertRuns !i
+            | i >= m = pure ()
+            | otherwise = do
+                let !h = VU.unsafeIndex sortedH i
+                    !end = findGroupEnd sortedH h (i + 1) m
+                    !slot0 = fromIntegral (segHashProd h `unsafeShiftR` segShift) .&. segMask
+                probe h (ciPackRun i (end - i)) slot0
+                insertRuns end
+        probe !h !w !slot = do
+            cur <- VUM.unsafeRead mRuns slot
+            if cur < 0
+                then do
+                    VUM.unsafeWrite mKeys slot h
+                    VUM.unsafeWrite mRuns slot w
+                else probe h w ((slot + 1) .&. segMask)
+    insertRuns 0
+    SegTable
+        <$> VU.unsafeFreeze mKeys
+        <*> VU.unsafeFreeze mRuns
+        <*> pure sortedR
+        <*> pure segMask
+        <*> pure segShift
 
 -- | Find the end of a contiguous run of equal values starting at @j@.
 findGroupEnd :: VU.Vector Int -> Int -> Int -> Int -> Int
@@ -525,10 +497,8 @@ parInnerKernelCols probeRows probeKeyCols buildHashes =
 ciProbeTable :: CompactIndex -> ProbeTable
 ciProbeTable ci =
     ProbeTable
-        { ptSorted = ciSortedIndices ci
-        , ptKeys = ciKeys ci
-        , ptRuns = ciRuns ci
-        , ptMask = ciMask ci
+        { ptSegs = ciSegs ci
+        , ptSegBits = ciSegBits ci
         }
 
 -- | Compute hashes for the given key column names in a DataFrame.
@@ -546,8 +516,7 @@ hashProbeKernel ::
     VU.Vector Int ->
     (VU.Vector Int, VU.Vector Int)
 hashProbeKernel ci probeHashes =
-    let ciIxs = ciSortedIndices ci
-        (pFrozen, bFrozen) = runST $ do
+    let (pFrozen, bFrozen) = runST $ do
             let !probeN = VU.length probeHashes
                 initCap = max 1 (min probeN 1_000_000)
 
@@ -575,7 +544,7 @@ hashProbeKernel ci probeHashes =
                     | i >= probeN = return ()
                     | otherwise = do
                         let !h = probeHashes `VU.unsafeIndex` i
-                            (!start, !len) = ciLookup ci h
+                            (!segRows, !start, !len) = ciLookup ci h
                         if start < 0
                             then go (i + 1)
                             else do
@@ -583,15 +552,15 @@ hashProbeKernel ci probeHashes =
                                 ensureCapacity (p + len)
                                 pv <- readSTRef pvRef
                                 bv <- readSTRef bvRef
-                                fillBuild i start len p 0 pv bv
+                                fillBuild segRows i start len p 0 pv bv
                                 writeSTRef posRef (p + len)
                                 go (i + 1)
-                fillBuild !probeIdx !start !len !p !j !pv !bv
+                fillBuild !segRows !probeIdx !start !len !p !j !pv !bv
                     | j >= len = return ()
                     | otherwise = do
                         VUM.unsafeWrite pv (p + j) probeIdx
-                        VUM.unsafeWrite bv (p + j) (ciIxs `VU.unsafeIndex` (start + j))
-                        fillBuild probeIdx start len p (j + 1) pv bv
+                        VUM.unsafeWrite bv (p + j) (fromIntegral (segRows `VU.unsafeIndex` (start + j)))
+                        fillBuild segRows probeIdx start len p (j + 1) pv bv
             go 0
 
             !total <- readSTRef posRef
@@ -611,7 +580,6 @@ hashInnerKernel ::
 hashInnerKernel probeHashes buildHashes =
     let (pFrozen, bFrozen) = runST $ do
             let ci = buildCompactIndex buildHashes
-                ciIxs = ciSortedIndices ci
                 !probeN = VU.length probeHashes
                 !buildN = VU.length buildHashes
                 initCap = max 1 (min (probeN + buildN) 1_000_000)
@@ -640,7 +608,7 @@ hashInnerKernel probeHashes buildHashes =
                     | i >= probeN = return ()
                     | otherwise = do
                         let !h = probeHashes `VU.unsafeIndex` i
-                            (!start, !len) = ciLookup ci h
+                            (!segRows, !start, !len) = ciLookup ci h
                         if start < 0
                             then go (i + 1)
                             else do
@@ -654,15 +622,15 @@ hashInnerKernel probeHashes buildHashes =
                                 ensureCapacity (p + len)
                                 pv <- readSTRef pvRef
                                 bv <- readSTRef bvRef
-                                fillBuild i start len p 0 pv bv
+                                fillBuild segRows i start len p 0 pv bv
                                 writeSTRef posRef (p + len)
                                 go (i + 1)
-                fillBuild !probeIdx !start !len !p !j !pv !bv
+                fillBuild !segRows !probeIdx !start !len !p !j !pv !bv
                     | j >= len = return ()
                     | otherwise = do
                         VUM.unsafeWrite pv (p + j) probeIdx
-                        VUM.unsafeWrite bv (p + j) (ciIxs `VU.unsafeIndex` (start + j))
-                        fillBuild probeIdx start len p (j + 1) pv bv
+                        VUM.unsafeWrite bv (p + j) (fromIntegral (segRows `VU.unsafeIndex` (start + j)))
+                        fillBuild segRows probeIdx start len p (j + 1) pv bv
             go 0
 
             !total <- readSTRef posRef
@@ -772,32 +740,68 @@ assembleInner csSet left right leftIxs rightIxs =
         leftColSet = S.fromList (D.columnNames left)
         rightColNames = D.columnNames right
         nonKeyRightNames = filter (\nm -> not (S.member nm csSet)) rightColNames
-        leftColsList = VB.toList (D.columns left)
-        !nLeft = length leftColsList
+        !leftRows = fst (D.dataframeDimensions left)
+        !rightRows = fst (D.dataframeDimensions right)
+        !leftIdentity = isIdentityPerm leftRows leftIxs
+        !rightIdentity = isIdentityPerm rightRows rightIxs
         rightSpecs =
             [ (nm, D.columns right `VB.unsafeIndex` idx)
             | nm <- nonKeyRightNames
             , Just idx <- [M.lookup nm (D.columnIndices right)]
             ]
-        !nRight = length rightSpecs
-        !totalCols = nLeft + nRight
+        !parRows = shouldParallelize parThreshold resultLen
+        !leftMono = D.isMonotonicSample leftIxs
+        !rightMono = D.isMonotonicSample rightIxs
+        -- L3 working-set rule: monotonic probe columns and L3-resident build
+        isBatchLeft c = leftMono || D.columnWorkingSetBytes c <= D.l3WorkingSetBudget
+        isBatchRight c = rightMono || D.columnWorkingSetBytes c <= D.l3WorkingSetBudget
+        leftColsList = VB.toList (D.columns left)
         (expandedLeftCols, rightMap)
-            | shouldParallelize parThreshold resultLen && totalCols >= 2 =
-                let tasks =
-                        map Left leftColsList
-                            ++ map (Right . snd) rightSpecs
-                    runTask (Left c) = D.seqAtIndicesStable leftIxs c
-                    runTask (Right c) = D.seqAtIndicesStable rightIxs c
-                    gathered = parMapWith D.forceColumnSpine runTask tasks
-                    (gLeft, gRight) = splitAt nLeft gathered
-                 in ( VB.fromList gLeft
-                    , M.fromList (zip (map fst rightSpecs) gRight)
-                    )
-            | otherwise =
-                ( VB.map (D.atIndicesStable leftIxs) (D.columns left)
+            | not parRows =
+                ( if leftIdentity
+                    then D.columns left
+                    else VB.map (D.atIndicesStableSeq leftIxs) (D.columns left)
                 , M.fromList
-                    [(nm, D.atIndicesStable rightIxs c) | (nm, c) <- rightSpecs]
+                    [ (nm, if rightIdentity then c else D.atIndicesStableSeq rightIxs c)
+                    | (nm, c) <- rightSpecs
+                    ]
                 )
+            | otherwise =
+                let leftIndexed = if leftIdentity then [] else zip [(0 :: Int) ..] leftColsList
+                    rightIndexed = if rightIdentity then [] else zip [(0 :: Int) ..] (map snd rightSpecs)
+                    (lBatch, lHeavy) = L.partition (isBatchLeft . snd) leftIndexed
+                    (rBatch, rHeavy) = L.partition (isBatchRight . snd) rightIndexed
+                    batchTasks =
+                        map (\(i, c) -> Left (i, c)) lBatch
+                            ++ map (\(i, c) -> Right (i, c)) rBatch
+                    runBatchTask (Left (i, c)) = Left (i, D.atIndicesStableSeq leftIxs c)
+                    runBatchTask (Right (i, c)) = Right (i, D.atIndicesStableSeq rightIxs c)
+                    forceTagged (Left (_, c)) = D.forceColumn c
+                    forceTagged (Right (_, c)) = D.forceColumn c
+                    batchDone = case batchTasks of
+                        [] -> []
+                        [Left (i, c)] -> [Left (i, D.atIndicesStable leftIxs c)]
+                        [Right (i, c)] -> [Right (i, D.atIndicesStable rightIxs c)]
+                        _ -> parMapWith forceTagged runBatchTask batchTasks
+                    lBatchDone = [(i, c) | Left (i, c) <- batchDone]
+                    rBatchDone = [(i, c) | Right (i, c) <- batchDone]
+                    gatherOneByOne _ [] = []
+                    gatherOneByOne ixs ((i, c) : rest) =
+                        let !c' = D.atIndicesStable ixs c
+                         in D.forceColumn c' `pseq`
+                                let rest' = gatherOneByOne ixs rest
+                                 in rest' `pseq` ((i, c') : rest')
+                    lHeavyDone = gatherOneByOne leftIxs lHeavy
+                    rHeavyDone = gatherOneByOne rightIxs rHeavy
+                    finalLeft =
+                        if leftIdentity
+                            then D.columns left
+                            else VB.fromList (map snd (L.sortOn fst (lBatchDone ++ lHeavyDone)))
+                    finalRightList =
+                        if rightIdentity
+                            then map snd rightSpecs
+                            else map snd (L.sortOn fst (rBatchDone ++ rHeavyDone))
+                 in (finalLeft, M.fromList (zip (map fst rightSpecs) finalRightList))
 
         getExpandedLeft name = do
             idx <- M.lookup name (D.columnIndices left)
@@ -809,7 +813,6 @@ assembleInner csSet left right leftIxs rightIxs =
             left
                 { columns = expandedLeftCols
                 , dataframeDimensions = (resultLen, snd (D.dataframeDimensions left))
-                , derivingExpressions = M.empty
                 }
 
         insertIfPresent _ Nothing df = df
@@ -823,7 +826,7 @@ assembleInner csSet left right leftIxs rightIxs =
                             then
                                 insertIfPresent
                                     name
-                                    (D.mkMergedColumns <$> getExpandedLeft name <*> getExpandedRight name)
+                                    (D.zipTheseColumns <$> getExpandedLeft name <*> getExpandedRight name)
                                     df
                             else
                                 insertIfPresent name (getExpandedRight name) df
@@ -893,7 +896,6 @@ hashLeftKernel ::
     VU.Vector Int -> VU.Vector Int -> (VU.Vector Int, VU.Vector Int)
 hashLeftKernel leftHashes rightHashes = runST $ do
     let ci = buildCompactIndex rightHashes
-        ciIxs = ciSortedIndices ci
         !leftN = VU.length leftHashes
         !rightN = VU.length rightHashes
         initCap = max 1 (min (leftN + rightN) 1_000_000)
@@ -922,7 +924,7 @@ hashLeftKernel leftHashes rightHashes = runST $ do
             | i >= leftN = return ()
             | otherwise = do
                 let !h = leftHashes `VU.unsafeIndex` i
-                    (!start, !len) = ciLookup ci h
+                    (!segRows, !start, !len) = ciLookup ci h
                 !p <- readSTRef posRef
                 if start < 0
                     then do
@@ -936,15 +938,15 @@ hashLeftKernel leftHashes rightHashes = runST $ do
                         ensureCapacity (p + len)
                         lv <- readSTRef lvRef
                         rv <- readSTRef rvRef
-                        fillBuild i start len p 0 lv rv
+                        fillBuild segRows i start len p 0 lv rv
                         writeSTRef posRef (p + len)
                 go (i + 1)
-        fillBuild !leftIdx !start !len !p !j !lv !rv
+        fillBuild !segRows !leftIdx !start !len !p !j !lv !rv
             | j >= len = return ()
             | otherwise = do
                 VUM.unsafeWrite lv (p + j) leftIdx
-                VUM.unsafeWrite rv (p + j) (ciIxs `VU.unsafeIndex` (start + j))
-                fillBuild leftIdx start len p (j + 1) lv rv
+                VUM.unsafeWrite rv (p + j) (fromIntegral (segRows `VU.unsafeIndex` (start + j)))
+                fillBuild segRows leftIdx start len p (j + 1) lv rv
     go 0
 
     !total <- readSTRef posRef
@@ -1054,7 +1056,7 @@ sortMergeLeftKernel leftHashes rightHashes = runST $ do
         <$> VU.unsafeFreeze (VUM.slice 0 total lv)
         <*> VU.unsafeFreeze (VUM.slice 0 total rv)
 
--- | Assemble the result DataFrame for a left join.
+-- | Assemble the result DataFrame for a left join. Computes the sentinel
 assembleLeft ::
     S.Set T.Text ->
     DataFrame ->
@@ -1074,38 +1076,66 @@ assembleLeft csSet left right leftIxs rightIxs =
             ]
         !leftRows = fst (D.dataframeDimensions left)
         !leftIdentity = isIdentityPerm leftRows leftIxs
-        leftColsList = VB.toList (D.columns left)
         !nRight = length rightSpecs
-        !totalCols = (if leftIdentity then 0 else length leftColsList) + nRight
+        !parRows = shouldParallelize parThreshold resultLen
+        !leftMono = D.isMonotonicSample leftIxs
+        !rightMono = D.isMonotonicSample rightIxs
+        !rightVm =
+            if nRight == 0
+                then D.parValidityNonNeg VU.empty
+                else D.parValidityNonNeg rightIxs
+        isBatchLeft c = leftMono || D.columnWorkingSetBytes c <= D.l3WorkingSetBudget
+        isBatchRight c = rightMono || D.columnWorkingSetBytes c <= D.l3WorkingSetBudget
+        leftColsList = VB.toList (D.columns left)
         (expandedLeftCols, rightMap)
-            | shouldParallelize parThreshold resultLen && totalCols >= 1 =
-                let !rightBm = D.parBitmapNonNeg rightIxs
-                    tasks =
-                        (if leftIdentity then [] else map Left leftColsList)
-                            ++ map (Right . snd) rightSpecs
-                    runTask (Left c) = D.seqAtIndicesStable leftIxs c
-                    runTask (Right c) =
-                        D.seqGatherWithSentinelWithBm rightBm rightIxs c
-                    gathered = parMapWith D.forceColumnSpine runTask tasks
-                    (gLeft, gRight) =
-                        if leftIdentity
-                            then ([], gathered)
-                            else splitAt (length leftColsList) gathered
-                    leftVec
-                        | leftIdentity = D.columns left
-                        | otherwise = VB.fromList gLeft
-                 in ( leftVec
-                    , M.fromList (zip (map fst rightSpecs) gRight)
-                    )
-            | otherwise =
+            | not parRows =
                 ( if leftIdentity
                     then D.columns left
-                    else VB.map (D.atIndicesStable leftIxs) (D.columns left)
+                    else VB.map (D.atIndicesStableSeq leftIxs) (D.columns left)
                 , M.fromList
-                    [ (nm, D.gatherWithSentinel rightIxs c)
+                    [ (nm, D.gatherWithSentinelVm False rightVm rightIxs c)
                     | (nm, c) <- rightSpecs
                     ]
                 )
+            | otherwise =
+                let leftIndexed = if leftIdentity then [] else zip [(0 :: Int) ..] leftColsList
+                    rightIndexed = zip [(0 :: Int) ..] (map snd rightSpecs)
+                    (lBatch, lHeavy) = L.partition (isBatchLeft . snd) leftIndexed
+                    (rBatch, rHeavy) = L.partition (isBatchRight . snd) rightIndexed
+                    batchTasks =
+                        map (\(i, c) -> Left (i, c)) lBatch
+                            ++ map (\(i, c) -> Right (i, c)) rBatch
+                    runBatchTask (Left (i, c)) = Left (i, D.atIndicesStableSeq leftIxs c)
+                    runBatchTask (Right (i, c)) = Right (i, D.gatherWithSentinelVm False rightVm rightIxs c)
+                    forceTagged (Left (_, c)) = D.forceColumn c
+                    forceTagged (Right (_, c)) = D.forceColumn c
+                    batchDone = case batchTasks of
+                        [] -> []
+                        [Left (i, c)] -> [Left (i, D.atIndicesStable leftIxs c)]
+                        [Right (i, c)] -> [Right (i, D.gatherWithSentinelVm True rightVm rightIxs c)]
+                        _ -> parMapWith forceTagged runBatchTask batchTasks
+                    lBatchDone = [(i, c) | Left (i, c) <- batchDone]
+                    rBatchDone = [(i, c) | Right (i, c) <- batchDone]
+                    gatherLeftOneByOne [] = []
+                    gatherLeftOneByOne ((i, c) : rest) =
+                        let !c' = D.atIndicesStable leftIxs c
+                         in D.forceColumn c' `pseq`
+                                let rest' = gatherLeftOneByOne rest
+                                 in rest' `pseq` ((i, c') : rest')
+                    gatherRightOneByOne [] = []
+                    gatherRightOneByOne ((i, c) : rest) =
+                        let !c' = D.gatherWithSentinelVm True rightVm rightIxs c
+                         in D.forceColumn c' `pseq`
+                                let rest' = gatherRightOneByOne rest
+                                 in rest' `pseq` ((i, c') : rest')
+                    lHeavyDone = gatherLeftOneByOne lHeavy
+                    rHeavyDone = gatherRightOneByOne rHeavy
+                    finalLeft =
+                        if leftIdentity
+                            then D.columns left
+                            else VB.fromList (map snd (L.sortOn fst (lBatchDone ++ lHeavyDone)))
+                    finalRightList = map snd (L.sortOn fst (rBatchDone ++ rHeavyDone))
+                 in (finalLeft, M.fromList (zip (map fst rightSpecs) finalRightList))
 
         getExpandedLeft name = do
             idx <- M.lookup name (D.columnIndices left)
@@ -1117,7 +1147,6 @@ assembleLeft csSet left right leftIxs rightIxs =
             left
                 { columns = expandedLeftCols
                 , dataframeDimensions = (resultLen, snd (D.dataframeDimensions left))
-                , derivingExpressions = M.empty
                 }
 
         insertIfPresent _ Nothing df = df
@@ -1131,7 +1160,7 @@ assembleLeft csSet left right leftIxs rightIxs =
                             then
                                 insertIfPresent
                                     name
-                                    (D.mkMergedColumns <$> getExpandedLeft name <*> getExpandedRight name)
+                                    (D.zipTheseColumns <$> getExpandedLeft name <*> getExpandedRight name)
                                     df
                             else insertIfPresent name (getExpandedRight name) df
             )
@@ -1193,107 +1222,114 @@ hashFullOuterKernel ::
 hashFullOuterKernel leftHashes rightHashes = runST $ do
     let leftCI = buildCompactIndex leftHashes
         rightCI = buildCompactIndex rightHashes
-        leftSI = ciSortedIndices leftCI
-        rightSI = ciSortedIndices rightCI
-        leftKeys = ciKeys leftCI
-        leftRuns = ciRuns leftCI
-        rightKeys = ciKeys rightCI
-        rightRuns = ciRuns rightCI
-        !leftCap = VU.length leftRuns
-        !rightCap = VU.length rightRuns
+        leftSegs = VB.toList (ciSegs leftCI)
+        rightSegs = VB.toList (ciSegs rightCI)
 
-    let countLeft !slot !acc
-            | slot >= leftCap = acc
-            | otherwise =
-                let !lw = leftRuns `VU.unsafeIndex` slot
-                 in if lw < 0
-                        then countLeft (slot + 1) acc
-                        else
-                            let !h = leftKeys `VU.unsafeIndex` slot
-                                !ll = ciRunLen lw
-                                (!rs, !rl) = ciLookup rightCI h
-                             in countLeft (slot + 1) (acc + if rs < 0 then ll else ll * rl)
-        countRightOnly !slot !acc
-            | slot >= rightCap = acc
-            | otherwise =
-                let !rw = rightRuns `VU.unsafeIndex` slot
-                 in if rw < 0
-                        then countRightOnly (slot + 1) acc
-                        else
-                            let !h = rightKeys `VU.unsafeIndex` slot
-                                !rl = ciRunLen rw
-                                (!ls, _) = ciLookup leftCI h
-                             in countRightOnly (slot + 1) (acc + if ls < 0 then rl else 0)
-        !leftPlusMatched = countLeft 0 0
-        !rightOnlyCount = countRightOnly 0 0
+    let countSegLeft (SegTable lKeys lRuns _ _ _) = go 0 0
+          where
+            !cap = VU.length lRuns
+            go !slot !acc
+                | slot >= cap = acc
+                | otherwise =
+                    let !lw = lRuns `VU.unsafeIndex` slot
+                     in if lw < 0
+                            then go (slot + 1) acc
+                            else
+                                let !h = lKeys `VU.unsafeIndex` slot
+                                    !ll = ciRunLen lw
+                                    (_, !rs, !rl) = ciLookup rightCI h
+                                 in go (slot + 1) (acc + if rs < 0 then ll else ll * rl)
+        countSegRightOnly (SegTable rKeys rRuns _ _ _) = go 0 0
+          where
+            !cap = VU.length rRuns
+            go !slot !acc
+                | slot >= cap = acc
+                | otherwise =
+                    let !rw = rRuns `VU.unsafeIndex` slot
+                     in if rw < 0
+                            then go (slot + 1) acc
+                            else
+                                let !h = rKeys `VU.unsafeIndex` slot
+                                    !rl = ciRunLen rw
+                                    (_, !ls, _) = ciLookup leftCI h
+                                 in go (slot + 1) (acc + if ls < 0 then rl else 0)
+        !leftPlusMatched = sum (map countSegLeft leftSegs)
+        !rightOnlyCount = sum (map countSegRightOnly rightSegs)
         !totalCount = leftPlusMatched + rightOnlyCount
 
     lv <- VUM.unsafeNew totalCount
     rv <- VUM.unsafeNew totalCount
     posRef <- newSTRef (0 :: Int)
 
-    let fillLeft !slot
-            | slot >= leftCap = return ()
-            | otherwise = do
-                let !lw = leftRuns `VU.unsafeIndex` slot
-                if lw < 0
-                    then fillLeft (slot + 1)
-                    else do
-                        let !h = leftKeys `VU.unsafeIndex` slot
-                            !lStart = ciRunStart lw
-                            !lLen = ciRunLen lw
-                            (!rStart, !rLen) = ciLookup rightCI h
-                        !p <- readSTRef posRef
-                        if rStart < 0
-                            then do
-                                let goL !j !q
-                                        | j >= lLen = return ()
-                                        | otherwise = do
-                                            VUM.unsafeWrite lv q (leftSI `VU.unsafeIndex` (lStart + j))
-                                            VUM.unsafeWrite rv q (-1)
-                                            goL (j + 1) (q + 1)
-                                goL 0 p
-                                writeSTRef posRef (p + lLen)
-                            else do
-                                fillCrossProduct
-                                    leftSI
-                                    rightSI
-                                    lStart
-                                    (lStart + lLen)
-                                    rStart
-                                    (rStart + rLen)
-                                    lv
-                                    rv
-                                    p
-                                writeSTRef posRef (p + lLen * rLen)
-                        fillLeft (slot + 1)
-    fillLeft 0
+    forM_ leftSegs $ \(SegTable lKeys lRuns lRows _ _) -> do
+        let !cap = VU.length lRuns
+            fillLeft !slot
+                | slot >= cap = return ()
+                | otherwise = do
+                    let !lw = lRuns `VU.unsafeIndex` slot
+                    if lw < 0
+                        then fillLeft (slot + 1)
+                        else do
+                            let !h = lKeys `VU.unsafeIndex` slot
+                                !lStart = ciRunStart lw
+                                !lLen = ciRunLen lw
+                                (!rRows, !rStart, !rLen) = ciLookup rightCI h
+                            !p <- readSTRef posRef
+                            if rStart < 0
+                                then do
+                                    let goL !j !q
+                                            | j >= lLen = return ()
+                                            | otherwise = do
+                                                VUM.unsafeWrite lv q (fromIntegral (lRows `VU.unsafeIndex` (lStart + j)))
+                                                VUM.unsafeWrite rv q (-1)
+                                                goL (j + 1) (q + 1)
+                                    goL 0 p
+                                    writeSTRef posRef (p + lLen)
+                                else do
+                                    let goL !li !q
+                                            | li >= lStart + lLen = return ()
+                                            | otherwise = do
+                                                let !lOrig = fromIntegral (lRows `VU.unsafeIndex` li) :: Int
+                                                    goR !ri !qq
+                                                        | ri >= rStart + rLen = return ()
+                                                        | otherwise = do
+                                                            VUM.unsafeWrite lv qq lOrig
+                                                            VUM.unsafeWrite rv qq (fromIntegral (rRows `VU.unsafeIndex` ri))
+                                                            goR (ri + 1) (qq + 1)
+                                                goR rStart q
+                                                goL (li + 1) (q + rLen)
+                                    goL lStart p
+                                    writeSTRef posRef (p + lLen * rLen)
+                            fillLeft (slot + 1)
+        fillLeft 0
 
-    let fillRightOnly !slot
-            | slot >= rightCap = return ()
-            | otherwise = do
-                let !rw = rightRuns `VU.unsafeIndex` slot
-                if rw < 0
-                    then fillRightOnly (slot + 1)
-                    else do
-                        let !h = rightKeys `VU.unsafeIndex` slot
-                            !rStart = ciRunStart rw
-                            !rLen = ciRunLen rw
-                            (!ls, _) = ciLookup leftCI h
-                        if ls >= 0
-                            then fillRightOnly (slot + 1)
-                            else do
-                                !p <- readSTRef posRef
-                                let goR !j !q
-                                        | j >= rLen = return ()
-                                        | otherwise = do
-                                            VUM.unsafeWrite lv q (-1)
-                                            VUM.unsafeWrite rv q (rightSI `VU.unsafeIndex` (rStart + j))
-                                            goR (j + 1) (q + 1)
-                                goR 0 p
-                                writeSTRef posRef (p + rLen)
-                                fillRightOnly (slot + 1)
-    fillRightOnly 0
+    forM_ rightSegs $ \(SegTable rKeys rRuns rRows _ _) -> do
+        let !cap = VU.length rRuns
+            fillRightOnly !slot
+                | slot >= cap = return ()
+                | otherwise = do
+                    let !rw = rRuns `VU.unsafeIndex` slot
+                    if rw < 0
+                        then fillRightOnly (slot + 1)
+                        else do
+                            let !h = rKeys `VU.unsafeIndex` slot
+                                !rStart = ciRunStart rw
+                                !rLen = ciRunLen rw
+                                (_, !ls, _) = ciLookup leftCI h
+                            if ls >= 0
+                                then fillRightOnly (slot + 1)
+                                else do
+                                    !p <- readSTRef posRef
+                                    let goR !j !q
+                                            | j >= rLen = return ()
+                                            | otherwise = do
+                                                VUM.unsafeWrite lv q (-1)
+                                                VUM.unsafeWrite rv q (fromIntegral (rRows `VU.unsafeIndex` (rStart + j)))
+                                                goR (j + 1) (q + 1)
+                                    goR 0 p
+                                    writeSTRef posRef (p + rLen)
+                                    fillRightOnly (slot + 1)
+        fillRightOnly 0
 
     (,) <$> VU.unsafeFreeze lv <*> VU.unsafeFreeze rv
 
@@ -1391,58 +1427,37 @@ assembleFullOuter csSet left right leftIxs rightIxs =
             left
                 { columns = expandedLeftCols
                 , dataframeDimensions = (resultLen, snd (D.dataframeDimensions left))
-                , derivingExpressions = M.empty
                 }
 
         insertIfPresent _ Nothing df = df
         insertIfPresent name (Just c) df = D.insertColumn name c df
 
         coalesceKeyColumn :: Column -> Column -> Column
-        coalesceKeyColumn l r
-            | D.isPackedText l || D.isPackedText r =
-                coalesceKeyColumn (D.materializePacked l) (D.materializePacked r)
-        coalesceKeyColumn
-            (BoxedColumn lBm (lCol :: VB.Vector a))
-            (BoxedColumn rBm (rCol :: VB.Vector b)) =
-                case testEquality (typeRep @a) (typeRep @b) of
-                    Just Refl ->
-                        let asMaybe bm =
-                                VB.imap
-                                    ( \i v -> case bm of
-                                        Just bm' -> if bitmapTestBit bm' i then Just v else Nothing
-                                        Nothing -> Just v
-                                    )
-                            lMaybe = asMaybe lBm lCol
-                            rMaybe = asMaybe rBm rCol
-                         in D.fromVector $
-                                VB.zipWith
-                                    ( \l r ->
-                                        fromMaybe (error "fullOuterJoin: null on both sides of key column") (l <|> r)
-                                    )
-                                    lMaybe
-                                    rMaybe
-                    Nothing -> error "Cannot join columns of different types"
-        coalesceKeyColumn
-            (UnboxedColumn lBm (lCol :: VU.Vector a))
-            (UnboxedColumn rBm (rCol :: VU.Vector b)) =
-                case testEquality (typeRep @a) (typeRep @b) of
-                    Just Refl ->
-                        let validAt bm i = case bm of
-                                Just bm' -> bitmapTestBit bm' i
-                                Nothing -> True
-                            dat = VU.generate resultLen $ \i ->
-                                if validAt lBm i
-                                    then VU.unsafeIndex lCol i
-                                    else VU.unsafeIndex rCol i
-                         in D.fromUnboxedVector dat
-                    Nothing -> error "Cannot join columns of different types"
-        coalesceKeyColumn lc rc =
-            error $
-                "fullOuterJoin: key columns have mismatched storage representations "
-                    <> "(one boxed, one unboxed): "
-                    <> columnTypeString lc
-                    <> " vs "
-                    <> columnTypeString rc
+        coalesceKeyColumn l r =
+            case (D.ensureNullable l, D.ensureNullable r) of
+                ( Column (LNullable (ltL :: LogicalType a)) _
+                    , Column (LNullable (ltR :: LogicalType b)) _
+                    ) ->
+                        case testEquality (logicalTypeRep ltL) (logicalTypeRep ltR) of
+                            Just Refl ->
+                                case (D.toVector @(Maybe a) @VB.Vector l, D.toVector @(Maybe a) @VB.Vector r) of
+                                    (Right lVec, Right rVec) ->
+                                        let !coalesced = VB.zipWith (<|>) lVec rVec
+                                         in if VB.any isNothing coalesced
+                                                then D.fromVector @(Maybe a) coalesced
+                                                else
+                                                    D.fromVector @a $
+                                                        VB.map
+                                                            (fromMaybe (error "fullOuterJoin: null on both sides of key column"))
+                                                            coalesced
+                                    _ -> error "fullOuterJoin: failed to materialize key column"
+                            Nothing -> error "Cannot join columns of different types"
+                _ ->
+                    error $
+                        "fullOuterJoin: key columns have mismatched representations: "
+                            <> columnTypeString l
+                            <> " vs "
+                            <> columnTypeString r
      in D.fold
             ( \name df ->
                 if S.member name csSet
@@ -1454,7 +1469,7 @@ assembleFullOuter csSet left right leftIxs rightIxs =
                             then
                                 insertIfPresent
                                     name
-                                    (D.mkMergedColumns <$> getExpandedLeft name <*> getExpandedRight name)
+                                    (D.zipTheseColumns <$> getExpandedLeft name <*> getExpandedRight name)
                                     df
                             else insertIfPresent name (getExpandedRight name) df
             )

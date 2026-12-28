@@ -50,10 +50,28 @@ import DataFrame.Errors (DataFrameException (..), TypeErrorContext (..))
 import DataFrame.Internal.Column (
     Column (..),
     Columnable,
-    bitmapHasNulls,
     gatherColumnsPar,
     sliceColumn,
     toVector,
+    viewTextBytes,
+ )
+import DataFrame.Internal.Column.Bits (ValidityMask (..))
+import DataFrame.Internal.Column.Logical (
+    LogicalType (..),
+    PrimitiveTag (..),
+    indexLogical,
+    logicalTypeRep,
+ )
+import DataFrame.Internal.Column.Physical (
+    PhysicalArray (..),
+    PhysicalStorage (..),
+    PrimitiveBuffer (..),
+    expandBroadcast,
+    indexVecAt,
+    materializeWrappers,
+    packedBytesSlice,
+    primI64ToIntVec,
+    sliceCmpBytes,
  )
 import DataFrame.Internal.Control.Parallel (
     chunksFor,
@@ -63,11 +81,6 @@ import DataFrame.Internal.Control.Parallel (
     parThreshold,
     rwhnfUnit,
     shouldParallelize,
- )
-import DataFrame.Internal.Data.PackedText (
-    packedLength,
-    packedSlice,
-    sliceCmpBytes,
  )
 import DataFrame.Internal.DataFrame (
     DataFrame (..),
@@ -214,40 +227,29 @@ tryUnboxedTopBy !offset' !k !nRows ord df
   where
     dispatch :: forall a. (Typeable a) => Bool -> T.Text -> Maybe (VU.Vector Int)
     dispatch isDesc name = case unsafeGetColumn name df of
-        UnboxedColumn Nothing (v :: VU.Vector b)
-            | Just Refl <- testEquality (typeRep @a) (typeRep @b) ->
-                ifInt v
-                    `orTry` ifDouble v
-                    `orTry` ifInt64 v
-                    `orTry` ifInt32 v
+        Column lt pa@(PhysicalArray _ AllValid _) -> case lt of
+            LPrimitive tag -> dispatchTag tag (arrayStorage (materializeWrappers pa))
+            LNullable (LPrimitive tag) -> dispatchTag tag (arrayStorage (materializeWrappers pa))
+            _ -> Nothing
         _ -> Nothing
       where
-        orTry (Just x) _ = Just x
-        orTry Nothing y = y
-        ifInt ::
-            forall b. (Typeable b, VU.Unbox b) => VU.Vector b -> Maybe (VU.Vector Int)
-        ifInt v
-            | Just Refl <- testEquality (typeRep @b) (typeRep @Int) =
-                Just (unboxedTopK isDesc offset' k nRows v)
-            | otherwise = Nothing
-        ifDouble ::
-            forall b. (Typeable b, VU.Unbox b) => VU.Vector b -> Maybe (VU.Vector Int)
-        ifDouble v
-            | Just Refl <- testEquality (typeRep @b) (typeRep @Double) =
-                Just (unboxedTopK isDesc offset' k nRows v)
-            | otherwise = Nothing
-        ifInt64 ::
-            forall b. (Typeable b, VU.Unbox b) => VU.Vector b -> Maybe (VU.Vector Int)
-        ifInt64 v
-            | Just Refl <- testEquality (typeRep @b) (typeRep @Int64) =
-                Just (unboxedTopK isDesc offset' k nRows v)
-            | otherwise = Nothing
-        ifInt32 ::
-            forall b. (Typeable b, VU.Unbox b) => VU.Vector b -> Maybe (VU.Vector Int)
-        ifInt32 v
-            | Just Refl <- testEquality (typeRep @b) (typeRep @Int32) =
-                Just (unboxedTopK isDesc offset' k nRows v)
-            | otherwise = Nothing
+        dispatchTag ::
+            forall x. PrimitiveTag x -> PhysicalStorage -> Maybe (VU.Vector Int)
+        dispatchTag tag (PrimitiveStorage buf) = case (tag, buf) of
+            (PInt, PrimI64 v)
+                | Just Refl <- testEquality (typeRep @a) (typeRep @Int) ->
+                    Just (unboxedTopK isDesc offset' k nRows (primI64ToIntVec v))
+            (PDouble, PrimF64 v)
+                | Just Refl <- testEquality (typeRep @a) (typeRep @Double) ->
+                    Just (unboxedTopK isDesc offset' k nRows v)
+            (PInt64, PrimI64 v)
+                | Just Refl <- testEquality (typeRep @a) (typeRep @Int64) ->
+                    Just (unboxedTopK isDesc offset' k nRows v)
+            (PInt32, PrimI32 v)
+                | Just Refl <- testEquality (typeRep @a) (typeRep @Int32) ->
+                    Just (unboxedTopK isDesc offset' k nRows v)
+            _ -> Nothing
+        dispatchTag _ _ = Nothing
 
 unboxedTopK ::
     forall a.
@@ -400,32 +402,30 @@ sortOrderComparator _ _ = error "Sorting on compound column"
 
 columnComparator ::
     forall a. (Columnable a, Ord a) => T.Text -> Column -> Int -> Int -> Ordering
-columnComparator name col = case col of
-    UnboxedColumn bm (v :: VU.Vector b)
-        | noNulls (VU.length v) bm ->
-            case testEquality (typeRep @a) (typeRep @b) of
-                Just Refl ->
-                    \i j -> compare (v `VU.unsafeIndex` i) (v `VU.unsafeIndex` j)
-                Nothing -> compareConverted
-        | otherwise -> compareConverted
-    BoxedColumn bm (v :: V.Vector b)
-        | noNulls (V.length v) bm ->
-            case testEquality (typeRep @a) (typeRep @b) of
-                Just Refl ->
-                    \i j -> compare (v `V.unsafeIndex` i) (v `V.unsafeIndex` j)
-                Nothing -> compareConverted
-        | otherwise -> compareConverted
-    PackedText bm p
-        | noNulls (packedLength p) bm ->
-            case testEquality (typeRep @a) (typeRep @T.Text) of
-                Just Refl -> \i j ->
-                    let (ai, oi, li) = packedSlice p i
-                        (aj, oj, lj) = packedSlice p j
-                     in sliceCmpBytes ai oi li aj oj lj
-                Nothing -> compareConverted
-        | otherwise -> compareConverted
-    MergedColumn _ _ -> compareConverted
+columnComparator name col
+    | Just (AllValid, pb) <- viewTextBytes col
+    , Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) =
+        \i j ->
+            let (ai, oi, li) = packedBytesSlice pb i
+                (aj, oj, lj) = packedBytesSlice pb j
+             in sliceCmpBytes ai oi li aj oj lj
+    | Column lt (PhysicalArray _ AllValid (DictionaryStorage ixs _ vals)) <- col
+    , isTextLike lt
+    , PackedBytesStorage pb <- arrayStorage vals
+    , Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) =
+        \i j ->
+            let (ai, oi, li) = packedBytesSlice pb (indexVecAt ixs i)
+                (aj, oj, lj) = packedBytesSlice pb (indexVecAt ixs j)
+             in sliceCmpBytes ai oi li aj oj lj
+    | Column lt pa <- col
+    , Just Refl <- testEquality (typeRep @a) (logicalTypeRep lt) =
+        \i j -> compare (indexLogical lt pa i) (indexLogical lt pa j)
+    | otherwise = compareConverted
   where
+    isTextLike :: LogicalType x -> Bool
+    isTextLike LText = True
+    isTextLike (LNullable LText) = True
+    isTextLike _ = False
     compareConverted = case toVector @a col of
         Right (v :: V.Vector a) ->
             \i j -> compare (v `V.unsafeIndex` i) (v `V.unsafeIndex` j)
@@ -437,7 +437,6 @@ columnComparator name col = case col of
                         , callingFunctionName = Just "sortBy"
                         }
         Left err -> throw err
-    noNulls n = maybe True (not . bitmapHasNulls n)
 
 -- | Sort row indices using a comparator function.
 
@@ -450,10 +449,33 @@ radixSortIndices ord df = case ord of
   where
     keysOf :: forall a. (Typeable a) => T.Text -> Bool -> Maybe (VU.Vector Int)
     keysOf name desc = case unsafeGetColumn name df of
-        UnboxedColumn Nothing (v :: VU.Vector b) -> do
+        Column lt pa@(PhysicalArray _ AllValid _) -> case lt of
+            LPrimitive tag -> radixTag tag (arrayStorage (materializeWrappers pa))
+            LNullable (LPrimitive tag) -> radixTag tag (arrayStorage (materializeWrappers pa))
+            _ -> Nothing
+        _ -> Nothing
+      where
+        radixTag :: forall x. PrimitiveTag x -> PhysicalStorage -> Maybe (VU.Vector Int)
+        radixTag tag (PrimitiveStorage buf) = case (tag, buf) of
+            (PInt, PrimI64 v) -> runRadix @Int (primI64ToIntVec v)
+            (PInt64, PrimI64 v) -> runRadix @Int64 v
+            (PInt32, PrimI32 v) -> runRadix @Int32 v
+            (PInt16, PrimI16 v) -> runRadix @Int16 v
+            (PInt8, PrimI8 v) -> runRadix @Int8 v
+            (PWord, PrimU64 v) -> runRadix @Word (VU.map fromIntegral v)
+            (PWord64, PrimU64 v) -> runRadix @Word64 v
+            (PWord32, PrimU32 v) -> runRadix @Word32 v
+            (PWord16, PrimU16 v) -> runRadix @Word16 v
+            (PWord8, PrimU8 v) -> runRadix @Word8 v
+            (PDouble, PrimF64 v) -> runRadix @Double v
+            (PFloat, PrimF32 v) -> runRadix @Float v
+            _ -> Nothing
+        radixTag _ _ = Nothing
+        runRadix ::
+            forall b. (Typeable b, VU.Unbox b) => VU.Vector b -> Maybe (VU.Vector Int)
+        runRadix v = do
             Refl <- testEquality (typeRep @a) (typeRep @b)
             key <- orderKey @b
-            -- NaN has no 'compare' order; leave it to the comparison sort.
             case testEquality (typeRep @b) (typeRep @Double) of
                 Just Refl | VU.any isNaN v -> Nothing
                 _ -> Just ()
@@ -468,7 +490,6 @@ radixSortIndices ord df = case ord of
                             Just (parRadixByKey n (flipIf . key . VU.unsafeIndex v))
                         | otherwise ->
                             Just (radixByKey (VU.map (flipIf . key) v))
-        _ -> Nothing
 
 -- | Maximum Int domain span (@16M@) for the 2-pass L1 counting-radix sort.
 countingSortMaxSpan :: Int

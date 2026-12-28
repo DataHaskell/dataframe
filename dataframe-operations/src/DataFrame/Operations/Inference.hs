@@ -1,4 +1,5 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 module DataFrame.Operations.Inference (
@@ -17,12 +18,20 @@ import qualified Data.ByteString as BS
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
+import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
-import Control.Monad.ST (runST)
+import Control.Monad.ST (ST, runST)
 import Data.Maybe (isJust)
 import Data.Time (Day, defaultTimeLocale, parseTimeM)
-import DataFrame.Internal.Column (Column (..), finalizeParseResult)
+import Data.Word (Word8)
+import DataFrame.Internal.Column (
+    Column (..),
+    Columnable,
+    ValidityMask (..),
+    fromUnboxedWithValidity,
+    packValidityMask,
+ )
 import DataFrame.Internal.Parsing (readByteStringDate, readInt)
 import DataFrame.Internal.Parsing.Fast (
     parseBoolField,
@@ -137,10 +146,16 @@ promoteIntColumnIndexed ::
 promoteIntColumnIndexed n isNullAt parseI parseD = runST $ do
     values <- VUM.unsafeNew n
     vmask <- VUM.unsafeNew n
-    let intLoop !i !anyNull
-            | i >= n =
-                fmap (uncurry UnboxedColumn)
-                    <$> finalizeParseResult values vmask anyNull
+    let freezeRes ::
+            forall a s.
+            (Columnable a, VU.Unbox a) =>
+            VUM.MVector s a -> VUM.MVector s Word8 -> Bool -> ST s (Maybe Column)
+        freezeRes vecs vmM anyNull = do
+            vs <- VU.unsafeFreeze vecs
+            vm <- if anyNull then packValidityMask n vmM else pure AllValid
+            pure (Just (fromUnboxedWithValidity vm vs))
+        intLoop !i !anyNull
+            | i >= n = freezeRes values vmask anyNull
             | isNullAt i = do
                 VUM.unsafeWrite vmask i 0
                 VUM.unsafeWrite values i 0
@@ -169,9 +184,7 @@ promoteIntColumnIndexed n isNullAt parseI parseD = runST $ do
             dblLoop dvalues (i + 1) anyNull
 
         dblLoop dvalues !i !anyNull
-            | i >= n =
-                fmap (uncurry UnboxedColumn)
-                    <$> finalizeParseResult dvalues vmask anyNull
+            | i >= n = freezeRes dvalues vmask anyNull
             | isNullAt i = do
                 VUM.unsafeWrite vmask i 0
                 VUM.unsafeWrite dvalues i 0

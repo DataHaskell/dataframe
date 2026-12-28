@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-csv
-version:            2.4.0.0
+version:            2.5.0.0
 synopsis:           SIMD-accelerated CSV reader and writer for the dataframe ecosystem.
 description:
     @DataFrame.IO.CSV@ — SIMD-accelerated, chunk-parallel CSV/TSV reader
@@ -17,6 +17,7 @@ maintainer:         mschavinda@gmail.com
 copyright:          (c) 2024-2026 Michael Chavinda
 category:           Data
 tested-with:        GHC ==9.4.8 || ==9.6.7 || ==9.8.4 || ==9.10.3 || ==9.12.2 || ==9.14.1
+extra-doc-files:    CHANGELOG.md
 extra-source-files: cbits/process_csv.h
                     tests/data/unstable_csv/*.csv
                     tests/data/unstable_csv/*.tsv
@@ -48,7 +49,6 @@ library
                         DataFrame.IO.CSV
                         DataFrame.IO.CSV.Internal
                         DataFrame.Typed.IO.CSV
-                        DataFrame.IO.Internal.MutableColumn
     other-modules:
                         DataFrame.IO.CSV.Internal.Async
                         DataFrame.IO.CSV.Internal.Columns
@@ -64,9 +64,9 @@ library
                         async >= 2.2 && < 3,
                         bytestring >= 0.11 && < 0.14,
                         containers >= 0.6.7 && < 0.10,
-                        dataframe-core >= 2.8.2.1 && < 2.9,
-                        dataframe-operations >= 2.8 && < 2.9,
-                        dataframe-parsing >= 2.2 && < 2.4,
+                        dataframe-core >= 2.10 && < 2.11,
+                        dataframe-operations >= 2.10 && < 2.11,
+                        dataframe-parsing >= 2.5 && < 2.6,
                         mmap >= 0.5.8 && < 0.7,
                         primitive >= 0.7 && < 0.11,
                         text >= 2.1 && < 3,
@@ -100,10 +100,10 @@ test-suite tests
     build-depends:      base >= 4 && < 5,
                         bytestring >= 0.11 && < 0.14,
                         containers >= 0.6.7 && < 0.10,
-                        dataframe-core >= 2.8.2.1 && < 2.9,
+                        dataframe-core >= 2.10 && < 2.11,
                         dataframe-csv,
-                        dataframe-operations >= 2.8 && < 2.9,
-                        dataframe-parsing >= 2.2 && < 2.4,
+                        dataframe-operations >= 2.10 && < 2.11,
+                        dataframe-parsing >= 2.5 && < 2.6,
                         directory >= 1.3.0.0 && < 2,
                         HUnit >= 1.6 && < 1.8,
                         QuickCheck >= 2 && < 3,

@@ -500,9 +500,9 @@ evalMaskIndices expr df =
     let (TColumn col') = case interpret @Bool df (normalize expr) of
             Left e -> throw e
             Right c -> c
-     in case col' of
-            DI.UnboxedColumn Nothing (mask :: VU.Vector b)
-                | Just Refl <- testEquality (typeRep @b) (typeRep @Bool) -> DI.maskIndices mask
+     in case DI.viewBitColumn col' of
+            Just (DI.AllValid, bs) ->
+                DI.maskIndices (DI.unpackBitSliceToBools bs)
             _ -> case DI.findIndices id col' of
                 Right ixs -> ixs
                 Left e -> throw e
@@ -545,7 +545,6 @@ combineSubFrames orderedNames nRowsOut dfA dfB =
             (Vector.fromListN (length cols) cols)
             idxs
             (nRowsOut, length cols)
-            Map.empty
 
 -- | Decode global 0-based rows in parallel, skipping unneeded pages.
 decodeColumnsAtGlobalRows ::
@@ -747,11 +746,11 @@ decodeBulkGroups caps opts0 path metadata plan statsGroups = do
              in loop
     replicateConcurrently_ (max 1 (min caps nTasks)) worker
     cols <- forM [0 .. nCols - 1] $ \c -> case sinks Vector.! c of
-        SinkInt out _ -> DI.UnboxedColumn Nothing <$> VU.unsafeFreeze out
-        SinkInt32 out -> DI.UnboxedColumn Nothing <$> VU.unsafeFreeze out
-        SinkInt64 out -> DI.UnboxedColumn Nothing <$> VU.unsafeFreeze out
-        SinkFloat out -> DI.UnboxedColumn Nothing <$> VU.unsafeFreeze out
-        SinkDouble out -> DI.UnboxedColumn Nothing <$> VU.unsafeFreeze out
+        SinkInt out _ -> DI.fromUnboxedVector <$> VU.unsafeFreeze out
+        SinkInt32 out -> DI.fromUnboxedVector <$> VU.unsafeFreeze out
+        SinkInt64 out -> DI.fromUnboxedVector <$> VU.unsafeFreeze out
+        SinkFloat out -> DI.fromUnboxedVector <$> VU.unsafeFreeze out
+        SinkDouble out -> DI.fromUnboxedVector <$> VU.unsafeFreeze out
         SinkRows ->
             concatColumns
                 <$> forM [0 .. nRg - 1] (\r -> MVector.read results (c * nRg + r))
@@ -1045,11 +1044,22 @@ assembleDataFrame opts totalRows metadata plan rawCols =
         widen col
             | not (widenIntegers opts) = col
             | otherwise = case col of
-                DI.UnboxedColumn Nothing (v :: VU.Vector t)
-                    | Just Refl <- testEquality (typeRep @t) (typeRep @Int32) ->
-                        DI.UnboxedColumn Nothing (VU.map (fromIntegral @Int32 @Int) v)
-                    | Just Refl <- testEquality (typeRep @t) (typeRep @Int64) ->
-                        DI.UnboxedColumn Nothing (VU.map (fromIntegral @Int64 @Int) v)
+                DI.Column (DI.LPrimitive DI.PInt32) pa
+                    | DI.arrayValidity pa == DI.AllValid ->
+                        case DI.arrayStorage (DI.materializeWrappers pa) of
+                            DI.PrimitiveStorage (DI.PrimI32 v) ->
+                                DI.fromUnboxedVector (VU.map (fromIntegral @Int32 @Int) v)
+                            DI.EmptyStorage ->
+                                DI.fromUnboxedVector (VU.empty :: VU.Vector Int)
+                            _ -> col
+                DI.Column (DI.LPrimitive DI.PInt64) pa
+                    | DI.arrayValidity pa == DI.AllValid ->
+                        case DI.arrayStorage (DI.materializeWrappers pa) of
+                            DI.PrimitiveStorage (DI.PrimI64 v) ->
+                                DI.fromUnboxedVector (DI.primI64ToIntVec v)
+                            DI.EmptyStorage ->
+                                DI.fromUnboxedVector (VU.empty :: VU.Vector Int)
+                            _ -> col
                 _ -> col
         finalCols =
             zipWith
@@ -1063,7 +1073,6 @@ assembleDataFrame opts totalRows metadata plan rawCols =
                 (Vector.fromListN (length finalCols) finalCols)
                 indices
                 dimensions
-                Map.empty
      in applyReadOptions opts df
 
 -- | Parse the file-level Thrift metadata from the Parquet footer.
@@ -1151,7 +1160,7 @@ getNonNullableColumn totalRows description chunks =
         Just (INT96 _) -> go int96Decoder
         Just (FLOAT _) -> unboxedGo floatDecoder
         Just (DOUBLE _) -> unboxedGo doubleDecoder
-        Just (BYTE_ARRAY _) -> goPackedText
+        Just (BYTE_ARRAY _) -> goPackedBytes
         Just (FIXED_LEN_BYTE_ARRAY _) -> case description.typeLength of
             Nothing -> error "FIXED_LEN_BYTE_ARRAY requires type_length to be set"
             Just tl -> go (fixedLenByteArrayDecoder (fromIntegral tl))
@@ -1165,9 +1174,9 @@ getNonNullableColumn totalRows description chunks =
     go decoder =
         foldNonNullable totalRows (foldColumnPagesM description decoder chunks)
 
-    -- Decode non-nullable UTF-8 BYTE_ARRAY straight into one 'PackedText'.
-    goPackedText :: m Column
-    goPackedText = do
+    -- Decode non-nullable UTF-8 BYTE_ARRAY straight into packed text.
+    goPackedBytes :: m Column
+    goPackedBytes = do
         builder <-
             liftIO $ stToIO (newTextBuilder totalRows (textByteHint totalRows chunks))
         _ <-
@@ -1216,7 +1225,7 @@ getNullableColumn totalRows description chunks =
         Just (INT96 _) -> go int96Decoder
         Just (FLOAT _) -> unboxedGo floatDecoder
         Just (DOUBLE _) -> unboxedGo doubleDecoder
-        Just (BYTE_ARRAY _) -> goPackedTextNullable
+        Just (BYTE_ARRAY _) -> goPackedBytesNullable
         Just (FIXED_LEN_BYTE_ARRAY _) -> case description.typeLength of
             Nothing -> error "FIXED_LEN_BYTE_ARRAY requires type_length to be set"
             Just tl -> go (fixedLenByteArrayDecoder (fromIntegral tl))
@@ -1233,9 +1242,9 @@ getNullableColumn totalRows description chunks =
     go decoder =
         foldNullable maxDef totalRows (foldColumnPagesM description decoder chunks)
 
-    -- Nullable UTF-8 BYTE_ARRAY: decode straight into a 'PackedText'.
-    goPackedTextNullable :: m Column
-    goPackedTextNullable = do
+    -- Nullable UTF-8 BYTE_ARRAY: decode straight into packed text.
+    goPackedBytesNullable :: m Column
+    goPackedBytesNullable = do
         builder <-
             liftIO $ stToIO (newTextBuilder totalRows (textByteHint totalRows chunks))
         _ <-
@@ -1330,7 +1339,7 @@ applyPredicate opts df =
 
 applySafeRead :: ParquetReadOptions -> DataFrame -> DataFrame
 applySafeRead opts df
-    | safeColumns opts = df{columns = Vector.map DI.ensureOptional (columns df)}
+    | safeColumns opts = df{columns = Vector.map DI.ensureNullable (columns df)}
     | otherwise = df
 
 applyReadOptions :: ParquetReadOptions -> DataFrame -> DataFrame

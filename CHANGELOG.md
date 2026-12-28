@@ -1,12 +1,112 @@
 # Revision history for dataframe
 
-## Unreleased
+## 3.12.0.0
+
+### Architecture & breaking changes
+* Two-layer column redesign (`dataframe-core` 2.10): split `Column` into an
+  open Haskell type witness (`LogicalType a` + `Columnable` with cycle-safe
+  `Generic` unboxing for flat records/enums and flattened `LEncoded` codecs)
+  over a closed, `TypeRep`-free 8-constructor `PhysicalArray` (`Primitive`,
+  `PackedBytes`, `Struct`, `DenseUnion`, `SparseUnion`, `Dictionary`,
+  `Broadcast`, `Boxed`, `Empty`), `BitSlice`, and normalized 3-state
+  `ValidityMask` (`AllValid | AllNull | SomeValid`).
+* Null-slot safety: replaced bottom thunks in boxed null slots with a private
+  `NullSlot` sentinel, making `forcePhysical` / `forceColumn` unconditionally
+  safe, and removed legacy `MutableColumn`, `Column.Bitmap`, `Column.Types`,
+  and `Data.PackedText` shadow modules.
+* Pure logical `GroupedDataFrame` (`dataframe-core` 2.10,
+  `dataframe-operations` 2.10): `groupBy` now validates keys in `O(k)`
+  without eagerly materializing row-group partitions, deferring physical
+  execution to `aggregate` and window operators.
+* Removed `derivingExpressions`, `showDerivedExpressions`, and
+  `retainRowWiseExprs` from strict `DataFrame` (use `dataframe-lazy` for query
+  plan provenance).
+
+### Performance & execution engine
+* Unified vectorized `KeyEncoder` (`DenseKeyDomain`, `NormalizedWordKey`,
+  `RowHandleKey`) with L1-morsel column-by-column encoding and `O(G)` direct
+  key decoding (eliminating per-row closures and random key gathers).
+* General AST aggregate decomposition (`decomposeAggExprs`): hoists and
+  deduplicates atomic `Agg` nodes with decoupled physical execution
+  (`runDenseAlgebraic`, `radixDenseMedian`, two-phase radix-partitioned
+  `runWordHashAggregate`, and vectorized 256-group-block `ReduceByGroup`) plus
+  flat `O(G)` post-aggregate residual evaluation.
+* Dedicated radix-partitioned `hashDistinctRows` and `hashSetOpRows` for
+  `distinct`, `union`, `intersect`, and `difference` (no longer routing
+  through `groupBy`).
+* Join L3 working-set gathering and fused dictionary pre-probing in
+  `dataframe-operations` 2.10, cutting 10M-row `db-benchmark` GroupBy wall
+  time by ~30% (-27.8% heap allocated) and Join Run 1 time by ~16.5%.
+
+### Ecosystem updates
+* Updated all satellite packages for `dataframe-core` 2.10 and
+  `dataframe-operations` 2.10: `dataframe-arrow-bridge` 1.4, `dataframe-arrow`
+  1.2, `dataframe-csv` 2.5, `dataframe-csv-th` 1.6, `dataframe-json` 1.4,
+  `dataframe-lazy` 2.8, `dataframe-learn` 2.9, `dataframe-parquet` 1.8,
+  `dataframe-parquet-th` 1.6, `dataframe-parsing` 2.5, `dataframe-sql` 0.2,
+  `dataframe-th` 2.5, and `dataframe-viz` 1.8.
+
+## 3.11.0.0
+
+### Breaking changes & package consolidation
+* Consolidated `dataframe-fastcsv` into `dataframe-csv` 2.4: the
+  SIMD-accelerated (AVX2 / ARM NEON with pure Haskell fallback),
+  chunk-parallel, memory-mapped CSV/TSV reader is now the default
+  `DataFrame.IO.CSV` implementation.
+* Consolidated `dataframe-expr-serializer` into `dataframe-operations` 2.9
+  (`DataFrame.Expr.Serialize` and `DataFrame.IR.ExprJson`).
+* Removed unmaintained/experimental packages (`dataframe-persistent`,
+  `dataframe-fusion`, `dataframe-hasktorch`, `dataframe-huggingface`).
+
+### New features & performance
+* New `dataframe-sql` 0.1.0.0 satellite providing `[sql| ... |]` and
+  `[sqlFrag| ... |]` quasiquoters with a DuckDB backend streaming results via
+  the Arrow C Data Interface (`dataframe-arrow-bridge` 1.3).
+* Streaming CSV aggregations in `dataframe-lazy` 2.7 and faster lazy scans
+  (#252): e-graph `optimizeExpr` in the lazy optimizer, Parquet `rowRange` and
+  `Int32`/`Int64` statistics pushdown, fused `PlanScatterToDouble`
+  aggregations, and `PackedText` materialization.
+* Reduced `merge` time complexity from `O(k * n)` to `O(n)` across `k`
+  batches, added pure parallel dataframe concatenation, and refactored
+  parallelism in `dataframe-core`, `dataframe-operations`, and
+  `dataframe-arrow-bridge`.
+* Support reading line-delimited JSON (JSONL / NDJSON) in `dataframe-json`,
+  and render nested JSON objects and arrays as RFC 8259 JSON instead of
+  Haskell `Show` internals (e.g. `fromList`) in CSV/TSV output and table
+  display.
+* Quote and escape delimiters, quotes, and newlines in `toSeparated` CSV/TSV
+  output.
+* Expanded Arrow type support in `dataframe-arrow-bridge`.
+* Switched `dataframe-parquet` to `pinch-core`, updated `dataframe-operations`
+  and `dataframe-learn` for `hegg` 0.7, and added GHC 9.14.1 support.
+
+## 3.10.0.0
+* Moved `merge` into `dataframe-core` so downstream satellites can combine
+  batches without depending on `dataframe-operations`.
+* Improved floating-point (`Double`) parsing in `dataframe-parsing` 2.3.
+* Improved compile times across the workspace.
+* Improved synthesis ergonomics in `dataframe-learn` 2.7 and updated
+  `fromColumns` to use `=.`.
+* `dataframe-viz` 1.6 bug fixes:
+  * Count each value in its proper bin in `Plot.histogram` (#243).
+  * Load Vega scripts in order so charts draw reliably in notebooks (#244).
+  * Give each `Chart.toHtml` chart its own unique element ID (#245).
+
+## 3.9.0.0
 * `DataFrame.Expression.Optimize`: equality-saturation rewriting of
   expressions (`optimizeExpr`, `optimizeExprWith`, `equivExpr`) built on
   `hegg`, a new dependency of `dataframe-operations`.
+* Reshape operations in `dataframe-operations`: `transpose`, `flatten`,
+  `explode`, and `unnest`.
 * Expressions can hold lambdas over lists (`listMap`, `listFilter`,
   `listFold`, `listCount`) and new bitwise, text and list builtins,
   including `letters`, `charShape` and `removeChars`.
+* `dataframe-viz` 1.5: composable `DisplayOptions` and value formatting for
+  table rendering.
+* `dataframe-th`: polymorphic record support for Template Haskell derivations.
+* `asc` and `desc` helpers for untyped dataframe sorting; column name
+  suggestions when a column is not found in typed dataframes; typed
+  operations re-exported from subpackages for ergonomic imports.
 * `synthesizeRules` takes any `Expr Bool` target, reads nullable columns
   where they have a value, and keeps a clause only if it holds on held-out
   rows; `rcGroupBy` holds out whole groups so rules carry over to unseen
@@ -19,7 +119,8 @@
   supplies address parts, shapes and lengths.
 * The `strings` grammar gains text equality and `charShape`, so it can say
   that one column is derived from another.
-* `dataframe-learn` → 2.6.0.0.
+* `dataframe-learn` → 2.6.0.0; enforce `ColumnKind` invariant across all
+  decision tree splitters.
 * `synthesizeFront` returns the accuracy/size trade-off for a numeric
   target, smallest program first; `srPareto` no longer lists dominated
   expressions.
@@ -35,6 +136,7 @@
   `scFrontMargin` (gain a larger program needs to join a front).
 * `srBestMSE` and `srPareto` report the error of the returned expression,
   not of the search's protected operators.
+* Fixed sorting by `Maybe` columns.
 
 ## 3.8.0.0
 

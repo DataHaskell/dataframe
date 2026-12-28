@@ -1,40 +1,29 @@
 <!-- scripths: 0.5.5.0 -->
 
 <!--
-  This file is the runnable scripths source for dataframe-viz's README.
-  Every ```haskell block executes in order in one shared session against a
-  small in-memory DataFrame. Regenerate the rendered README with:
-
-      scripths docs/base_scripts/base_readme.md -o README.md
-
-  Run it from THIS directory (dataframe-viz/). The `-- cabal: packages:`
-  directive in the first block points at the sibling packages in this monorepo
-  so the notebook builds against the local working tree (not Hackage). Blocks
-  tagged ```text are illustrative (browser-opening or terminal output) and are
-  NOT run.
+  Runnable scripths notebook for dataframe-viz.
+  Regenerate from dataframe-viz/ with:
+      scripths README.md -o README.md
 -->
 
 # dataframe-viz
 
-Plotting for the [`dataframe`](https://hackage.haskell.org/package/dataframe) ecosystem. Two
-backends share one API shape:
+Plotting for [`dataframe`](https://hackage.haskell.org/package/dataframe) with two backends:
 
-- **Terminal** (`DataFrame.Display.Terminal.Plot`) draws straight to the console (built on
-  [`granite`](https://hackage.haskell.org/package/granite)).
-- **Web** emits an interactive **Vega-Lite v5** spec rendered in the browser via `vega-embed` —
-  a composable grammar of graphics (facet, layer, regression, density, colour/size encodings)
-  driven by **expressions**, untyped or typed.
+* Terminal (`DataFrame.Display.Terminal.Plot`), rendered to stdout via [`granite`](https://hackage.haskell.org/package/granite).
+* Web (`DataFrame.Display.Web.*`), emitting Vega-Lite v5 specs rendered in the browser via `vega-embed`.
 
-> **This README is a runnable [scripths](https://github.com/DataHaskell/scripths) notebook.**
-> Every Haskell block runs top-to-bottom in one shared session. Reproduce every output below with
-> `scripths docs/base_scripts/base_readme.md -o README.md` run from `dataframe-viz/`.
+## Install
+
+```cabal
+build-depends: dataframe-viz
+```
+
+The web plotting modules are also re-exported from the `dataframe` umbrella package.
 
 ## Setup
 
-Charts emit a Vega-Lite spec; in the REPL `showInDefaultBrowser` / `showChart` write it to a temp
-file and open it. To keep the output here small we print the spec *without* its inlined data via a
-tiny `grammar` helper, against this in-memory frame. The `packages:` directive builds against the
-local `dataframe-core` / `dataframe-operations` / `dataframe-viz` working trees:
+In the REPL, `showChart` and `showInDefaultBrowser` open the chart in your browser. To keep the output here readable, the examples below print the generated Vega-Lite spec without its inlined data:
 
 ```haskell
 -- cabal: build-depends: text, containers
@@ -68,8 +57,6 @@ income = F.double "income"
 value  = F.double "value"
 region = F.text   "region"
 
--- show a Vega-Lite spec without its (verbose) inlined data.
--- Returns String so scripths prints it raw rather than show-escaped.
 grammar v = case v of
     Object o -> TL.unpack (encodeToLazyText (Object (M.delete "data" o)))
     _        -> TL.unpack (encodeToLazyText v)
@@ -79,8 +66,6 @@ grammar v = case v of
 
 ## Terminal plots
 
-Terminal plots render to stdout, so they're shown here rather than run:
-
 ```text
 import qualified DataFrame.Display.Terminal.Plot as T
 T.scatter (T.mkScatter "income" "value") df
@@ -89,42 +74,17 @@ T.histogram (T.mkHistogram "income") df
 
 ## Web plots
 
-Three tiers, all compiling to the same Vega-Lite spec:
+Three modules target the same Vega-Lite output:
 
 | Module | Keyed by | Use |
-|--------|----------|-----|
-| `DataFrame.Display.Web.Plot` | string column names | quick one-liners; returns an HTML `String` |
-| `DataFrame.Display.Web.Chart` | untyped `Expr` | composable grammar |
-| `DataFrame.Display.Web.Chart.Typed` | typed `TExpr` / `TypedDataFrame` | same grammar, `#column` checked against the schema at compile time |
+|---|---|---|
+| `DataFrame.Display.Web.Plot` | column name strings | quick one-liners returning HTML |
+| `DataFrame.Display.Web.Chart` | untyped `Expr` | composable chart combinators |
+| `DataFrame.Display.Web.Chart.Typed` | typed `TExpr` / `#col` | compile-time schema-checked combinators |
 
-Vocabulary (re-exported from all three):
+Field types (`Quantitative`, `Nominal`, `Ordinal`, `Temporal`) are inferred from the expression's Haskell type and can be overridden with `encAs`.
 
-- **Marks** — `Bar Line Point Area Boxplot Arc Rule Tick`.
-- **Channels** — `X Y Color Size Shape Opacity Theta Column Row Tooltip Order`.
-- **Field types** — `Quantitative Nominal Ordinal Temporal`, inferred from the expression's element type:
-
-| Haskell type | field type |
-|--------------|-----------|
-| `Int`, `Double`, `Float`, `Word`, … | `Quantitative` |
-| `Text`, `String`, `Bool`, `Char` | `Nominal` |
-| `Day`, `UTCTime`, `LocalTime`, … | `Temporal` |
-| `Maybe a` | as `a` |
-
-Override the inferred type with `encAs`. Aggregations (`aggregateOn`): `Count Sum Mean Median Min Max`.
-
-In the REPL or a notebook you render straight to the browser (these aren't run here):
-
-```text
-Plot.scatter (Plot.mkScatter "income" "value") df >>= Plot.showInDefaultBrowser
-Chart.showChart (Chart.chart df |> Chart.mark Chart.Point
-                                |> Chart.enc Chart.X income
-                                |> Chart.enc Chart.Y value)
-```
-
-### Untyped grammar (`Expr`)
-
-Build a chart by piping combinators onto `chart df`. A scatter with a categorical colour encoding —
-`income :: Expr Double` becomes `quantitative`, `region :: Expr Text` becomes `nominal`:
+### Scatter plot with colour
 
 ```haskell
 grammar (Chart.toVegaSpec
@@ -138,22 +98,7 @@ grammar (Chart.toVegaSpec
 > <!-- scripths:mime text/plain -->
 > {"$schema":"https://vega.github.io/schema/vega-lite/v5.json","encoding":{"color":{"field":"region","type":"nominal"},"x":{"field":"income","type":"quantitative"},"y":{"field":"value","type":"quantitative"}},"height":400,"mark":{"tooltip":true,"type":"point"},"width":600}
 
-Map more columns onto `Size` / `Opacity` / `Shape` / `Tooltip`:
-
-```haskell
-grammar (Chart.toVegaSpec
-    (Chart.chart df
-        |> Chart.mark Chart.Point
-        |> Chart.enc Chart.X income
-        |> Chart.enc Chart.Y value
-        |> Chart.enc Chart.Size value
-        |> Chart.enc Chart.Opacity income))
-```
-
-> <!-- scripths:mime text/plain -->
-> {"$schema":"https://vega.github.io/schema/vega-lite/v5.json","encoding":{"opacity":{"field":"income","type":"quantitative"},"size":{"field":"value","type":"quantitative"},"x":{"field":"income","type":"quantitative"},"y":{"field":"value","type":"quantitative"}},"height":400,"mark":{"tooltip":true,"type":"point"},"width":600}
-
-`aggregateOn` applies a Vega-Lite aggregate to a channel. Sum `value` by `region`, coloured by region:
+### Aggregated bar chart
 
 ```haskell
 grammar (Chart.toVegaSpec
@@ -168,7 +113,7 @@ grammar (Chart.toVegaSpec
 > <!-- scripths:mime text/plain -->
 > {"$schema":"https://vega.github.io/schema/vega-lite/v5.json","encoding":{"color":{"field":"region","type":"nominal"},"x":{"field":"region","type":"nominal"},"y":{"aggregate":"sum","field":"value","type":"quantitative"}},"height":400,"mark":{"tooltip":true,"type":"bar"},"width":600}
 
-A histogram is a binned `X` with a counted `Y` — binning and counting are Vega-Lite transforms:
+### Histogram
 
 ```haskell
 grammar (Chart.toVegaSpec
@@ -182,48 +127,7 @@ grammar (Chart.toVegaSpec
 > <!-- scripths:mime text/plain -->
 > {"$schema":"https://vega.github.io/schema/vega-lite/v5.json","encoding":{"x":{"bin":true,"field":"income","type":"quantitative"},"y":{"aggregate":"count","type":"quantitative"}},"height":400,"mark":{"tooltip":true,"type":"bar"},"width":600}
 
-A line:
-
-```haskell
-grammar (Chart.toVegaSpec
-    (Chart.chart df
-        |> Chart.mark Chart.Line
-        |> Chart.enc Chart.X income
-        |> Chart.enc Chart.Y value))
-```
-
-> <!-- scripths:mime text/plain -->
-> {"$schema":"https://vega.github.io/schema/vega-lite/v5.json","encoding":{"x":{"field":"income","type":"quantitative"},"y":{"field":"value","type":"quantitative"}},"height":400,"mark":{"tooltip":true,"type":"line"},"width":600}
-
-`encAs` forces a field type; `logScale` puts a channel on a log scale:
-
-```haskell
-grammar (Chart.toVegaSpec
-    (Chart.chart df
-        |> Chart.mark Chart.Point
-        |> Chart.encAs Chart.X income Chart.Ordinal
-        |> Chart.enc Chart.Y value
-        |> Chart.logScale Chart.Y))
-```
-
-> <!-- scripths:mime text/plain -->
-> {"$schema":"https://vega.github.io/schema/vega-lite/v5.json","encoding":{"x":{"field":"income","type":"ordinal"},"y":{"field":"value","scale":{"type":"log"},"type":"quantitative"}},"height":400,"mark":{"tooltip":true,"type":"point"},"width":600}
-
-The medium is expressions, not just column names. A non-column expression is evaluated and inlined
-under the channel's name (here `y`):
-
-```haskell
-grammar (Chart.toVegaSpec
-    (Chart.chart df
-        |> Chart.mark Chart.Point
-        |> Chart.enc Chart.X income
-        |> Chart.enc Chart.Y (value + income)))
-```
-
-> <!-- scripths:mime text/plain -->
-> {"$schema":"https://vega.github.io/schema/vega-lite/v5.json","encoding":{"x":{"field":"income","type":"quantitative"},"y":{"field":"y","type":"quantitative"}},"height":400,"mark":{"tooltip":true,"type":"point"},"width":600}
-
-`regression` overlays a least-squares line (a second layer) and `facet` splits into small multiples:
+### Facets and regression overlay
 
 ```haskell
 grammar (Chart.toVegaSpec
@@ -238,36 +142,11 @@ grammar (Chart.toVegaSpec
 > <!-- scripths:mime text/plain -->
 > {"$schema":"https://vega.github.io/schema/vega-lite/v5.json","height":400,"layer":[{"encoding":{"column":{"field":"region","type":"nominal"},"x":{"field":"income","type":"quantitative"},"y":{"field":"value","type":"quantitative"}},"mark":{"tooltip":true,"type":"point"}},{"encoding":{"x":{"field":"income","type":"quantitative"},"y":{"field":"value","type":"quantitative"}},"mark":{"tooltip":true,"type":"line"},"transform":[{"on":"income","regression":"value"}]}],"width":600}
 
-`density` draws a kernel-density estimate as an area:
+Other combinators include `layer`, `density`, `logScale`, `title`, and `size`. Expressions like `value + income` can be passed directly to `enc` and are evaluated and inlined automatically.
 
-```haskell
-grammar (Chart.toVegaSpec
-    (Chart.density income (Chart.chart df |> Chart.mark Chart.Area)))
-```
+### Typed charts
 
-> <!-- scripths:mime text/plain -->
-> {"$schema":"https://vega.github.io/schema/vega-lite/v5.json","encoding":{"x":{"field":"value","type":"quantitative"},"y":{"field":"density","type":"quantitative"}},"height":400,"mark":{"tooltip":true,"type":"area"},"transform":[{"density":"income"}],"width":600}
-
-`layer` overlays charts that share data:
-
-```haskell
-grammar (Chart.toVegaSpec
-    (Chart.layer
-        [ Chart.chart df |> Chart.mark Chart.Point |> Chart.enc Chart.X income |> Chart.enc Chart.Y value
-        , Chart.chart df |> Chart.mark Chart.Line  |> Chart.enc Chart.X income |> Chart.enc Chart.Y value
-        ]))
-```
-
-> <!-- scripths:mime text/plain -->
-> {"$schema":"https://vega.github.io/schema/vega-lite/v5.json","height":400,"layer":[{"encoding":{"x":{"field":"income","type":"quantitative"},"y":{"field":"value","type":"quantitative"}},"mark":{"tooltip":true,"type":"point"}},{"encoding":{"x":{"field":"income","type":"quantitative"},"y":{"field":"value","type":"quantitative"}},"mark":{"tooltip":true,"type":"line"}}],"width":600}
-
-`title` and `size` set the chart title and pixel dimensions.
-
-### Typed grammar (`TExpr`)
-
-`DataFrame.Display.Web.Chart.Typed` mirrors every combinator above, over a `TypedDataFrame`, so
-`#region` / `#value` are checked against the schema at compile time. `box` draws a
-box-and-whisker (quartiles, 1.5×IQR whiskers, outliers):
+`DataFrame.Display.Web.Chart.Typed` mirrors the combinators above over `TypedDataFrame`, checking `#column` labels against the schema at compile time:
 
 ```haskell
 type Cols = '[ '("income", Double), '("value", Double), '("region", Text)]
@@ -284,47 +163,18 @@ case freeze @Cols df of
 > <!-- scripths:mime text/plain -->
 > {"$schema":"https://vega.github.io/schema/vega-lite/v5.json","encoding":{"x":{"field":"region","type":"nominal"},"y":{"field":"value","type":"quantitative"}},"height":400,"mark":{"tooltip":true,"type":"boxplot"},"width":600}
 
-A typed one-liner mirrors the string tier, but the labels must exist in the schema (not run here):
+### Quick one-liners (`DataFrame.Display.Web.Plot`)
 
 ```text
-TPlot.scatter #income #value tdf
+Plot.bar       (Plot.mkBar "region")             df >>= Plot.showInDefaultBrowser
+Plot.histogram (Plot.mkHistogram "income")       df >>= Plot.showInDefaultBrowser
+Plot.scatter   (Plot.mkScatter "income" "value") df >>= Plot.showInDefaultBrowser
+Plot.line      (Plot.mkLine "income" ["value"])  df >>= Plot.showInDefaultBrowser
 ```
 
 ### Rendering
 
-Every tier produces the same outputs:
-
-- `toVegaSpec :: Chart -> Value` — the Vega-Lite spec as a JSON `Value` (`DataFrame.JSON.Value`). Escape hatch for advanced
-  use (encode via `encode` / `encodeToLazyText` to pass to external Vega-Lite renderers).
-- `toHtml :: Chart -> String` — a self-contained HTML snippet (CDN `vega-embed`, data inlined, so it
-  renders from a `file://` URL).
-- `showChart :: Chart -> IO ()` — write the HTML to a temp file and open the browser.
-- `showInDefaultBrowser :: String -> IO ()` — open an HTML `String` (the string tier returns these).
-
-Frames over ~5,000 rows print a stderr warning, since the data is inlined into the spec.
-
-### String tier (one-shots)
-
-`DataFrame.Display.Web.Plot` is the quick path; each call returns an HTML `String` (not run here):
-
-```text
-Plot.bar       (Plot.mkBar "region")              df   -- count rows per region
-Plot.histogram (Plot.mkHistogram "income")        df
-Plot.scatter   (Plot.mkScatter "income" "value")  df
-Plot.line      (Plot.mkLine "income" ["value"])   df
-Plot.pie       (Plot.mkPie "region")              df
-Plot.box       (Plot.mkBox ["income", "value"])   df
-```
-
-Override defaults with record syntax on the spec: `Bar` has `y`, `agg`, `topN`, `title`, `size`;
-`Histogram` has `bins`; `Scatter` has `color`; `Pie` has `names`, `agg`, `topN`; `Box` / `Line` take
-a list of columns. E.g. `bar (mkBar "region") { y = Just "value", agg = Sum, topN = Just 5 } df`.
-
-## Install
-
-```
-build-depends: dataframe-viz
-```
-
-The plotting modules are also re-exported from the umbrella `dataframe` package
-(`DataFrame.Display.Web.Plot`, `DataFrame.Display.Web.Chart`, `DataFrame.Display.Web.Chart.Typed`).
+* `toVegaSpec :: Chart -> Value`: raw Vega-Lite JSON (`DataFrame.JSON.Value`).
+* `toHtml :: Chart -> String`: self-contained HTML with inlined data.
+* `showChart :: Chart -> IO ()`: write HTML to a temp file and open the browser.
+* `showInDefaultBrowser :: String -> IO ()`: open an HTML `String` from `DataFrame.Display.Web.Plot`.

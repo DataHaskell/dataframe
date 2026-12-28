@@ -14,7 +14,9 @@ import qualified IO.CsvGolden
 import qualified IO.JSON
 import qualified IR.ExprJsonRoundtrip
 import qualified Internal.ColumnBuilder
+import qualified Internal.ColumnV2
 import qualified Internal.DictEncode
+import qualified Internal.GroupingV2
 import qualified Internal.Markdown
 import qualified Internal.PackedText
 import qualified Internal.Parsing
@@ -56,7 +58,6 @@ import qualified Operations.Optimize
 import qualified Operations.ParallelGroupBy
 import qualified Operations.ParallelJoin
 import qualified Operations.Primitives
-import qualified Operations.Provenance
 import qualified Operations.ReadCsv
 import qualified Operations.Record
 import qualified Operations.Reshape
@@ -89,7 +90,9 @@ tests :: Test
 tests =
     TestList $
         Internal.ColumnBuilder.tests
+            ++ Internal.ColumnV2.tests
             ++ Internal.DictEncode.tests
+            ++ Internal.GroupingV2.tests
             ++ Internal.Markdown.tests
             ++ Internal.PackedText.tests
             ++ Internal.Parsing.tests
@@ -125,7 +128,6 @@ tests =
             ++ Operations.Merge.tests
             ++ Operations.Nullable.tests
             ++ Operations.NullableHashing.tests
-            ++ Operations.Provenance.tests
             ++ Operations.ReadCsv.tests
             ++ Operations.Record.tests
             ++ Operations.Reshape.tests
@@ -185,7 +187,10 @@ main = do
             cbRes <-
                 mapM
                     (quickCheckWithResult stdArgs)
-                    Internal.ColumnBuilder.props
+                    ( Internal.ColumnBuilder.props
+                        ++ Internal.ColumnV2.props
+                        ++ Internal.GroupingV2.props
+                    )
             propsRes <- mapM (quickCheckWithResult stdArgs) Properties.tests
             catRes <- mapM (quickCheckWithResult stdArgs) Properties.Categorical.tests
             plotRes <- mapM (quickCheckWithResult stdArgs) Plotting.props

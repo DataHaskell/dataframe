@@ -14,11 +14,10 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO.Utf8 as TIO
 import qualified Data.Vector as V
 
-import Data.Type.Equality (testEquality, (:~:) (Refl))
 import DataFrame.IO.CSV (CsvParseError (..), defaultReadOptions)
 import qualified DataFrame.IO.CSV as D
 import qualified DataFrame.IO.CSV.Internal as DInternal
-import DataFrame.Internal.Column (Column (..), materializePacked)
+import DataFrame.Internal.Column (toVector)
 import DataFrame.Internal.DataFrame (
     DataFrame (..),
     columnIndices,
@@ -29,7 +28,6 @@ import DataFrame.Internal.DataFrame (
 import System.Directory (removeFile)
 import Test.QuickCheck
 import Test.QuickCheck.Monadic (PropertyM, assert, monadicIO, run)
-import Type.Reflection (typeRep)
 
 -- | A generator for a single CSV cell.
 newtype Cell = Cell {unCell :: T.Text}
@@ -89,14 +87,9 @@ columnAsText :: T.Text -> DataFrame -> Maybe [T.Text]
 columnAsText name df = do
     idx <- M.lookup name (columnIndices df)
     col <- columns df V.!? idx
-    case materializePacked col of
-        BoxedColumn _ (vec :: V.Vector a) ->
-            case testEquality (typeRep @a) (typeRep @T.Text) of
-                Just Refl -> Just (V.toList vec)
-                Nothing -> Nothing
-        UnboxedColumn{} -> Nothing
-        PackedText{} -> Nothing
-        MergedColumn{} -> Nothing
+    case toVector @T.Text @V.Vector col of
+        Right vec -> Just (V.toList vec)
+        Left _ -> Nothing
 
 -- | Run a property in @IO@ against a generated CSV text.
 withCsvFile :: String -> T.Text -> (FilePath -> IO a) -> IO a

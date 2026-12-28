@@ -1,6 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DisambiguateRecordFields #-}
-{-# LANGUAGE ExplicitNamespaces #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE GADTs #-}
@@ -10,6 +9,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE UndecidableInstances #-}
 {-# LANGUAGE NoFieldSelectors #-}
 
@@ -18,6 +18,8 @@ module DataFrame.Internal.Expression (
     module DataFrame.Internal.Expression.OpId,
 ) where
 
+import Data.Int (Int32, Int64)
+import Data.Kind (Type)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe)
 import Data.Semigroup (Max (..))
@@ -58,6 +60,27 @@ unaryName = opRefName unOpName . unaryId
 -- | Display name of a binary operator.
 binaryName :: (BinaryOp op) => op a b c -> T.Text
 binaryName = opRefName binOpName . binaryId
+
+-- | Numeric type promotion: resolves the common type for mixed arithmetic.
+type family Promote (a :: Type) (b :: Type) :: Type where
+    Promote a a = a
+    Promote Double _ = Double
+    Promote _ Double = Double
+    Promote Float _ = Float
+    Promote _ Float = Float
+    Promote Int64 _ = Int64
+    Promote _ Int64 = Int64
+    Promote Int32 _ = Int32
+    Promote _ Int32 = Int32
+    Promote a _ = a
+
+-- | Like 'Promote' but integral by integral gives Double, for './'.
+type family PromoteDiv (a :: Type) (b :: Type) :: Type where
+    PromoteDiv Double _ = Double
+    PromoteDiv _ Double = Double
+    PromoteDiv Float _ = Float
+    PromoteDiv _ Float = Float
+    PromoteDiv _ _ = Double
 
 data UnUDF a b = MkUnaryOp
     { unaryFn :: a -> b

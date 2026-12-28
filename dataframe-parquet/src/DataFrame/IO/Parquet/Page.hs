@@ -91,12 +91,6 @@ import DataFrame.Internal.Column.Builder (
     mergeTextChunks,
     newTextBuilder,
  )
-import DataFrame.Internal.Data.PackedText (
-    PackedSel (..),
-    PackedTextData (..),
-    mkOffsets,
-    mkPackedContiguous,
- )
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
 import GHC.Float (castWord32ToFloat, castWord64ToDouble)
 import Pinch (decodeWithLeftovers)
@@ -485,17 +479,26 @@ decodeByteArrayChunk rgRows description chunk = do
             (Just (DText starts lens dictBytes), Just selVec) -> do
                 (dArr, dOffs) <- freezeDictBase starts lens dictBytes
                 fSel <- VU.unsafeFreeze (VUM.unsafeSlice 0 rowOff selVec)
-                pure
-                    ( DI.PackedText
-                        Nothing
-                        (PackedTextData dArr (mkOffsets dOffs) (Just (Sel32 fSel)) True)
-                    )
+                let !dictLen = VU.length dOffs - 1
+                    !dictVals =
+                        DI.mkPhysicalArray
+                            dictLen
+                            DI.AllValid
+                            (DI.PackedBytesStorage (DI.mkPackedBytes dArr dOffs))
+                    !pa =
+                        DI.mkDictionaryArray
+                            DI.AllValid
+                            (DI.Indices32 fSel)
+                            (DI.DictionaryProperties True False)
+                            dictVals
+                pure (DI.Column DI.LText pa)
             _ -> do
                 let !emptyArr = runST (TA.new 1 >>= TA.unsafeFreeze)
                 pure
-                    ( DI.PackedText
-                        Nothing
-                        (mkPackedContiguous emptyArr (VU.replicate (rowOff + 1) 0))
+                    ( DI.mkTextColumn
+                        rowOff
+                        DI.AllValid
+                        (DI.mkPackedBytes emptyArr (VU.replicate (rowOff + 1) 0))
                     )
         | otherwise = case parsePageHeader bs of
             Left e -> error ("decodeByteArrayChunk: failed to parse page header: " ++ e)
@@ -950,9 +953,9 @@ decodeChunkAtSortedRows _rgRows localRows description chunk
             UnboxedPageDecoder a ->
             IO DI.Column
         decodeUnb dec
-            | n <= 0 = pure (DI.UnboxedColumn Nothing (VU.empty :: VU.Vector a))
+            | n <= 0 = pure (DI.fromUnboxedVector (VU.empty :: VU.Vector a))
             | maxDef == 0 || VU.null defLvls =
-                pure (DI.UnboxedColumn Nothing (dec mDict enc n valBytes))
+                pure (DI.fromUnboxedVector (dec mDict enc n valBytes))
             | otherwise =
                 foldNullableUnboxed
                     maxDef
@@ -965,9 +968,9 @@ decodeChunkAtSortedRows _rgRows localRows description chunk
             PageDecoder a ->
             IO DI.Column
         decodeBox dec
-            | n <= 0 = pure (DI.BoxedColumn Nothing (VB.empty :: VB.Vector a))
+            | n <= 0 = pure (DI.fromVector (VB.empty :: VB.Vector a))
             | maxDef == 0 || VU.null defLvls =
-                pure (DI.BoxedColumn Nothing (dec mDict enc n valBytes))
+                pure (DI.fromVector (dec mDict enc n valBytes))
             | otherwise =
                 foldNullable
                     maxDef

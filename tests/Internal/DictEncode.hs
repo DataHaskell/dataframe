@@ -16,7 +16,6 @@ import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word8)
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.Column.Encode (dictEncodeColumn, dictEncodeColumnUpTo)
-import DataFrame.Internal.Data.PackedText (mkPackedContiguous)
 import Test.HUnit
 
 sampleRows :: [T.Text]
@@ -45,7 +44,10 @@ packedFromTexts ts =
         flat = concat bytess
         offs = scanl (+) 0 (map length bytess)
         arr = arrayFromBytes flat
-     in DI.PackedText Nothing (mkPackedContiguous arr (VU.fromList offs))
+     in DI.mkTextColumn
+            (length ts)
+            DI.AllValid
+            (DI.mkPackedBytes arr (VU.fromList offs))
 
 boxedFromTexts :: [T.Text] -> DI.Column
 boxedFromTexts = DI.fromList

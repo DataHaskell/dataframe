@@ -9,7 +9,7 @@ module DataFrame.Sql.Internal.Interpolate (
     splitInterpolations,
 ) where
 
-import Data.Char (isAlphaNum)
+import Data.Char (isAlphaNum, isAsciiLower, isAsciiUpper)
 import qualified Data.List as L
 
 data Pos = Pos
@@ -38,37 +38,66 @@ takeSplice start = takeBalanced start 0 Nothing start ""
 
 -- | Split raw SQL quasiquote text into literal and @#{expr}@ segments.
 splitInterpolations :: Pos -> String -> Either String [Segment]
-splitInterpolations start = go start start ""
+splitInterpolations start = go Nothing start start ""
   where
     flush litPos acc = [LitSeg litPos (reverse acc) | not (null acc)]
 
-    go litPos _ acc [] = Right (flush litPos acc)
-    go litPos p acc ('\\' : '#' : '{' : rest) =
+    isSqlIdentChar :: Maybe Char -> Bool
+    isSqlIdentChar (Just c) = isAlphaNum c || c == '_' || c == '$'
+    isSqlIdentChar Nothing = False
+
+    go _ litPos _ acc [] = Right (flush litPos acc)
+    go _ litPos p acc ('\\' : '#' : '{' : rest) =
         let p' = advanceStr p "\\#{"
-         in go litPos p' ('{' : '#' : acc) rest
-    go litPos p acc ('-' : '-' : rest) =
+         in go (Just '{') litPos p' ('{' : '#' : acc) rest
+    go _ litPos p acc ('-' : '-' : rest) =
         let (cmt, rest') = break (== '\n') rest
             chunk = "--" ++ cmt
             p' = advanceStr p chunk
-         in go litPos p' (reverse chunk ++ acc) rest'
-    go litPos p acc ('/' : '*' : rest) =
+         in go Nothing litPos p' (reverse chunk ++ acc) rest'
+    go _ litPos p acc ('/' : '*' : rest) =
         let p0 = advanceStr p "/*"
             (cmt, p', rest') = takeSqlBlockComment (1 :: Int) p0 "/*" rest
-         in go litPos p' (reverse cmt ++ acc) rest'
-    go litPos p acc ('\'' : rest) =
+         in go Nothing litPos p' (reverse cmt ++ acc) rest'
+    go prev litPos p acc (e : '\'' : rest)
+        | (e == 'E' || e == 'e') && not (isSqlIdentChar prev) =
+            let (lit, p', rest') =
+                    takeSqlEscapedQuoted (advanceStr p [e, '\'']) ['\'', e] rest
+             in go (Just '\'') litPos p' (reverse lit ++ acc) rest'
+    go _ litPos p acc ('\'' : rest) =
         let (lit, p', rest') = takeSqlQuoted '\'' (advancePos p '\'') "'" rest
-         in go litPos p' (reverse lit ++ acc) rest'
-    go litPos p acc ('"' : rest) =
+         in go (Just '\'') litPos p' (reverse lit ++ acc) rest'
+    go _ litPos p acc ('"' : rest) =
         let (lit, p', rest') = takeSqlQuoted '"' (advancePos p '"') "\"" rest
-         in go litPos p' (reverse lit ++ acc) rest'
-    go litPos p acc ('#' : '{' : rest) =
+         in go (Just '"') litPos p' (reverse lit ++ acc) rest'
+    go _ litPos p acc ('`' : rest) =
+        let (lit, p', rest') = takeSqlQuoted '`' (advancePos p '`') "`" rest
+         in go (Just '`') litPos p' (reverse lit ++ acc) rest'
+    go prev litPos p acc ('$' : rest)
+        | not (isSqlIdentChar prev)
+        , Just (delim, afterOpen) <- matchDollarTag rest =
+            let p0 = advanceStr p delim
+                (lit, p', rest') = takeDollarQuoted delim p0 (reverse delim) afterOpen
+             in go (Just '$') litPos p' (reverse lit ++ acc) rest'
+    go _ litPos p acc ('#' : '{' : rest) =
         case takeBalanced p 0 Nothing (advanceStr p "#{") "" rest of
             Left err -> Left err
             Right (expr, pAfter, rest') ->
                 let segs = flush litPos acc ++ [SpliceSeg p expr]
-                 in (segs ++) <$> go pAfter pAfter "" rest'
-    go litPos p acc (c : rest) =
-        go litPos (advancePos p c) (c : acc) rest
+                 in (segs ++) <$> go Nothing pAfter pAfter "" rest'
+    go _ litPos p acc (c : rest) =
+        go (Just c) litPos (advancePos p c) (c : acc) rest
+
+takeSqlEscapedQuoted :: Pos -> String -> String -> (String, Pos, String)
+takeSqlEscapedQuoted p acc [] = (reverse acc, p, [])
+takeSqlEscapedQuoted p acc ('\\' : c : rest) =
+    takeSqlEscapedQuoted (advanceStr p ['\\', c]) (c : '\\' : acc) rest
+takeSqlEscapedQuoted p acc ('\'' : '\'' : rest) =
+    takeSqlEscapedQuoted (advanceStr p "''") ('\'' : '\'' : acc) rest
+takeSqlEscapedQuoted p acc ('\'' : rest) =
+    (reverse ('\'' : acc), advancePos p '\'', rest)
+takeSqlEscapedQuoted p acc (c : rest) =
+    takeSqlEscapedQuoted (advancePos p c) (c : acc) rest
 
 takeSqlQuoted :: Char -> Pos -> String -> String -> (String, Pos, String)
 takeSqlQuoted _ p acc [] = (reverse acc, p, [])
@@ -78,6 +107,28 @@ takeSqlQuoted q p acc (c1 : c2 : rest)
 takeSqlQuoted q p acc (c : rest)
     | c == q = (reverse (c : acc), advancePos p c, rest)
     | otherwise = takeSqlQuoted q (advancePos p c) (c : acc) rest
+
+matchDollarTag :: String -> Maybe (String, String)
+matchDollarTag ('$' : rest) = Just ("$$", rest)
+matchDollarTag (c : rest)
+    | isDollarTagStart c =
+        let (tagRest, afterTag) = span isDollarTagChar rest
+         in case afterTag of
+                ('$' : afterClose) -> Just ('$' : c : tagRest ++ "$", afterClose)
+                _ -> Nothing
+  where
+    isDollarTagStart ch = isAsciiLower ch || isAsciiUpper ch || ch == '_'
+    isDollarTagChar ch = isAlphaNum ch || ch == '_'
+matchDollarTag _ = Nothing
+
+takeDollarQuoted :: String -> Pos -> String -> String -> (String, Pos, String)
+takeDollarQuoted _ p acc [] = (reverse acc, p, [])
+takeDollarQuoted delim p acc s
+    | delim `L.isPrefixOf` s =
+        let rest' = drop (length delim) s
+         in (reverse (reverse delim ++ acc), advanceStr p delim, rest')
+takeDollarQuoted delim p acc (c : rest) =
+    takeDollarQuoted delim (advancePos p c) (c : acc) rest
 
 takeSqlBlockComment :: Int -> Pos -> String -> String -> (String, Pos, String)
 takeSqlBlockComment 0 p acc rest = (reverse acc, p, rest)

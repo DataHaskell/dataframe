@@ -25,6 +25,7 @@ module DataFrame.Internal.Interpreter (
     interpret,
     interpretSafe,
     interpretAggregation,
+    interpretAggregationLayout,
     AggregationResult (..),
 ) where
 
@@ -32,9 +33,10 @@ import Control.Monad.ST (runST)
 import Data.Bifunctor (first)
 import Data.Dynamic (Dynamic, toDyn)
 import qualified Data.Map as M
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Set as S
 import qualified Data.Text as T
+import Data.Text.Internal (Text (..))
 import Data.Type.Equality (TestEquality (testEquality), type (:~:) (Refl))
 import qualified Data.Vector as V
 import qualified Data.Vector.Generic as VG
@@ -46,11 +48,49 @@ import DataFrame.Internal.Aggregation.Kernel.Distinct (
     countDistinctGroups,
  )
 import DataFrame.Internal.Column
-import DataFrame.Internal.Data.PackedText (packedIndexText, packedLength)
+import DataFrame.Internal.Column.Bits (
+    BitSlice (..),
+    ValidityMask (..),
+    testBitSlice,
+    validityIsValidAt,
+ )
+import DataFrame.Internal.Column.Logical (
+    LogicalType (..),
+    PrimitiveTag (..),
+    isFloatingLogical,
+    isIntegralLogical,
+    isNumericLogical,
+    logicalType,
+    logicalTypeRep,
+ )
+import DataFrame.Internal.Column.Physical (
+    DictionaryProperties (..),
+    PackedBytes (..),
+    PackedTextView (..),
+    PhysicalArray (..),
+    PhysicalStorage (..),
+    PrimitiveBuffer (..),
+    byteOffsetsCount,
+    indexVecAt,
+    materializeWrappers,
+    mkDictionaryArray,
+    packedBytesSlice,
+    packedTextViewLength,
+    primI64ToIntVec,
+ )
 import DataFrame.Internal.Data.PackedText.Regex (packedRegexReplace, regexValid)
+import DataFrame.Internal.Data.PackedText.Utf8 (
+    isValidUtf8Slice,
+    lenientDecodeSlice,
+ )
 import DataFrame.Internal.DataFrame
 import DataFrame.Internal.Expression
 import qualified DataFrame.Internal.Grouping as G
+import DataFrame.Internal.Grouping.Partition (
+    GroupLayout (..),
+    GroupedDataFrame (..),
+    sizesFromOffsets,
+ )
 import DataFrame.Internal.Interpreter.Closure
 import qualified DataFrame.Internal.Interpreter.Kernels as K
 import Type.Reflection (
@@ -62,6 +102,7 @@ import Type.Reflection (
 import Data.Int (Int16, Int32, Int64, Int8)
 import Data.Word (Word64)
 import GHC.Float (castDoubleToWord64)
+import Unsafe.Coerce (unsafeCoerce)
 
 -- Specializations for the primary hot types (Double and Int).
 {-# SPECIALIZE foldLinearGroups ::
@@ -145,7 +186,7 @@ instance (Show a) => Show (Value a) where
 -- | The interpretation context.
 data Ctx
     = FlatCtx DataFrame
-    | GroupCtx GroupedDataFrame
+    | GroupCtx DataFrame GroupLayout
 
 -- | Force a 'Value' into a flat 'Column' of the given length.
 materialize :: forall a. (Columnable a) => Int -> Value a -> Column
@@ -156,9 +197,11 @@ materialize _ (Group _) =
 
 -- | Replicate a scalar to a column of length @n@ in the cheapest form.
 broadcastScalar :: forall a. (Columnable a) => Int -> a -> Column
-broadcastScalar n v = case sUnbox @a of
-    STrue -> fromUnboxedVector (VU.replicate n v)
-    SFalse -> fromVector (V.replicate n v)
+broadcastScalar n v
+    | n <= 1 = fromVector @a (V.replicate n v)
+    | otherwise =
+        case fromVector @a (V.singleton v) of
+            Column _ pa1 -> mkBroadcastColumn @a n pa1
 
 -- | Apply a pure function to a 'Value'.
 liftValue ::
@@ -242,22 +285,97 @@ chooseRows cc lc rc = do
 
 -- | A condition with nulls is an error.
 conditionVector :: Column -> Either DataFrameException (VU.Vector Bool)
-conditionVector (UnboxedColumn bm (v :: VU.Vector x))
-    | Just Refl <- testEquality (typeRep @x) (typeRep @Bool)
-    , maybe True (not . bitmapHasNulls (VU.length v)) bm =
-        Right v
-conditionVector c = toVector @Bool @VU.Vector c
+conditionVector col = case viewBitColumn col of
+    Just (AllValid, bs) -> Right (VU.generate (bitLength bs) (testBitSlice bs))
+    _ -> toVector @Bool @VU.Vector col
+
+-- | Extract a null-free unboxed vector from a primitive column (including
+asCleanUnboxed :: forall a. (Columnable a) => Column -> Maybe (VU.Vector a)
+asCleanUnboxed (Column lt pa@(PhysicalArray _ AllValid _)) = case lt of
+    LPrimitive tag -> matchTag tag (arrayStorage (materializeWrappers pa))
+    LNullable (LPrimitive tag) -> matchTag tag (arrayStorage (materializeWrappers pa))
+    _ -> Nothing
+  where
+    matchTag :: forall x. PrimitiveTag x -> PhysicalStorage -> Maybe (VU.Vector a)
+    matchTag tag (PrimitiveStorage b)
+        | Just Refl <- testEquality (logicalTypeRep (LPrimitive tag)) (typeRep @a) = case (tag, b) of
+            (PInt, PrimI64 v) -> Just (primI64ToIntVec v)
+            (PInt64, PrimI64 v) -> Just v
+            (PInt32, PrimI32 v) -> Just v
+            (PInt16, PrimI16 v) -> Just v
+            (PInt8, PrimI8 v) -> Just v
+            (PWord, PrimU64 v) -> Just (VU.map fromIntegral v)
+            (PWord64, PrimU64 v) -> Just v
+            (PWord32, PrimU32 v) -> Just v
+            (PWord16, PrimU16 v) -> Just v
+            (PWord8, PrimU8 v) -> Just v
+            (PDouble, PrimF64 v) -> Just v
+            (PFloat, PrimF32 v) -> Just v
+            (PBool, PrimBit bs) -> Just (VU.generate (bitLength bs) (testBitSlice bs))
+            _ -> Nothing
+        | otherwise = Nothing
+    matchTag _ _ = Nothing
+asCleanUnboxed _ = Nothing
+
+asCleanPackedText :: Column -> Maybe PackedTextView
+asCleanPackedText (Column lt (PhysicalArray _ AllValid st))
+    | isTextLike lt = case st of
+        PackedBytesStorage pb ->
+            Just (PackedTextView pb Nothing False)
+        DictionaryStorage ixs props vals
+            | PackedBytesStorage pb <- arrayStorage vals ->
+                Just (PackedTextView pb (Just ixs) (dictionaryIsUnique props))
+        _ -> Nothing
+  where
+    isTextLike LText = True
+    isTextLike (LNullable LText) = True
+    isTextLike _ = False
+asCleanPackedText _ = Nothing
+
+packedTextDataToColumn :: PackedTextView -> Column
+packedTextDataToColumn p@(PackedTextView pb Nothing _) =
+    mkTextColumn (packedTextViewLength p) AllValid pb
+packedTextDataToColumn (PackedTextView pb (Just ixs) isUniq) =
+    let !dictN = max 0 (byteOffsetsCount (packedOffsets pb) - 1)
+        !valsArr = mkPhysicalArray dictN AllValid (PackedBytesStorage pb)
+     in Column
+            LText
+            (mkDictionaryArray AllValid ixs (DictionaryProperties isUniq False) valsArr)
+
+packedTextViewIndex :: PackedTextView -> Int -> T.Text
+packedTextViewIndex (PackedTextView pb mIxs _) i =
+    let !r = maybe i (`indexVecAt` i) mIxs
+        (arr, o, l) = packedBytesSlice pb r
+     in if l == 0
+            then T.empty
+            else
+                if isValidUtf8Slice arr o l then Text arr o l else lenientDecodeSlice arr o l
+{-# INLINE packedTextViewIndex #-}
+
+withPrimUnbox :: PrimitiveTag a -> ((VU.Unbox a) => r) -> r
+withPrimUnbox PInt k = k
+withPrimUnbox PInt8 k = k
+withPrimUnbox PInt16 k = k
+withPrimUnbox PInt32 k = k
+withPrimUnbox PInt64 k = k
+withPrimUnbox PWord k = k
+withPrimUnbox PWord8 k = k
+withPrimUnbox PWord16 k = k
+withPrimUnbox PWord32 k = k
+withPrimUnbox PWord64 k = k
+withPrimUnbox PFloat k = k
+withPrimUnbox PDouble k = k
+withPrimUnbox PBool k = k
 
 -- | A value as a kernel operand: a literal or a null-free unboxed column.
 operand :: forall a. (Columnable a) => Value a -> Maybe (K.Operand a)
 operand (Scalar s) = Just (K.Literal s)
-operand (Flat (UnboxedColumn Nothing (v :: VU.Vector x)))
-    | Just Refl <- testEquality (typeRep @x) (typeRep @a) = Just (K.Column v)
+operand (Flat col) = K.Column <$> asCleanUnboxed @a col
 operand _ = Nothing
 
 fromOperand :: (Columnable a, VU.Unbox a) => K.Operand a -> Value a
 fromOperand (K.Literal x) = Scalar x
-fromOperand (K.Column v) = Flat (UnboxedColumn Nothing v)
+fromOperand (K.Column v) = Flat (fromUnboxedVector v)
 
 -- | A column loop for a built-in binary operator, if it can run.
 builtinBinary ::
@@ -306,9 +424,11 @@ builtinBinary name = do
         Refl <- testEquality (typeRep @a) (typeRep @c)
         op <- K.arithOpOf name
         run <- K.arithOperands @c
-        case sUnbox @c of
-            STrue -> Just (\l r -> fromOperand <$> (run op <$> operand l <*> operand r))
-            SFalse -> Nothing
+        case logicalType @c of
+            LPrimitive p ->
+                withPrimUnbox p $
+                    Just (\l r -> fromOperand <$> (run op <$> operand l <*> operand r))
+            _ -> Nothing
     textEquality :: (c ~ b) => Maybe (Value c -> Value c -> Maybe (Value a))
     textEquality = do
         Refl <- testEquality (typeRep @c) (typeRep @T.Text)
@@ -321,21 +441,22 @@ builtinBinary name = do
 
 -- | Column on the left, needle on the right; not used if needle has U+FFFD.
 packedContains :: Value T.Text -> Value T.Text -> Maybe (Value Bool)
-packedContains (Flat (PackedText Nothing p)) (Scalar t)
-    | not (T.any (== '\xFFFD') t) =
-        Just (Flat (UnboxedColumn Nothing (K.packedContainsLit p t)))
+packedContains (Flat col) (Scalar t)
+    | Just p <- asCleanPackedText col
+    , not (T.any (== '\xFFFD') t) =
+        Just (Flat (fromUnboxedVector (K.packedContainsLit p t)))
 packedContains _ _ = Nothing
 
 -- | Not used when the literal contains U+FFFD (see 'K.packedEqLit').
 packedEquals :: Bool -> Value T.Text -> Value T.Text -> Maybe (Value Bool)
 packedEquals wantEq l r = do
     (p, t) <- case (l, r) of
-        (Flat (PackedText Nothing p), Scalar t) -> Just (p, t)
-        (Scalar t, Flat (PackedText Nothing p)) -> Just (p, t)
+        (Flat col, Scalar t) | Just p <- asCleanPackedText col -> Just (p, t)
+        (Scalar t, Flat col) | Just p <- asCleanPackedText col -> Just (p, t)
         _ -> Nothing
     if T.any (== '\xFFFD') t
         then Nothing
-        else Just (Flat (UnboxedColumn Nothing (K.packedEqLit wantEq p t)))
+        else Just (Flat (fromUnboxedVector (K.packedEqLit wantEq p t)))
 
 -- | As 'builtinBinary', for unary operators.
 builtinUnary ::
@@ -345,21 +466,24 @@ builtinUnary UToDouble
     | Just Refl <- testEquality (typeRep @b) (typeRep @Int)
     , Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
         Just $ \v -> case operand v of
-            Just (K.Column x) -> Just (Flat (UnboxedColumn Nothing (K.intToDouble x)))
+            Just (K.Column x) -> Just (Flat (fromUnboxedVector (K.intToDouble x)))
             _ -> Nothing
 builtinUnary UTextLength
     | Just Refl <- testEquality (typeRep @b) (typeRep @T.Text)
     , Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
         Just $ \case
-            Flat (PackedText Nothing p) -> Just (Flat (UnboxedColumn Nothing (K.packedCharCount p)))
+            Flat col
+                | Just p <- asCleanPackedText col ->
+                    Just (Flat (fromUnboxedVector (K.packedCharCount p)))
             _ -> Nothing
 builtinUnary (URegexReplace pat repl)
     | Just Refl <- testEquality (typeRep @b) (typeRep @T.Text)
     , Just Refl <- testEquality (typeRep @a) (typeRep @T.Text)
     , regexValid pat =
         Just $ \case
-            Flat (PackedText Nothing p) ->
-                Just (Flat (PackedText Nothing (packedRegexReplace pat repl p)))
+            Flat col
+                | Just p <- asCleanPackedText col ->
+                    Just (Flat (packedTextDataToColumn (packedRegexReplace pat repl p)))
             _ -> Nothing
 builtinUnary _ = Nothing
 
@@ -380,9 +504,7 @@ applyBinary op l r = case builtinOf (binaryId op) >>= builtinBinary @c @b @a >>=
     Nothing -> liftValue2 (binaryFn op) l r
 
 emptyColumnOf :: forall a. (Columnable a) => Column
-emptyColumnOf = case sUnbox @a of
-    STrue -> fromUnboxedVector (VU.empty :: VU.Vector a)
-    SFalse -> fromVector (V.empty :: V.Vector a)
+emptyColumnOf = fromVector @a V.empty
 
 partialFailure :: DataFrameException
 partialFailure = InternalException "partial operator failed"
@@ -391,27 +513,29 @@ generateCleanSafe ::
     forall a.
     (Columnable a) =>
     Int -> (Int -> Maybe a) -> Either DataFrameException Column
-generateCleanSafe n g = case sUnbox @a of
-    STrue -> runST $ do
+generateCleanSafe n g = case logicalType @a of
+    LPrimitive p -> withPrimUnbox p $ runST $ do
         mv <- VUM.new n
         let go !i
-                | i >= n = Right . UnboxedColumn Nothing <$> VU.unsafeFreeze mv
+                | i >= n = Right . fromUnboxedVector <$> VU.unsafeFreeze mv
                 | otherwise = case g i of
                     Nothing -> pure (Left partialFailure)
                     Just !y -> VUM.unsafeWrite mv i y >> go (i + 1)
         go 0
-    SFalse ->
-        maybe (Left partialFailure) (Right . fromVector @a) (V.generateM n g)
+    _ -> maybe (Left partialFailure) (Right . fromVector @a) (V.generateM n g)
 
 mapColumnSafe ::
     forall b a.
     (Columnable b, Columnable a) =>
     (b -> Maybe a) -> Column -> Either DataFrameException Column
-mapColumnSafe sf col = case col of
-    UnboxedColumn Nothing (v :: VU.Vector x)
-        | Just Refl <- testEquality (typeRep @x) (typeRep @b) ->
-            generateCleanSafe @a (VU.length v) (sf . VU.unsafeIndex v)
-    _ -> case toVector @b @V.Vector col of
+mapColumnSafe sf col = case asCleanUnboxed @b col of
+    Just v ->
+        case logicalType @b of
+            LPrimitive p -> withPrimUnbox p $ generateCleanSafe @a (VU.length v) (sf . VU.unsafeIndex v)
+            _ -> fallback
+    Nothing -> fallback
+  where
+    fallback = case toVector @b @V.Vector col of
         Right vec -> generateCleanSafe @a (V.length vec) (sf . V.unsafeIndex vec)
         Left _ -> mapNullableSafe sf col
 
@@ -419,95 +543,47 @@ mapNullableSafe ::
     forall b a.
     (Columnable b, Columnable a) =>
     (b -> Maybe a) -> Column -> Either DataFrameException Column
-mapNullableSafe sf (UnboxedColumn (Just bm) (v :: VU.Vector x))
-    | Just Refl <- testEquality (typeRep @x) (typeRep @b) =
-        let !n = VU.length v
-            check !i
-                | i >= n = True
-                | bitmapTestBit bm i = case sf (VU.unsafeIndex v i) of
-                    Nothing -> False
-                    Just !_ -> check (i + 1)
-                | otherwise = check (i + 1)
-         in if check 0
-                then
-                    mapColumn
-                        (fromMaybe (error "validated") . sf)
-                        (UnboxedColumn (Just bm) v)
-                else Left partialFailure
-mapNullableSafe sf (BoxedColumn (Just bm) (v :: V.Vector x))
-    | Just Refl <- testEquality (typeRep @x) (typeRep @b) =
-        let !n = V.length v
-            check !i
-                | i >= n = True
-                | bitmapTestBit bm i = case sf (V.unsafeIndex v i) of
-                    Nothing -> False
-                    Just !_ -> check (i + 1)
-                | otherwise = check (i + 1)
-         in if check 0
-                then
-                    mapColumn (fromMaybe (error "validated") . sf) (BoxedColumn (Just bm) v)
-                else Left partialFailure
-mapNullableSafe sf c@(PackedText _ _) = mapNullableSafe sf (materializePacked c)
-mapNullableSafe sf c@(MergedColumn _ _) = mapNullableSafe sf (materializeMerged c)
-mapNullableSafe _ c =
-    mapColumn @b @a (\_ -> error "type mismatch") (sliceColumn 0 0 c)
+mapNullableSafe sf col = case toVector @(Maybe b) @V.Vector col of
+    Right vec ->
+        if V.all (maybe True (isJust . sf)) vec
+            then mapColumn (fromMaybe (error "validated") . sf) col
+            else Left partialFailure
+    Left _ ->
+        mapColumn @b @a (\_ -> error "type mismatch") (sliceColumn 0 0 col)
 
 zipWithColumnsSafe ::
     forall c b a.
     (Columnable c, Columnable b, Columnable a) =>
     (c -> b -> Maybe a) -> Column -> Column -> Either DataFrameException Column
-zipWithColumnsSafe sf left right = case (left, right) of
-    ( UnboxedColumn Nothing (l :: VU.Vector x)
-        , UnboxedColumn Nothing (r :: VU.Vector y)
-        )
-            | Just Refl <- testEquality (typeRep @x) (typeRep @c)
-            , Just Refl <- testEquality (typeRep @y) (typeRep @b) ->
-                let !n = min (VU.length l) (VU.length r)
-                 in generateCleanSafe @a n (\i -> sf (VU.unsafeIndex l i) (VU.unsafeIndex r i))
-    _ -> case (toVector @c @V.Vector left, toVector @b @V.Vector right) of
-        (Right vl, Right vr) ->
-            let !n = min (V.length vl) (V.length vr)
-             in generateCleanSafe @a n (\i -> sf (V.unsafeIndex vl i) (V.unsafeIndex vr i))
-        _ -> zipNullableSafe sf left right
+zipWithColumnsSafe sf left right = case (toVector @c @V.Vector left, toVector @b @V.Vector right) of
+    (Right vl, Right vr) ->
+        let !n = min (V.length vl) (V.length vr)
+         in generateCleanSafe @a n (\i -> sf (V.unsafeIndex vl i) (V.unsafeIndex vr i))
+    _ -> zipNullableSafe sf left right
 
 zipNullableSafe ::
     forall c b a.
     (Columnable c, Columnable b, Columnable a) =>
     (c -> b -> Maybe a) -> Column -> Column -> Either DataFrameException Column
-zipNullableSafe sf l@(PackedText _ _) r = zipNullableSafe sf (materializePacked l) r
-zipNullableSafe sf l r@(PackedText _ _) = zipNullableSafe sf l (materializePacked r)
-zipNullableSafe sf l@(MergedColumn _ _) r = zipNullableSafe sf (materializeMerged l) r
-zipNullableSafe sf l r@(MergedColumn _ _) = zipNullableSafe sf l (materializeMerged r)
 zipNullableSafe sf left right =
-    let !n = min (columnLength left) (columnLength right)
-        validAt i = isValidAt left i && isValidAt right i
-     in case (extractRaw @c left, extractRaw @b right) of
-            (Just rdL, Just rdR) ->
-                let check !i
-                        | i >= n = True
-                        | validAt i = case sf (rdL i) (rdR i) of
+    case (toVector @(Maybe c) @V.Vector left, toVector @(Maybe b) @V.Vector right) of
+        (Right vl, Right vr) ->
+            let !n = min (V.length vl) (V.length vr)
+                check !i
+                    | i >= n = True
+                    | otherwise = case (V.unsafeIndex vl i, V.unsafeIndex vr i) of
+                        (Just x, Just y) -> case sf x y of
                             Nothing -> False
                             Just !_ -> check (i + 1)
-                        | otherwise = check (i + 1)
-                 in if check 0
-                        then zipWithColumns (\u w -> fromMaybe (error "validated") (sf u w)) left right
-                        else Left partialFailure
-            _ ->
-                zipWithColumns @c @b @a
-                    (\_ _ -> error "type mismatch")
-                    (sliceColumn 0 0 left)
-                    (sliceColumn 0 0 right)
-  where
-    isValidAt :: Column -> Int -> Bool
-    isValidAt (UnboxedColumn (Just bm) _) i = bitmapTestBit bm i
-    isValidAt (BoxedColumn (Just bm) _) i = bitmapTestBit bm i
-    isValidAt _ _ = True
-    extractRaw :: forall t. (Columnable t) => Column -> Maybe (Int -> t)
-    extractRaw (UnboxedColumn _ (v :: VU.Vector x))
-        | Just Refl <- testEquality (typeRep @x) (typeRep @t) = Just (VU.unsafeIndex v)
-    extractRaw (BoxedColumn _ (v :: V.Vector x))
-        | Just Refl <- testEquality (typeRep @x) (typeRep @t) = Just (V.unsafeIndex v)
-    extractRaw _ = Nothing
+                        _ -> check (i + 1)
+             in if check 0
+                    then zipWithColumns (\u w -> fromMaybe (error "validated") (sf u w)) left right
+                    else Left partialFailure
+        _ ->
+            zipWithColumns @c @b @a
+                (\_ _ -> error "type mismatch")
+                (sliceColumn 0 0 left)
+                (sliceColumn 0 0 right)
 
 liftValueSafe ::
     forall b a.
@@ -800,9 +876,10 @@ evalNode env expr = inContext expr $ case expr of
     _ -> evalRows env expr
 
 columnBytes :: Column -> Int
-columnBytes (UnboxedColumn _ (v :: VU.Vector x))
-    | Just Refl <- testEquality (typeRep @x) (typeRep @Bool) = VU.length v
-    | otherwise = 8 * VU.length v
+columnBytes (Column lt (PhysicalArray len _ (PrimitiveStorage _))) = case lt of
+    LPrimitive PBool -> len
+    LNullable (LPrimitive PBool) -> len
+    _ -> 8 * len
 columnBytes c = 16 * columnLength c
 
 -- | A branch computed for every covered row, or only for the rows choosing it.
@@ -825,8 +902,9 @@ mergeArms ::
     Arm a ->
     Arm a ->
     Either DataFrameException (Value a)
-mergeArms cs yes no l r = case (K.mergeBranches @a, branch l, branch r, sUnbox @a) of
-    (Just run, Just lb, Just rb, STrue) -> Right (Flat (UnboxedColumn Nothing (run cs lb rb)))
+mergeArms cs yes no l r = case (K.mergeBranches @a, branch l, branch r, logicalType @a) of
+    (Just run, Just lb, Just rb, LPrimitive p) ->
+        withPrimUnbox p $ Right (Flat (fromUnboxedVector (run cs lb rb)))
     _
         | VU.null no -> Right (Flat lc)
         | VU.null yes -> Right (Flat rc)
@@ -875,39 +953,16 @@ enrichError _ e = e
 
 -- | Given a flat column and grouping metadata, produce one 'Column' per group.
 sliceGroups :: Column -> VU.Vector Int -> VU.Vector Int -> V.Vector Column
-sliceGroups col os indices = case col of
-    PackedText _ _ -> sliceGroups (materializePacked col) os indices
-    MergedColumn _ _ -> sliceGroups (materializeMerged col) os indices
-    BoxedColumn bm vec ->
-        let !sorted =
-                V.generate
-                    (VU.length indices)
-                    ((vec `V.unsafeIndex`) . (indices `VU.unsafeIndex`))
-            !sortedBm = permuteBitmap bm
-         in V.generate nGroups $ \i ->
-                BoxedColumn
-                    (fmap (bitmapSlice (start i) (len i)) sortedBm)
-                    (V.unsafeSlice (start i) (len i) sorted)
-    UnboxedColumn bm vec ->
-        let !sorted = VU.unsafeBackpermute vec indices
-            !sortedBm = permuteBitmap bm
-         in V.generate nGroups $ \i ->
-                UnboxedColumn
-                    (fmap (bitmapSlice (start i) (len i)) sortedBm)
-                    (VU.unsafeSlice (start i) (len i) sorted)
-  where
-    !nGroups = VU.length os - 1
-    start i = os `VU.unsafeIndex` i
-    len i = os `VU.unsafeIndex` (i + 1) - start i
-    permuteBitmap = fmap $ \bm ->
-        buildBitmapFromValid $
-            VU.map
-                (\r -> if bitmapTestBit bm r then 1 else 0)
-                indices
+sliceGroups col os indices =
+    let !sorted = atIndicesStable indices col
+        !nGroups = VU.length os - 1
+        start i = os `VU.unsafeIndex` i
+        len i = os `VU.unsafeIndex` (i + 1) - start i
+     in V.generate nGroups $ \i -> sliceColumn (start i) (len i) sorted
 {-# INLINE sliceGroups #-}
 
-numGroups :: GroupedDataFrame -> Int
-numGroups gdf = VU.length (offsets gdf) - 1
+numGroups :: GroupLayout -> Int
+numGroups = glGroupCount
 
 -- | Build the inverse of a permutation vector.
 invertPermutation :: VU.Vector Int -> VU.Vector Int
@@ -942,124 +997,107 @@ promoteToDoubleWith ::
     forall b.
     (Columnable b) =>
     (Either String Double -> b) -> Column -> Either DataFrameException Column
-promoteToDoubleWith onResult col = case col of
-    UnboxedColumn Nothing (v :: VU.Vector c) ->
-        case sFloating @c of
-            STrue ->
-                Right $
-                    fromVector @b
-                        (V.map (onResult . Right . (realToFrac :: c -> Double)) (VG.convert v))
-            SFalse -> case sIntegral @c of
-                STrue ->
-                    Right $
-                        fromVector @b
-                            (V.map (onResult . Right . (fromIntegral :: c -> Double)) (VG.convert v))
-                SFalse -> castMismatch @c @b
-    UnboxedColumn (Just bm) (v :: VU.Vector c) ->
-        case sFloating @c of
-            STrue ->
-                Right $
-                    fromVector @b
-                        ( V.generate (VU.length v) $ \i ->
-                            if bitmapTestBit bm i
-                                then onResult (Right (realToFrac (VU.unsafeIndex v i) :: Double))
-                                else onResult (Left "null")
-                        )
-            SFalse -> case sIntegral @c of
-                STrue ->
-                    Right $
-                        fromVector @b
-                            ( V.generate (VU.length v) $ \i ->
-                                if bitmapTestBit bm i
-                                    then onResult (Right (fromIntegral (VU.unsafeIndex v i) :: Double))
-                                    else onResult (Left "null")
-                            )
-                SFalse -> castMismatch @c @b
-    BoxedColumn _ _ -> tryParseWith @Double onResult col
-    PackedText _ _ -> promoteToDoubleWith onResult (materializePacked col)
-    MergedColumn _ _ -> promoteToDoubleWith onResult (materializeMerged col)
+promoteToDoubleWith onResult col@(Column lt pa)
+    | isNumericLogical lt = Right $ fromVector @b (V.generate n elemAt)
+    | LPrimitive PBool <- lt = castMismatch @Bool @b
+    | LNullable (LPrimitive PBool) <- lt = castMismatch @(Maybe Bool) @b
+    | otherwise = tryParseWith @Double onResult col
+  where
+    !n = arrayLength pa
+    !vm = arrayValidity pa
+    elemAt i
+        | validityIsValidAt vm i = onResult (Right (readNumericDoubleAt lt pa i))
+        | otherwise = onResult (Left "null")
 
 promoteToFloatWith ::
     forall b.
     (Columnable b) =>
     (Either String Float -> b) -> Column -> Either DataFrameException Column
-promoteToFloatWith onResult col = case col of
-    UnboxedColumn Nothing (v :: VU.Vector c) ->
-        case sFloating @c of
-            STrue ->
-                Right $
-                    fromVector @b
-                        (V.map (onResult . Right . (realToFrac :: c -> Float)) (VG.convert v))
-            SFalse -> case sIntegral @c of
-                STrue ->
-                    Right $
-                        fromVector @b
-                            (V.map (onResult . Right . (fromIntegral :: c -> Float)) (VG.convert v))
-                SFalse -> castMismatch @c @b
-    UnboxedColumn (Just bm) (v :: VU.Vector c) ->
-        case sFloating @c of
-            STrue ->
-                Right $
-                    fromVector @b
-                        ( V.generate (VU.length v) $ \i ->
-                            if bitmapTestBit bm i
-                                then onResult (Right (realToFrac (VU.unsafeIndex v i) :: Float))
-                                else onResult (Left "null")
-                        )
-            SFalse -> case sIntegral @c of
-                STrue ->
-                    Right $
-                        fromVector @b
-                            ( V.generate (VU.length v) $ \i ->
-                                if bitmapTestBit bm i
-                                    then onResult (Right (fromIntegral (VU.unsafeIndex v i) :: Float))
-                                    else onResult (Left "null")
-                            )
-                SFalse -> castMismatch @c @b
-    BoxedColumn _ _ -> tryParseWith @Float onResult col
-    PackedText _ _ -> promoteToFloatWith onResult (materializePacked col)
-    MergedColumn _ _ -> promoteToFloatWith onResult (materializeMerged col)
+promoteToFloatWith onResult col@(Column lt pa)
+    | isNumericLogical lt = Right $ fromVector @b (V.generate n elemAt)
+    | LPrimitive PBool <- lt = castMismatch @Bool @b
+    | LNullable (LPrimitive PBool) <- lt = castMismatch @(Maybe Bool) @b
+    | otherwise = tryParseWith @Float onResult col
+  where
+    !n = arrayLength pa
+    !vm = arrayValidity pa
+    elemAt i
+        | validityIsValidAt vm i =
+            onResult (Right (realToFrac (readNumericDoubleAt lt pa i)))
+        | otherwise = onResult (Left "null")
 
 promoteToIntWith ::
     forall b.
     (Columnable b) =>
     (Either String Int -> b) -> Column -> Either DataFrameException Column
-promoteToIntWith onResult col = case col of
-    UnboxedColumn Nothing (v :: VU.Vector c) ->
-        case sFloating @c of
-            STrue ->
-                Right $
-                    fromVector @b
-                        (V.map (onResult . Right . (round . (realToFrac :: c -> Double))) (VG.convert v))
-            SFalse -> case sIntegral @c of
-                STrue ->
-                    Right $
-                        fromVector @b
-                            (V.map (onResult . Right . (fromIntegral :: c -> Int)) (VG.convert v))
-                SFalse -> castMismatch @c @b
-    UnboxedColumn (Just bm) (v :: VU.Vector c) ->
-        case sFloating @c of
-            STrue ->
-                Right $
-                    fromVector @b
-                        ( V.generate (VU.length v) $ \i ->
-                            if bitmapTestBit bm i
-                                then onResult (Right (round (realToFrac (VU.unsafeIndex v i) :: Double)))
-                                else onResult (Left "null")
-                        )
-            SFalse -> case sIntegral @c of
-                STrue ->
-                    Right $
-                        fromVector @b
-                            ( V.generate (VU.length v) $ \i ->
-                                if bitmapTestBit bm i
-                                    then onResult (Right (fromIntegral (VU.unsafeIndex v i) :: Int))
-                                    else onResult (Left "null")
-                            )
-                SFalse -> castMismatch @c @b
-    BoxedColumn _ _ -> tryParseWith @Int onResult col
-    PackedText _ _ -> promoteToIntWith onResult (materializePacked col)
-    MergedColumn _ _ -> promoteToIntWith onResult (materializeMerged col)
+promoteToIntWith onResult col@(Column lt pa)
+    | isFloatingLogical lt = Right $ fromVector @b (V.generate n elemFloat)
+    | isIntegralLogical lt = Right $ fromVector @b (V.generate n elemInt)
+    | LPrimitive PBool <- lt = castMismatch @Bool @b
+    | LNullable (LPrimitive PBool) <- lt = castMismatch @(Maybe Bool) @b
+    | otherwise = tryParseWith @Int onResult col
+  where
+    !n = arrayLength pa
+    !vm = arrayValidity pa
+    elemFloat i
+        | validityIsValidAt vm i =
+            onResult (Right (round (readNumericDoubleAt lt pa i)))
+        | otherwise = onResult (Left "null")
+    elemInt i
+        | validityIsValidAt vm i = onResult (Right (readNumericIntAt lt pa i))
+        | otherwise = onResult (Left "null")
+
+readNumericDoubleAt :: LogicalType a -> PhysicalArray -> Int -> Double
+readNumericDoubleAt lt (PhysicalArray _ _ st) i = case st of
+    PrimitiveStorage buf -> case buf of
+        PrimI64 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimI32 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimI16 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimI8 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimU64 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimU32 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimU16 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimU8 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimF64 v -> VU.unsafeIndex v i
+        PrimF32 v -> realToFrac (VU.unsafeIndex v i)
+        PrimBit _ -> 0
+    BroadcastStorage sub -> readNumericDoubleAt lt sub 0
+    DictionaryStorage ixs _ vals -> readNumericDoubleAt lt vals (indexVecAt ixs i)
+    BoxedStorage arr -> case lt of
+        (LBoxed :: LogicalType x)
+            | Just Refl <- testEquality (typeRep @x) (typeRep @Integer) ->
+                fromInteger (unsafeCoerce (indexBoxedAny arr i) :: Integer)
+        LNullable (LBoxed :: LogicalType x)
+            | Just Refl <- testEquality (typeRep @x) (typeRep @Integer) ->
+                fromInteger (unsafeCoerce (indexBoxedAny arr i) :: Integer)
+        _ -> 0
+    _ -> 0
+
+readNumericIntAt :: LogicalType a -> PhysicalArray -> Int -> Int
+readNumericIntAt lt (PhysicalArray _ _ st) i = case st of
+    PrimitiveStorage buf -> case buf of
+        PrimI64 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimI32 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimI16 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimI8 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimU64 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimU32 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimU16 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimU8 v -> fromIntegral (VU.unsafeIndex v i)
+        PrimF64 v -> round (VU.unsafeIndex v i)
+        PrimF32 v -> round (VU.unsafeIndex v i)
+        PrimBit _ -> 0
+    BroadcastStorage sub -> readNumericIntAt lt sub 0
+    DictionaryStorage ixs _ vals -> readNumericIntAt lt vals (indexVecAt ixs i)
+    BoxedStorage arr -> case lt of
+        (LBoxed :: LogicalType x)
+            | Just Refl <- testEquality (typeRep @x) (typeRep @Integer) ->
+                fromInteger (unsafeCoerce (indexBoxedAny arr i) :: Integer)
+        LNullable (LBoxed :: LogicalType x)
+            | Just Refl <- testEquality (typeRep @x) (typeRep @Integer) ->
+                fromInteger (unsafeCoerce (indexBoxedAny arr i) :: Integer)
+        _ -> 0
+    _ -> 0
 
 -- | Single parse primitive: apply @onResult@ to the result of 'reads'.
 parseWith :: (Read a) => (Either String a -> b) -> String -> b
@@ -1107,110 +1145,99 @@ validateUnsafeCast col
     | otherwise = Right ()
   where
     needsTextParse :: forall t. (Typeable t) => Column -> Bool
-    needsTextParse c = case c of
-        PackedText _ _ -> True
-        MergedColumn _ _ -> True
-        BoxedColumn _ _ -> True
-        UnboxedColumn _ _ ->
+    needsTextParse (Column lt _)
+        | isNumericLogical lt =
             isNothing (testEquality (typeRep @t) (typeRep @Double))
                 && isNothing (testEquality (typeRep @t) (typeRep @Float))
                 && isNothing (testEquality (typeRep @t) (typeRep @Int))
+        | otherwise = True
 
 validateColumnParse ::
     forall a. (Read a) => Column -> Either DataFrameException ()
-validateColumnParse (PackedText _ p) =
-    let !n = packedLength p
-        go !i
-            | i >= n = Right ()
-            | canParseAs (Proxy @a) (T.unpack (packedIndexText p i)) = go (i + 1)
-            | otherwise = Left (InternalException "unsafeCast: unparseable value")
-     in go 0
-validateColumnParse c@(MergedColumn _ _) = validateColumnParse @a (materializeMerged c)
-validateColumnParse (BoxedColumn _ (v :: V.Vector c))
-    | Just Refl <- testEquality (typeRep @c) (typeRep @String) =
-        if V.all (canParseAs (Proxy @a)) v
-            then Right ()
-            else Left (InternalException "unsafeCast: unparseable value")
-    | Just Refl <- testEquality (typeRep @c) (typeRep @T.Text) =
-        if V.all (canParseAs (Proxy @a) . T.unpack) v
-            then Right ()
-            else Left (InternalException "unsafeCast: unparseable value")
+validateColumnParse col@(Column (lt :: LogicalType c) _)
+    | Just p <- asCleanPackedText col =
+        let !n = packedTextViewLength p
+            go !i
+                | i >= n = Right ()
+                | canParseAs (Proxy @a) (T.unpack (packedTextViewIndex p i)) = go (i + 1)
+                | otherwise = Left (InternalException "unsafeCast: unparseable value")
+         in go 0
+    | Just Refl <- testEquality (logicalTypeRep lt) (typeRep @String) =
+        case toVector @String @V.Vector col of
+            Right v ->
+                if V.all (canParseAs (Proxy @a)) v
+                    then Right ()
+                    else Left (InternalException "unsafeCast: unparseable value")
+            Left _ -> Right ()
+    | Just Refl <- testEquality (logicalTypeRep lt) (typeRep @T.Text) =
+        case toVector @T.Text @V.Vector col of
+            Right v ->
+                if V.all (canParseAs (Proxy @a) . T.unpack) v
+                    then Right ()
+                    else Left (InternalException "unsafeCast: unparseable value")
+            Left _ -> Right ()
+    | LPrimitive _ <- lt =
+        case toVector @c @V.Vector col of
+            Right v ->
+                if V.all (canParseAs (Proxy @a) . show) v
+                    then Right ()
+                    else Left (InternalException "unsafeCast: unparseable value")
+            Left _ -> Right ()
     | otherwise = Right ()
-validateColumnParse (UnboxedColumn _ v) =
-    if V.all (canParseAs (Proxy @a) . show) (V.convert v)
-        then Right ()
-        else Left (InternalException "unsafeCast: unparseable value")
 
 tryParseWith ::
     forall a b.
     (Columnable a, Columnable b, Read a) =>
     (Either String a -> b) -> Column -> Either DataFrameException Column
-tryParseWith onResult col = case col of
-    PackedText _ _ -> tryParseWith onResult (materializePacked col)
-    MergedColumn _ _ -> tryParseWith onResult (materializeMerged col)
-    BoxedColumn bm (v :: V.Vector c) ->
-        case testEquality (typeRep @c) (typeRep @String) of
-            Just Refl -> case bm of
-                Nothing -> Right $ fromVector @b $ V.map (parseWith onResult) v
-                Just bitmap ->
+tryParseWith onResult col@(Column (lt :: LogicalType c) pa) =
+    case testEquality (logicalTypeRep lt) (typeRep @String) of
+        Just Refl -> case toVector @String @V.Vector col of
+            Right v -> Right $ fromVector @b $ V.map (parseWith onResult) v
+            Left _ -> castMismatch @c @b
+        Nothing -> case testEquality (logicalTypeRep lt) (typeRep @(Maybe String)) of
+            Just Refl -> case toVector @(Maybe String) @V.Vector col of
+                Right v ->
                     Right $
                         fromVector @b $
-                            V.imap
-                                ( \i x ->
-                                    if bitmapTestBit bitmap i then parseWith onResult x else onResult (Left "null")
-                                )
-                                v
-            Nothing ->
-                case testEquality (typeRep @c) (typeRep @T.Text) of
-                    Just Refl -> case bm of
-                        Nothing -> Right $ fromVector @b $ V.map (parseWith onResult . T.unpack) v
-                        Just bitmap ->
+                            V.map (maybe (onResult (Left "null")) (parseWith onResult)) v
+                Left _ -> castMismatch @c @b
+            Nothing -> case testEquality (logicalTypeRep lt) (typeRep @T.Text) of
+                Just Refl -> case toVector @T.Text @V.Vector col of
+                    Right v -> Right $ fromVector @b $ V.map (parseWith onResult . T.unpack) v
+                    Left _ -> castMismatch @c @b
+                Nothing -> case testEquality (logicalTypeRep lt) (typeRep @(Maybe T.Text)) of
+                    Just Refl -> case toVector @(Maybe T.Text) @V.Vector col of
+                        Right v ->
                             Right $
                                 fromVector @b $
-                                    V.imap
-                                        ( \i x ->
-                                            if bitmapTestBit bitmap i
-                                                then parseWith onResult (T.unpack x)
-                                                else onResult (Left "null")
-                                        )
-                                        v
-                    Nothing -> castMismatch @c @b
-    UnboxedColumn bm (v :: VU.Vector c) -> case bm of
-        Nothing -> Right $ fromVector @b $ V.map (parseWith onResult . show) (V.convert v)
-        Just bitmap ->
-            Right $
-                fromVector @b $
-                    V.imap
-                        ( \i x ->
-                            if bitmapTestBit bitmap i
-                                then parseWith onResult (show x)
-                                else onResult (Left "null")
-                        )
-                        (V.convert v)
+                                    V.map (maybe (onResult (Left "null")) (parseWith onResult . T.unpack)) v
+                        Left _ -> castMismatch @c @b
+                    Nothing -> case lt of
+                        LPrimitive _ -> case toVector @c @V.Vector col of
+                            Right v -> Right $ fromVector @b $ V.map (parseWith onResult . show) v
+                            Left _ -> castMismatch @c @b
+                        LNullable (LPrimitive _ :: LogicalType inner) -> case toVector @(Maybe inner) @V.Vector col of
+                            Right v ->
+                                Right $
+                                    fromVector @b $
+                                        V.map (maybe (onResult (Left "null")) (parseWith onResult . show)) v
+                            Left _ -> castMismatch @c @b
+                        _ -> let _ = pa in castMismatch @c @b
 
 -- | Wrap each element in 'Just' when the output type is @Maybe c@.
 tryMaybeWrap ::
     forall a b.
     (Columnable a, Columnable b) =>
     (Either String a -> b) -> Column -> Maybe (Either DataFrameException Column)
-tryMaybeWrap _onResult col = case col of
-    UnboxedColumn Nothing (v :: VU.Vector c) ->
-        let wrapped = V.map Just (VG.convert v) :: V.Vector (Maybe c)
-         in case testEquality (typeRep @b) (typeRep @(Maybe c)) of
-                Just Refl -> Just $ Right $ fromVector @b wrapped
-                Nothing ->
-                    case testEquality (typeRep @b) (typeRep @(Maybe (Maybe c))) of
-                        Just _ -> Just $ Right $ fromVector @(Maybe c) wrapped
-                        Nothing -> Nothing
-    BoxedColumn Nothing (v :: V.Vector c) ->
-        let wrapped = V.map Just v :: V.Vector (Maybe c)
-         in case testEquality (typeRep @b) (typeRep @(Maybe c)) of
-                Just Refl -> Just $ Right $ fromVector @b wrapped
-                Nothing ->
-                    case testEquality (typeRep @b) (typeRep @(Maybe (Maybe c))) of
-                        Just _ -> Just $ Right $ fromVector @(Maybe c) wrapped
-                        Nothing -> Nothing
-    _ -> Nothing
+tryMaybeWrap _onResult col@(Column (lt :: LogicalType c) pa)
+    | AllValid <- arrayValidity pa =
+        case testEquality (typeRep @b) (typeRep @(Maybe c)) of
+            Just Refl -> Just $ Right (ensureNullable col)
+            Nothing ->
+                case testEquality (typeRep @b) (typeRep @(Maybe (Maybe c))) of
+                    Just _ -> Just $ Right (ensureNullable col)
+                    Nothing -> Nothing
+    | otherwise = Nothing
 
 castMismatch ::
     forall src tgt.
@@ -1235,7 +1262,7 @@ eval = evalWith False
 
 ctxActiveRows :: Ctx -> Int
 ctxActiveRows (FlatCtx df) = fst (dataframeDimensions df)
-ctxActiveRows (GroupCtx gdf) = VU.length (valueIndices gdf)
+ctxActiveRows (GroupCtx df _) = fst (dataframeDimensions df)
 
 evalWith ::
     forall a.
@@ -1259,17 +1286,17 @@ evalWith _ (FlatCtx df) (Col name) =
                             } ::
                             TypeErrorContext a ()
                         )
-evalWith _ (GroupCtx gdf) (Col name) =
-    case getColumn name (fullDataframe gdf) of
+evalWith _ (GroupCtx df layout) (Col name) =
+    case getColumn name df of
         Nothing ->
             Left $
                 ColumnsNotFoundException
                     [name]
                     ""
-                    (M.keys $ columnIndices $ fullDataframe gdf)
+                    (M.keys $ columnIndices df)
         Just c
             | hasElemType @a c ->
-                Right (Group (sliceGroups c (offsets gdf) (valueIndices gdf)))
+                Right (Group (sliceGroups c (glGroupOffsets layout) (glGroupedRows layout)))
             | otherwise ->
                 Left $
                     TypeMismatchException
@@ -1287,17 +1314,18 @@ evalWith isSafe (FlatCtx df) (CastWith name tag onResult) =
             Left $
                 ColumnsNotFoundException [name] "" (M.keys $ columnIndices df)
         Just c -> Flat <$> promoteWithMode isSafe tag onResult c
-evalWith isSafe (GroupCtx gdf) (CastWith name tag onResult) =
-    case getColumn name (fullDataframe gdf) of
+evalWith isSafe (GroupCtx df layout) (CastWith name tag onResult) =
+    case getColumn name df of
         Nothing ->
             Left $
                 ColumnsNotFoundException
                     [name]
                     ""
-                    (M.keys $ columnIndices $ fullDataframe gdf)
+                    (M.keys $ columnIndices df)
         Just c -> do
             promoted <- promoteWithMode isSafe tag onResult c
-            Right $ Group (sliceGroups promoted (offsets gdf) (valueIndices gdf))
+            Right $
+                Group (sliceGroups promoted (glGroupOffsets layout) (glGroupedRows layout))
 evalWith isSafe ctx (CastExprWith tag onResult (inner :: Expr src)) = do
     v <- evalWith @src isSafe ctx inner
     case v of
@@ -1333,17 +1361,18 @@ evalWith isSafe ctx expr@(If cond l r) = addContext expr $ do
     branchValue c lv rv
 evalWith isSafe (FlatCtx df) expr@(Over keys inner) = addContext expr $ do
     let gdf = G.groupBy keys df
-    v <- evalWith isSafe (GroupCtx gdf) inner
+        layout = G.materializeGroupLayout gdf
+    v <- evalWith isSafe (GroupCtx df layout) inner
     case v of
         Scalar s ->
             Right (Scalar s)
         Flat groupCol ->
-            Right (Flat (atIndicesStable (rowToGroup gdf) groupCol))
+            Right (Flat (atIndicesStable (glRowToGroup layout) groupCol))
         Group groupCols -> do
             sorted <- V.fold1M' mappendColumns groupCols
-            let inv = invertPermutation (valueIndices gdf)
+            let inv = invertPermutation (glGroupedRows layout)
             Right (Flat (atIndicesStable inv sorted))
-evalWith _ (GroupCtx _) expr@(Over _ _) =
+evalWith _ (GroupCtx _ _) expr@(Over _ _) =
     addContext expr $
         Left
             ( InternalException
@@ -1351,20 +1380,21 @@ evalWith _ (GroupCtx _) expr@(Over _ _) =
             )
 -- Fast path: seeded FoldAgg on a bare Col folds over permuted indices.
 
-evalWith _ (GroupCtx gdf) expr@(Agg (FoldAgg _ (Just seed) (f :: a -> b -> a)) (Col name :: Expr b)) =
+evalWith _ (GroupCtx df layout) expr@(Agg (FoldAgg _ (Just seed) (f :: a -> b -> a)) (Col name :: Expr b)) =
     addContext expr $
-        case getColumn name (fullDataframe gdf) of
+        case getColumn name df of
             Nothing ->
                 Left $
                     ColumnsNotFoundException
                         [name]
                         ""
-                        (M.keys $ columnIndices $ fullDataframe gdf)
+                        (M.keys $ columnIndices df)
             Just col ->
-                Flat <$> foldLinearGroups @b @a f seed col (rowToGroup gdf) (numGroups gdf)
+                Flat
+                    <$> foldLinearGroups @b @a f seed col (glRowToGroup layout) (glGroupCount layout)
 -- Fast path: FoldAgg (seedless) on a bare Col in GroupCtx.
 
-evalWith _ (GroupCtx gdf) expr@(Agg (FoldAgg _ Nothing (f :: a -> b -> a)) (Col name :: Expr b)) =
+evalWith _ (GroupCtx df layout) expr@(Agg (FoldAgg _ Nothing (f :: a -> b -> a)) (Col name :: Expr b)) =
     addContext expr $
         case testEquality (typeRep @a) (typeRep @b) of
             Nothing ->
@@ -1373,15 +1403,16 @@ evalWith _ (GroupCtx gdf) expr@(Agg (FoldAgg _ Nothing (f :: a -> b -> a)) (Col 
                         "Type mismatch in seedless fold: \
                         \accumulator and element types must match"
             Just Refl ->
-                case getColumn name (fullDataframe gdf) of
+                case getColumn name df of
                     Nothing ->
                         Left $
                             ColumnsNotFoundException
                                 [name]
                                 ""
-                                (M.keys $ columnIndices $ fullDataframe gdf)
+                                (M.keys $ columnIndices df)
                     Just col ->
-                        Flat <$> foldl1DirectGroups @b f col (valueIndices gdf) (offsets gdf)
+                        Flat
+                            <$> foldl1DirectGroups @b f col (glGroupedRows layout) (glGroupOffsets layout)
 -- Fast path: countDistinct on a bare Col goes to the partitioned hash kernel.
 evalWith _ ctx (Agg (MergeAgg (Builtin ACountDistinct) _ _ _ _) (Col name))
     | Just Refl <- testEquality (typeRep @a) (typeRep @Int)
@@ -1390,32 +1421,32 @@ evalWith _ ctx (Agg (MergeAgg (Builtin ACountDistinct) _ _ _ _) (Col name))
         Right v
   where
     ctxFrame (FlatCtx df) = df
-    ctxFrame (GroupCtx gdf) = fullDataframe gdf
+    ctxFrame (GroupCtx df _) = df
     distinctValue col = case ctx of
         FlatCtx _ -> Scalar <$> countDistinctColumn col
-        GroupCtx gdf ->
+        GroupCtx _ layout ->
             Flat . fromUnboxedVector
-                <$> countDistinctGroups (rowToGroup gdf) (numGroups gdf) col
+                <$> countDistinctGroups (glRowToGroup layout) (glGroupCount layout) col
 -- Fast path: MergeAgg on a bare Col in GroupCtx.
 
 evalWith
     _
-    (GroupCtx gdf)
+    (GroupCtx df layout)
     expr@( Agg
                 (MergeAgg _ seed (step :: acc -> b -> acc) _ (finalize :: acc -> a))
                 (Col name :: Expr b)
             ) =
         addContext expr $
-            case getColumn name (fullDataframe gdf) of
+            case getColumn name df of
                 Nothing ->
                     Left $
                         ColumnsNotFoundException
                             [name]
                             ""
-                            (M.keys $ columnIndices $ fullDataframe gdf)
+                            (M.keys $ columnIndices df)
                 Just col ->
                     Flat
-                        <$> ( foldLinearGroups @b step seed col (rowToGroup gdf) (numGroups gdf)
+                        <$> ( foldLinearGroups @b step seed col (glRowToGroup layout) (glGroupCount layout)
                                 >>= mapColumn finalize
                             )
 evalWith isSafe ctx expr@(Agg (CollectAgg _ (f :: v b -> a)) inner) =
@@ -1573,14 +1604,15 @@ runCompiledSafe activeRows values runSafe
             Left (InternalException "grouped leaf outside a grouped application")
     rowReaderSafe ::
         forall x. (Columnable x) => Column -> Either DataFrameException Dynamic
-    rowReaderSafe (UnboxedColumn Nothing (v :: VU.Vector y))
-        | Just Refl <- testEquality (typeRep @y) (typeRep @x) =
-            Right (toDyn (VU.unsafeIndex v :: Int -> x))
-    rowReaderSafe (PackedText Nothing p)
-        | Just Refl <- testEquality (typeRep @T.Text) (typeRep @x) =
-            Right (toDyn (packedIndexText p :: Int -> x))
-    rowReaderSafe c =
-        (\vec -> toDyn (V.unsafeIndex vec :: Int -> x)) <$> toVector @x @V.Vector c
+    rowReaderSafe col
+        | Just v <- asCleanUnboxed @x col
+        , LPrimitive p <- logicalType @x =
+            withPrimUnbox p $ Right (toDyn (VU.unsafeIndex v :: Int -> x))
+        | Just p <- asCleanPackedText col
+        , Just Refl <- testEquality (typeRep @T.Text) (typeRep @x) =
+            Right (toDyn (packedTextViewIndex p :: Int -> x))
+        | otherwise =
+            (\vec -> toDyn (V.unsafeIndex vec :: Int -> x)) <$> toVector @x @V.Vector col
 
 -- | Run a row function over its leaves, in the shape the leaves have.
 runCompiled ::
@@ -1606,9 +1638,9 @@ runCompiled values run
     flatLengths = [columnLength c | SomeValue (Flat c) <- values]
     groupCounts = [V.length gs | SomeValue (Group gs) <- values]
     rowsOf :: Int -> Slots -> Column
-    rowsOf n slots = case sUnbox @a of
-        STrue -> fromUnboxedVector (VU.generate n (run slots))
-        SFalse -> fromVector (V.generate n (run slots))
+    rowsOf n slots = case logicalType @a of
+        LPrimitive p -> withPrimUnbox p $ fromUnboxedVector (VU.generate n (run slots))
+        _ -> fromVector (V.generate n (run slots))
     perGroup :: Int -> Either DataFrameException Column
     perGroup g = do
         slots <- mapM (slotOf (Just g)) values
@@ -1624,14 +1656,15 @@ runCompiled values run
             Left (InternalException "grouped leaf outside a grouped application")
     rowReader ::
         forall x. (Columnable x) => Column -> Either DataFrameException Dynamic
-    rowReader (UnboxedColumn Nothing (v :: VU.Vector y))
-        | Just Refl <- testEquality (typeRep @y) (typeRep @x) =
-            Right (toDyn (VU.unsafeIndex v :: Int -> x))
-    rowReader (PackedText Nothing p)
-        | Just Refl <- testEquality (typeRep @T.Text) (typeRep @x) =
-            Right (toDyn (packedIndexText p :: Int -> x))
-    rowReader c =
-        (\vec -> toDyn (V.unsafeIndex vec :: Int -> x)) <$> toVector @x @V.Vector c
+    rowReader col
+        | Just v <- asCleanUnboxed @x col
+        , LPrimitive p <- logicalType @x =
+            withPrimUnbox p $ Right (toDyn (VU.unsafeIndex v :: Int -> x))
+        | Just p <- asCleanPackedText col
+        , Just Refl <- testEquality (typeRep @T.Text) (typeRep @x) =
+            Right (toDyn (packedTextViewIndex p :: Int -> x))
+        | otherwise =
+            (\vec -> toDyn (V.unsafeIndex vec :: Int -> x)) <$> toVector @x @V.Vector col
 
 -- | The op's element function, with a fast path for @toDouble@.
 fastUnaryFn ::
@@ -1663,12 +1696,12 @@ broadcastFold ::
 broadcastFold (FlatCtx df) seed step x =
     let n = fst (dataframeDimensions df)
      in Scalar (iterateStep n step seed x)
-broadcastFold (GroupCtx gdf) seed step x =
-    let offs = offsets gdf
-        ng = VU.length offs - 1
+broadcastFold (GroupCtx _ layout) seed step x =
+    let ng = glGroupCount layout
+        sizes = sizesFromOffsets ng (glGroupOffsets layout)
         results =
             V.generate ng $ \i ->
-                let sz = offs VU.! (i + 1) - offs VU.! i
+                let sz = VU.unsafeIndex sizes i
                  in iterateStep sz step seed x
      in Flat (fromVector results)
 
@@ -1715,29 +1748,43 @@ interpretAggregation ::
     GroupedDataFrame ->
     Expr a ->
     Either DataFrameException (AggregationResult a)
-interpretAggregation gdf expr = do
-    v <- eval (GroupCtx gdf) expr
+interpretAggregation gdf =
+    interpretAggregationLayout (groupedFrame gdf) (G.materializeGroupLayout gdf)
+
+-- | Interpret an expression against a pre-materialized 'GroupLayout'.
+interpretAggregationLayout ::
+    forall a.
+    (Columnable a) =>
+    DataFrame ->
+    GroupLayout ->
+    Expr a ->
+    Either DataFrameException (AggregationResult a)
+interpretAggregationLayout df layout expr = do
+    v <- eval (GroupCtx df layout) expr
     case v of
         Scalar a ->
             Right $
                 Aggregated $
                     TColumn $
-                        broadcastScalar @a (numGroups gdf) a
+                        broadcastScalar @a (numGroups layout) a
         Flat col ->
             Right $ Aggregated $ TColumn col
         Group _ ->
-            Right $ UnAggregated $ BoxedColumn @T.Text Nothing V.empty
+            Right $ UnAggregated $ fromVector @T.Text V.empty
 
 -- | The mean of a clean Int or Double column. Empty gives NaN, like 'mean'.
 fusedMean :: DataFrame -> T.Text -> Maybe Double
 fusedMean df name = do
-    UnboxedColumn Nothing (v :: VU.Vector t) <- getColumn name df
-    total <- case testEquality (typeRep @t) (typeRep @Int) of
-        Just Refl -> Just (K.parSumBy fromIntegral v)
-        Nothing -> case testEquality (typeRep @t) (typeRep @Double) of
-            Just Refl -> Just (K.parSumBy id v)
-            Nothing -> Nothing
-    pure $! if VU.null v then 0 / 0 else total / fromIntegral (VU.length v)
+    col <- getColumn name df
+    case viewIntColumn col of
+        Just (AllValid, v) ->
+            let total = K.parSumBy fromIntegral v
+             in pure $! if VU.null v then 0 / 0 else total / fromIntegral (VU.length v)
+        _ -> case viewDoubleColumn col of
+            Just (AllValid, v) ->
+                let total = K.parSumBy id v
+                 in pure $! if VU.null v then 0 / 0 else total / fromIntegral (VU.length v)
+            _ -> Nothing
 
 -- | The sum of a column, or of an arithmetic combination with a literal.
 fusedSum :: forall a. (Columnable a) => DataFrame -> Expr a -> Maybe a
@@ -1756,12 +1803,15 @@ fusedSum df expr = case expr of
     -- The operator is picked by tag at a concrete element type.
     withClean :: T.Text -> Maybe (BinOpId, a, Bool) -> Maybe a
     withClean name combo = do
-        UnboxedColumn Nothing (v :: VU.Vector t) <- getColumn name df
-        Refl <- testEquality (typeRep @t) (typeRep @a)
+        col <- getColumn name df
         case testEquality (typeRep @a) (typeRep @Int) of
-            Just Refl -> sumInt combo v
+            Just Refl -> case viewIntColumn col of
+                Just (AllValid, v) -> sumInt combo v
+                _ -> Nothing
             Nothing -> case testEquality (typeRep @a) (typeRep @Double) of
-                Just Refl -> sumDouble combo v
+                Just Refl -> case viewDoubleColumn col of
+                    Just (AllValid, v) -> sumDouble combo v
+                    _ -> Nothing
                 Nothing -> Nothing
 
 sumInt :: Maybe (BinOpId, Int, Bool) -> VU.Vector Int -> Maybe Int

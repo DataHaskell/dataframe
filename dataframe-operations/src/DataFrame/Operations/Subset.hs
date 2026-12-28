@@ -87,23 +87,25 @@ import DataFrame.Internal.Column (
     TypedColumn (TColumn),
     columnToTextVec,
     findIndices,
-    findIndicesVec,
     gatherColumnsPar,
     hasMissing,
     maskIndices,
-    materializeMerged,
-    materializePacked,
     mkRandom,
     sliceColumn,
     takeColumn,
     takeLastColumn,
+    viewBitColumn,
  )
-import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
+import DataFrame.Internal.Column.Bits (
+    BitSlice (..),
+    ValidityMask (..),
+    testBitSlice,
+ )
+import DataFrame.Internal.Column.Logical (LogicalType (..))
 import DataFrame.Internal.DataFrame (
     DataFrame (..),
     columnNames,
     dataframeDimensions,
-    derivingExpressions,
     empty,
     getColumn,
     insertColumn,
@@ -208,35 +210,20 @@ filterBy condition e@(Col filterColumnName) df = case getColumn filterColumnName
                 [filterColumnName]
                 "filterBy"
                 (M.keys $ columnIndices df)
-    Just c@(PackedText _ _) ->
-        filterBy condition e (insertColumn filterColumnName (materializePacked c) df)
-    Just c@(MergedColumn _ _) ->
-        filterBy condition e (insertColumn filterColumnName (materializeMerged c) df)
-    Just _col@(BoxedColumn bm (column :: V.Vector b)) ->
-        case testEquality (typeRep @a) (typeRep @b) of
-            Just Refl -> filterByVector filterColumnName column condition df
-            Nothing -> case (bm, typeRep @a) of
-                (Just bm', App tMaybe tInner) -> case eqTypeRep tMaybe (typeRep @Maybe) of
-                    Just HRefl -> case testEquality tInner (typeRep @b) of
-                        Just Refl ->
-                            let maybeVec = V.imap (\i v -> if bitmapTestBit bm' i then Just v else Nothing) column
-                             in filterByVector filterColumnName maybeVec condition df
-                        Nothing -> filterByVector filterColumnName column condition df
-                    Nothing -> filterByVector filterColumnName column condition df
-                _ -> filterByVector filterColumnName column condition df
-    Just _col@(UnboxedColumn bm (column :: VU.Vector b)) ->
-        case testEquality (typeRep @a) (typeRep @b) of
-            Just Refl -> filterByVector filterColumnName column condition df
-            Nothing -> case (bm, typeRep @a) of
-                (Just bm', App tMaybe tInner) -> case eqTypeRep tMaybe (typeRep @Maybe) of
-                    Just HRefl -> case testEquality tInner (typeRep @b) of
-                        Just Refl ->
-                            let maybeVec = V.generate (VU.length column) $ \i ->
-                                    if bitmapTestBit bm' i then Just (VU.unsafeIndex column i) else Nothing
-                             in filterByVector filterColumnName maybeVec condition df
-                        Nothing -> filterByVector filterColumnName column condition df
-                    Nothing -> filterByVector filterColumnName column condition df
-                _ -> filterByVector filterColumnName column condition df
+    Just col -> case findIndices @a condition col of
+        Right ixs ->
+            df
+                { columns = gatherColumnsPar ixs (columns df)
+                , dataframeDimensions = (VU.length ixs, snd (dataframeDimensions df))
+                }
+        Left (TypeMismatchException ctx) ->
+            throw $
+                TypeMismatchException
+                    ctx
+                        { errorColumnName = Just (T.unpack filterColumnName)
+                        , callingFunctionName = Just "filterBy"
+                        }
+        Left err -> throw err
 filterBy condition expr df =
     let
         (TColumn col') = case interpret @a df (normalize expr) of
@@ -252,30 +239,6 @@ filterBy condition expr df =
             , dataframeDimensions = (VU.length indexes, c')
             }
 
-filterByVector ::
-    forall a b v.
-    (VG.Vector v b, Columnable a, Columnable b) =>
-    T.Text -> v b -> (a -> Bool) -> DataFrame -> DataFrame
-filterByVector filterColumnName column condition df = case testEquality (typeRep @a) (typeRep @b) of
-    Nothing ->
-        throw $
-            TypeMismatchException
-                ( MkTypeErrorContext
-                    { userType = Right $ typeRep @a
-                    , expectedType = Right $ typeRep @b
-                    , errorColumnName = Just (T.unpack filterColumnName)
-                    , callingFunctionName = Just "filterBy"
-                    }
-                )
-    Just Refl ->
-        let
-            ixs = findIndicesVec Nothing condition column
-         in
-            df
-                { columns = gatherColumnsPar ixs (columns df)
-                , dataframeDimensions = (VU.length ixs, snd (dataframeDimensions df))
-                }
-
 -- | O(k) Filter the dataframe with a boolean expression.
 filter :: Expr Bool -> DataFrame -> DataFrame
 filter expr df =
@@ -283,9 +246,8 @@ filter expr df =
         (TColumn col') = case interpret @Bool df (normalize expr) of
             Left e -> throw e
             Right c -> c
-        indexes = case col' of
-            UnboxedColumn Nothing (mask :: VU.Vector b)
-                | Just Refl <- testEquality (typeRep @b) (typeRep @Bool) -> maskIndices mask
+        indexes = case viewBitColumn col' of
+            Just (AllValid, bs) -> maskIndices (VU.generate (bitLength bs) (testBitSlice bs))
             _ -> case findIndices id col' of
                 Right ixs -> ixs
                 Left e -> throw e
@@ -303,12 +265,8 @@ filterJust colName df = case getColumn colName df of
         throw $
             ColumnsNotFoundException [colName] "filterJust" (M.keys $ columnIndices df)
     Just column | hasMissing column -> case column of
-        BoxedColumn (Just _) (_col :: V.Vector a) ->
+        Column (LNullable (_ :: LogicalType a)) _ ->
             filterBy isJust (Col @(Maybe a) colName) df & apply @(Maybe a) fromJust colName
-        UnboxedColumn (Just _) (_col :: VU.Vector a) ->
-            filterBy isJust (Col @(Maybe a) colName) df & apply @(Maybe a) fromJust colName
-        c@(PackedText (Just _) _) ->
-            filterJust colName (insertColumn colName (materializePacked c) df)
         _ -> df
     Just _ -> df
 
@@ -319,10 +277,7 @@ filterNothing colName df = case getColumn colName df of
         throw $
             ColumnsNotFoundException [colName] "filterNothing" (M.keys $ columnIndices df)
     Just column | hasMissing column -> case column of
-        BoxedColumn (Just _) (_col :: V.Vector a) -> filterBy isNothing (Col @(Maybe a) colName) df
-        UnboxedColumn (Just _) (_col :: VU.Vector a) -> filterBy isNothing (Col @(Maybe a) colName) df
-        c@(PackedText (Just _) _) ->
-            filterNothing colName (insertColumn colName (materializePacked c) df)
+        Column (LNullable (_ :: LogicalType a)) _ -> filterBy isNothing (Col @(Maybe a) colName) df
         _ -> df
     _ -> df
 
@@ -351,10 +306,7 @@ select cs df
                 (cs L.\\ columnNames df)
                 "select"
                 (columnNames df)
-    | otherwise =
-        let result = L.foldl' addKeyValue empty cs
-            filteredExprs = M.filterWithKey (\k _ -> k `L.elem` cs) (derivingExpressions df)
-         in result{derivingExpressions = filteredExprs}
+    | otherwise = L.foldl' addKeyValue empty cs
   where
     addKeyValue d k = fromMaybe df $ do
         col' <- getColumn k df
@@ -408,13 +360,7 @@ selectBy xs df = select finalSelection df
 
 -- | O(k * n) Select rows by index.
 selectRows :: [Int] -> DataFrame -> DataFrame
-selectRows ixs df =
-    df
-        { columns = gatherColumnsPar ixs' (columns df)
-        , dataframeDimensions = (VU.length ixs', snd (dataframeDimensions df))
-        }
-  where
-    ixs' = VU.fromList ixs
+selectRows ixs = rowsAtIndices (VU.fromList ixs)
 
 -- | O(n) Inverse of select.
 exclude ::

@@ -3,7 +3,6 @@
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
 
 module DataFrame.Internal.Aggregation.Kernel.Distinct (
     distinctSupported,
@@ -24,25 +23,29 @@ import Data.Bits (
     (.&.),
     (.|.),
  )
-import Data.Char (ord)
-import Data.Int (Int16, Int32, Int64, Int8)
+import Data.Int (Int32)
 import Data.STRef (modifySTRef', newSTRef, readSTRef, writeSTRef)
 import qualified Data.Text.Array as A
-import Data.Text.Internal (Text (Text))
-import Data.Type.Equality (TestEquality (..), type (:~:) (Refl))
-import qualified Data.Vector as V
-import qualified Data.Vector.Primitive as VP
 import qualified Data.Vector.Unboxed as VU
-import Data.Vector.Unboxed.Base (
-    Vector (V_Int, V_Int64, V_Word64),
- )
 import qualified Data.Vector.Unboxed.Mutable as VUM
-import Data.Word (Word16, Word32, Word64, Word8)
+import Data.Word (Word16, Word64)
 import GHC.Float (castDoubleToWord64)
-import Type.Reflection (typeRep)
 
 import DataFrame.Internal.Algorithms.Hash (fnvOffset, mixBytes)
-import DataFrame.Internal.Column (Column (..))
+import DataFrame.Internal.Column (
+    ByteOffsets (..),
+    Column (..),
+    DictionaryProperties (..),
+    PackedBytes (..),
+    PhysicalArray (..),
+    PhysicalStorage (..),
+    PrimitiveBuffer (..),
+    ValidityMask (..),
+    indexVecAt,
+    packedBytesSlice,
+    primI64ToIntVec,
+    testBitSlice,
+ )
 import DataFrame.Internal.Control.Parallel (
     capabilities,
     chunksFor,
@@ -52,16 +55,6 @@ import DataFrame.Internal.Control.Parallel (
     parThreshold,
     rwhnfUnit,
     shouldParallelize,
- )
-import DataFrame.Internal.Data.PackedText (
-    PackedOffsets (..),
-    PackedTextData (..),
-    offCount,
-    packedLength,
-    packedRowOffsets,
-    packedSlice,
-    selAt,
-    selLength,
  )
 import DataFrame.Internal.Grouping.Direct (rangeOf)
 
@@ -87,60 +80,31 @@ distinctSupported c = case columnKeys c of
     Nothing -> False
 
 columnKeys :: Column -> Maybe Keys
-columnKeys col = case col of
-    UnboxedColumn Nothing (v :: VU.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int) -> Just (WordKeys v)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int64) ->
-            Just (WordKeys (int64Words v))
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word64) ->
-            Just (WordKeys (word64Words v))
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int32) -> widen v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int16) -> widen v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int8) -> widen v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word) -> widen v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word32) -> widen v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word16) -> widen v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word8) -> widen v
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Double) ->
-            Just (WordKeys (VU.map doubleWord v))
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Char) ->
-            Just (WordKeys (VU.map ord v))
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Bool) ->
-            Just (WordKeys (VU.map fromEnum v))
-    BoxedColumn Nothing (v :: V.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Text) ->
-            Just
-                ( ByteKeys
-                    (V.length v)
-                    (AnyRows (\i -> case V.unsafeIndex v i of Text arr o l -> (arr, o, l)))
-                )
-    PackedText Nothing p
-        | Just sel <- ptSel p
-        , ptCanonicalSel p ->
-            Just (CodeKeys (selLength sel) (offCount (ptOffsets p) - 1) (selAt sel))
-        | otherwise ->
-            Just (ByteKeys (packedLength p) (packedRows p))
+columnKeys (Column _ (PhysicalArray !n AllValid st)) = case st of
+    PrimitiveStorage pb -> case pb of
+        PrimI64 v -> Just (WordKeys (primI64ToIntVec v))
+        PrimU64 v -> Just (WordKeys (VU.map fromIntegral v))
+        PrimI32 v -> Just (WordKeys (VU.map fromIntegral v))
+        PrimI16 v -> Just (WordKeys (VU.map fromIntegral v))
+        PrimI8 v -> Just (WordKeys (VU.map fromIntegral v))
+        PrimU32 v -> Just (WordKeys (VU.map fromIntegral v))
+        PrimU16 v -> Just (WordKeys (VU.map fromIntegral v))
+        PrimU8 v -> Just (WordKeys (VU.map fromIntegral v))
+        PrimF64 v -> Just (WordKeys (VU.map doubleWord v))
+        PrimF32 v -> Just (WordKeys (VU.map (doubleWord . realToFrac) v))
+        PrimBit bs -> Just (WordKeys (VU.generate n (\i -> if testBitSlice bs i then 1 else 0)))
+    PackedBytesStorage (PackedBytes arr offs) ->
+        Just $ ByteKeys n $ case offs of
+            Offsets32 o -> Contig32 arr o
+            Offsets64 o -> Contig64 arr (VU.map fromIntegral o)
+    DictionaryStorage ixs props vals
+        | dictionaryIsUnique props ->
+            Just (CodeKeys n (arrayLength vals) (indexVecAt ixs))
+        | PackedBytesStorage pb <- arrayStorage vals ->
+            Just (ByteKeys n (AnyRows (packedBytesSlice pb . indexVecAt ixs)))
+    EmptyStorage | n == 0 -> Just (WordKeys VU.empty)
     _ -> Nothing
-  where
-    widen :: (Integral b, VU.Unbox b) => VU.Vector b -> Maybe Keys
-    widen = Just . WordKeys . VU.map fromIntegral
-
-packedRows :: PackedTextData -> TextRows
-packedRows p = case packedRowOffsets p of
-    Just (arr, Offs32 offs) -> Contig32 arr offs
-    Just (arr, Offs64 offs) -> Contig64 arr offs
-    Nothing -> AnyRows (packedSlice p)
-
--- | Reinterpret 64-bit words as 'Int' without copying (same width and layout).
-int64Words :: VU.Vector Int64 -> VU.Vector Int
-int64Words v@(V_Int64 (VP.Vector o l ba))
-    | finiteBitSize (0 :: Int) == 64 = V_Int (VP.Vector o l ba)
-    | otherwise = VU.map fromIntegral v
-
-word64Words :: VU.Vector Word64 -> VU.Vector Int
-word64Words v@(V_Word64 (VP.Vector o l ba))
-    | finiteBitSize (0 :: Int) == 64 = V_Int (VP.Vector o l ba)
-    | otherwise = VU.map fromIntegral v
+columnKeys _ = Nothing
 
 -- | Equal doubles share a word: @-0.0@ joins @0.0@ and every NaN is one value.
 doubleWord :: Double -> Int

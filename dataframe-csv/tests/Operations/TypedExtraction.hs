@@ -267,7 +267,7 @@ testInferredMatchesSchema = TestLabel "typed_inferred_matches_schema" $
             explicit <- D.readCsvWithOpts (withSchema schema defaultReadOptions) path
             assertEqual "inferred == explicit schema" explicit inferred
 
--- An inferred string column freezes to a 'PackedText', values identical.
+-- An inferred string column freezes to packed text, values identical.
 testTextFreezesPacked :: Test
 testTextFreezesPacked = TestLabel "typed_text_freezes_packed" $
     TestCase $
@@ -276,7 +276,9 @@ testTextFreezesPacked = TestLabel "typed_text_freezes_packed" $
             case getColumn "b" df of
                 Nothing -> assertFailure "missing text column"
                 Just col -> do
-                    assertBool "text column is PackedText" (DI.isPackedText col)
+                    assertBool
+                        "text column is packed text"
+                        ("PackedBytes" == drop 1 (dropWhile (/= ':') (DI.columnStorageDescription col)))
                     assertEqual "values equal" (DI.fromList @T.Text ["x", "y"]) col
 
 -- The in-memory entry point must agree with the file-based one.

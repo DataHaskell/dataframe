@@ -15,7 +15,7 @@ import qualified Data.Text as T
 import DataFrame.Expression.Operators
 import qualified DataFrame.Functions as F
 import qualified DataFrame.IO.CSV as Csv
-import DataFrame.Internal.Column (Column (..))
+import DataFrame.Internal.Column (columnStorageDescription)
 import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Lazy as L
 import qualified DataFrame.Operations.Aggregation as Agg
@@ -162,9 +162,13 @@ streamingKeepsTextPacked =
             df <-
                 L.run
                     (L.scanCsvStreaming schema (T.pack path))
-            case D.unsafeGetColumn "station" df of
-                PackedText{} -> pure ()
-                _ -> assertFailure "expected the CSV text column to stay packed"
+            assertBool
+                "expected the CSV text column to stay packed"
+                ( "PackedBytes"
+                    == drop
+                        1
+                        (dropWhile (/= ':') (columnStorageDescription (D.unsafeGetColumn "station" df)))
+                )
 
 -- | Streaming groupBy + aggregate (min/mean/max/sum/count) matches eager.
 streamingGroupByAggregateMatchesEager :: Test

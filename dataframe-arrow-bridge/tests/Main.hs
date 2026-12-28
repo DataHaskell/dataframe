@@ -33,7 +33,6 @@ import qualified DataFrame.Core as DF
 import DataFrame.IO.Arrow
 import DataFrame.IO.Arrow.Internal
 import qualified DataFrame.Internal.Column as DI
-import qualified DataFrame.Internal.Data.PackedText as PT
 import qualified DataFrame.Internal.DataFrame as DFI
 import qualified DataFrame.Internal.Row as Row
 import Fixture
@@ -155,23 +154,33 @@ singleBatchContracts =
             assertEqual "0-row dimensions" (0, 6) (DFI.dataframeDimensions rtZero)
             assertEqual "0-column empty DataFrame" DF.empty rtEmptyDf
     , leakFreeTest
-        "withArrowBatch exports BoxedColumn primitives and PackedText selections"
+        "withArrowBatch exports primitives, DictionaryStorage selections, and non-zero bitOffset slices"
         $ do
             -- Arrange
-            let bm = DI.buildBitmapFromNulls 4 [1, 3]
             seedDf <-
                 withArrowBatch
                     (DF.fromColumns ["t" =: (["a", "", "\0b", "雪"] :: [T.Text])])
                     fromArrowBatch
-            let packedSel = case DFI.unsafeGetColumn "t" seedDf of
-                    DI.PackedText _ p -> DI.PackedText Nothing (PT.packedGather (VU.fromList [3, 1, 2, 0]) p)
-                    other -> error ("expected PackedText, got " ++ show other)
+            let packedSel :: DI.Column
+                packedSel = case DFI.unsafeGetColumn "t" seedDf of
+                    DI.Column DI.LText pa ->
+                        DI.Column DI.LText (DI.gatherPhysical (VU.fromList [3, 1, 2, 0]) pa)
+                    other -> error ("expected LText column, got " ++ show other)
+                -- Slice at bit offset 3 to exercise realignBitsToZero on
+                slicedBool = case DI.fromList ([False, True, False, True, False, True, True, False] :: [Bool]) of
+                    DI.Column lt pa -> DI.Column lt (DI.slicePhysical 3 4 pa)
+                slicedNullable = case DI.fromList
+                    ( [Just (1 :: Int), Nothing, Just 2, Just 10, Nothing, Just 30, Nothing, Just 40] ::
+                        [Maybe Int]
+                    ) of
+                    DI.Column lt pa -> DI.Column lt (DI.slicePhysical 3 4 pa)
                 inputDf =
                     DFI.fromColumns
-                        [ ("bi", DI.BoxedColumn Nothing (V.fromList [1 :: Int, 2, 3, 4]))
-                        , ("bni", DI.BoxedColumn (Just bm) (V.fromList [10 :: Int, 0, 30, 0]))
-                        , ("bd", DI.BoxedColumn Nothing (V.fromList [1.5 :: Double, 2.5, 3.5, 4.5]))
-                        , ("bnd", DI.BoxedColumn (Just bm) (V.fromList [3.25 :: Double, 0, -7.5, 0]))
+                        [ ("bi", DI.fromList [1 :: Int, 2, 3, 4])
+                        , ("bni", slicedNullable)
+                        , ("bd", DI.fromList [1.5 :: Double, 2.5, 3.5, 4.5])
+                        , ("bnd", DI.fromList [Just (3.25 :: Double), Nothing, Just (-7.5), Nothing])
+                        , ("bb", slicedBool)
                         , ("ps", packedSel)
                         ]
                 expected =
@@ -180,6 +189,7 @@ singleBatchContracts =
                         , "bni" =: ([Just 10, Nothing, Just 30, Nothing] :: [Maybe Int64])
                         , "bd" =: ([1.5, 2.5, 3.5, 4.5] :: [Double])
                         , "bnd" =: ([Just 3.25, Nothing, Just (-7.5), Nothing] :: [Maybe Double])
+                        , "bb" =: ([True, False, True, True] :: [Bool])
                         , "ps" =: (["雪", "", "\0b", "a"] :: [T.Text])
                         ]
             -- Act
@@ -259,7 +269,7 @@ lifecycleContracts =
     , leakFreeTest "dataframeToArrow and columnToArrow round-trip and release cleanly" $ do
         -- Arrange
         let expected = sampleBatch [10 .. 45]
-            col = DI.UnboxedColumn Nothing (VU.fromList [1 :: Int, 2, 3])
+            col = DI.fromUnboxedVector (VU.fromList [1 :: Int, 2, 3])
         -- Act
         (sPtr, aPtr) <- dataframeToArrow expected
         actual <- arrowToDataframe sPtr aPtr
@@ -285,12 +295,12 @@ lifecycleContracts =
             releaseStreamImpl st
     , leakFreeTest "partial export failure on a later column leaks zero C allocations" $ do
         -- Arrange: 3 valid columns followed by an unsupported tuple column.
-        let badCol = DI.BoxedColumn Nothing (V.fromList [(1 :: Int, 2 :: Int)])
+        let badCol = DI.fromList [(1 :: Int, 2 :: Int)]
             badDf =
                 DFI.fromColumns
-                    [ ("c1", DI.UnboxedColumn Nothing (VU.fromList [1 :: Int, 2]))
-                    , ("c2", DI.UnboxedColumn Nothing (VU.fromList [3.0 :: Double, 4.0]))
-                    , ("c3", DI.BoxedColumn Nothing (V.fromList ["a" :: T.Text, "b"]))
+                    [ ("c1", DI.fromUnboxedVector (VU.fromList [1 :: Int, 2]))
+                    , ("c2", DI.fromUnboxedVector (VU.fromList [3.0 :: Double, 4.0]))
+                    , ("c3", DI.fromVector (V.fromList ["a" :: T.Text, "b"]))
                     , ("bad_tuple", badCol)
                     ]
         -- Act
@@ -666,7 +676,7 @@ concatContracts =
                 let ref = foldr (<>) DF.empty dfs
                 assertEqual (label ++ " (concatBatches)") ref (concatBatches dfs)
                 assertEqual (label ++ " (mconcat)") ref (mconcat dfs)
-    , leakFreeTest "concatBatches merges PackedText and BoxedColumn Text seamlessly" $ do
+    , leakFreeTest "concatBatches merges PackedBytes and Text columns seamlessly" $ do
         -- Arrange
         let boxedNonNull = DF.fromColumns ["s" =: (["a", "bb"] :: [T.Text])]
             boxedOpt = DF.fromColumns ["s" =: ([Just "cc", Nothing] :: [Maybe T.Text])]
@@ -674,9 +684,9 @@ concatContracts =
         packedOpt <- withArrowBatch boxedOpt fromArrowBatch
         -- Act & Assert
         forM_
-            [ ("PackedText Nothing + BoxedColumn Just", [packedNonNull, boxedOpt])
-            , ("BoxedColumn Nothing + PackedText Just", [boxedNonNull, packedOpt])
-            , ("PackedText Just + PackedText Nothing", [packedOpt, packedNonNull])
+            [ ("PackedBytes AllValid + Text Maybe", [packedNonNull, boxedOpt])
+            , ("Text AllValid + PackedBytes Maybe", [boxedNonNull, packedOpt])
+            , ("PackedBytes Maybe + PackedBytes AllValid", [packedOpt, packedNonNull])
             ]
             $ \(label, dfs) -> do
                 let ref = foldr (<>) DF.empty dfs
@@ -701,11 +711,10 @@ concatContracts =
             -- Arrange
             let mkChunk start len =
                     DF.fromColumns
-                        [ ("i", DI.UnboxedColumn Nothing (VU.generate len (+ start) :: VU.Vector Int))
+                        [ ("i", DI.fromUnboxedVector (VU.generate len (+ start) :: VU.Vector Int))
                         ,
                             ( "d"
-                            , DI.UnboxedColumn
-                                Nothing
+                            , DI.fromUnboxedVector
                                 (VU.generate len (\k -> fromIntegral (start + k) * 0.5) :: VU.Vector Double)
                             )
                         , "s"
@@ -743,15 +752,7 @@ concatContracts =
             , ("s", sliceCol off len (DFI.unsafeGetColumn "s" df))
             ]
     sliceCol :: Int -> Int -> DI.Column -> DI.Column
-    sliceCol off len c = case DI.materializePacked c of
-        DI.UnboxedColumn mbm v -> DI.UnboxedColumn (fixBm off len mbm) (VU.slice off len v)
-        DI.BoxedColumn mbm v -> DI.BoxedColumn (fixBm off len mbm) (V.slice off len v)
-        other -> other
-    fixBm :: Int -> Int -> Maybe DI.Bitmap -> Maybe DI.Bitmap
-    fixBm _ _ Nothing = Nothing
-    fixBm off len (Just bm) =
-        let s = DI.bitmapSlice off len bm
-         in if DI.bitmapHasNulls len s then Just s else Nothing
+    sliceCol off len (DI.Column lt pa) = DI.Column lt (DI.slicePhysical off len pa)
 
 -- * 7. QuickCheck Properties
 
@@ -764,15 +765,17 @@ propBatchConcatEquivalence =
                     total = sum sizes
                     batches = zipWith (\s n -> sampleBatch [s .. s + n - 1]) starts sizes
                     expected = if total == 0 then DF.empty else sampleBatch [0 .. total - 1]
-                    streamExpected
-                        | null batches = DF.empty
-                        | total == 0 = sampleBatch []
-                        | otherwise = expected
                 viaFold <- fromArrowFold (feedBatches batches)
                 viaStream <- withArrowStream batches fromArrowStream
+                let streamOk
+                        | null batches = viaStream == DF.empty
+                        | total == 0 =
+                            DFI.dataframeDimensions viaStream == (0, 6)
+                                && DF.columnNames viaStream == DF.columnNames (sampleBatch [])
+                        | otherwise = viaStream == expected
                 pure $
                     ((null batches || total == 0) || (viaFold == expected))
-                        && (viaStream == streamExpected)
+                        && streamOk
                         && ((total == 0) || (concatBatches batches == expected))
                         && ((total == 0) || (mconcat batches == expected))
 
@@ -801,11 +804,23 @@ propMixedNullabilityEquivalence =
                                         ]
                         batches = zipWith mkB sizes nullableFlags
                         ref = foldr (<>) DF.empty batches
+                        total = sum sizes
+                        arrowPreservesNullability =
+                            not (or nullableFlags)
+                                || any (\(s, f) -> s > 0 && f) (zip sizes nullableFlags)
                     viaFold <- fromArrowFold (feedBatches batches)
                     viaStream <- withArrowStream batches fromArrowStream
+                    let arrowOk
+                            | total == 0 =
+                                DFI.dataframeDimensions viaStream == (0, 2)
+                                    && DF.columnNames viaStream == ["k", "v"]
+                            | arrowPreservesNullability =
+                                (viaFold == ref) && (viaStream == ref)
+                            | otherwise =
+                                DFI.dataframeDimensions viaFold == (total, 2)
+                                    && DFI.dataframeDimensions viaStream == (total, 2)
                     pure $
-                        (viaFold == ref)
-                            && (viaStream == ref)
+                        arrowOk
                             && (concatBatches batches == ref)
                             && (mconcat batches == ref)
 

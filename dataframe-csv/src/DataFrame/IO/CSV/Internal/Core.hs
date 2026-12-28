@@ -265,7 +265,7 @@ assembleDataFrame csv header layout results =
                 , bcNeedsTypePass built
                 ]
         colIndices = M.fromList (zip (Vector.toList columnNames) [0 ..])
-        df = DataFrame cols colIndices (rlNumRow layout, numKept) M.empty
+        df = DataFrame cols colIndices (rlNumRow layout, numKept)
         resolveMode = effectiveSafeRead (safeRead opts) (safeReadOverrides opts)
         df' =
             if S.null deferredSchemaCols
@@ -281,4 +281,4 @@ assembleDataFrame csv header layout results =
 
 -- | An empty 'DataFrame', for input with no delimiters.
 emptyDataFrame :: DataFrame
-emptyDataFrame = DataFrame Vector.empty M.empty (0, 0) M.empty
+emptyDataFrame = DataFrame Vector.empty M.empty (0, 0)

@@ -18,7 +18,6 @@ import qualified DataFrame as D
 import DataFrame.Expression.Operators ((./=.), (.==.))
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Internal.Column as DI
-import DataFrame.Internal.Data.PackedText (mkPackedContiguous)
 import DataFrame.Internal.DataFrame (unsafeGetColumn)
 import qualified DataFrame.Operations.Aggregation as Agg
 import Test.HUnit
@@ -45,14 +44,17 @@ arrayFromBytes ws = A.run $ do
     zipWithM_ (A.unsafeWrite m) [0 ..] ws
     pure m
 
--- Build a PackedText column directly from raw UTF-8 bytes + offsets.
+-- Build a packed text column directly from raw UTF-8 bytes + offsets.
 packedFromTexts :: [T.Text] -> DI.Column
 packedFromTexts ts =
     let bytess = map (B.unpack . encodeUtf8) ts
         flat = concat bytess
         offs = scanl (+) 0 (map length bytess)
         arr = arrayFromBytes flat
-     in DI.PackedText Nothing (mkPackedContiguous arr (VU.fromList offs))
+     in DI.mkTextColumn
+            (length ts)
+            DI.AllValid
+            (DI.mkPackedBytes arr (VU.fromList offs))
 
 boxedFromTexts :: [T.Text] -> DI.Column
 boxedFromTexts = DI.fromList
@@ -119,13 +121,18 @@ joinParity = TestCase $ do
         joinedB = D.innerJoin ["k"] lhsB rhs
     assertBool "inner join parity" (joinedP == joinedB)
 
+isPackedStorage :: DI.Column -> Bool
+isPackedStorage col =
+    let desc = drop 1 (dropWhile (/= ':') (DI.columnStorageDescription col))
+     in desc == "PackedBytes" || take 5 desc == "Dict("
+
 -- A gather on a packed column stays packed and equals the boxed gather.
 gatherPreservesPacked :: Test
 gatherPreservesPacked = TestCase $ do
     let ixs = VU.fromList [9, 0, 0, 5, 7, 2, 3 :: Int]
         gp = DI.atIndicesStable ixs packedCol
         gb = DI.atIndicesStable ixs boxedCol
-    assertBool "gathered packed stays PackedText" (DI.isPackedText gp)
+    assertBool "gathered packed stays PackedBytes/Dict" (isPackedStorage gp)
     assertBool "gathered packed == gathered boxed" (gp == gb)
     assertEqual
         "gathered packed toList == boxed"
@@ -139,7 +146,7 @@ sortPreservesPacked = TestCase $ do
         sortedB = D.sortBy [D.Asc (F.text "k")] boxedDf
     assertBool
         "sorted packed column stays PackedText"
-        (DI.isPackedText (unsafeGetColumn "k" sortedP))
+        (isPackedStorage (unsafeGetColumn "k" sortedP))
     assertBool "sorted packed == sorted boxed" (sortedP == sortedB)
 
 -- A left join on a packed right column stays packed and equals boxed.
@@ -161,7 +168,7 @@ leftJoinSentinelPreservesPacked = TestCase $ do
         joinedB = D.leftJoin ["k"] lhsB rhsB
     assertBool
         "left-joined packed right column stays PackedText"
-        (DI.isPackedText (unsafeGetColumn "v" joinedP))
+        (isPackedStorage (unsafeGetColumn "v" joinedP))
     assertBool "left join packed == boxed" (joinedP == joinedB)
 
 -- A slice of a packed column stays packed instead of decoding to Text.
@@ -169,7 +176,7 @@ slicePreservesPacked :: Test
 slicePreservesPacked = TestCase $ do
     let sp = DI.sliceColumn 3 4 packedCol
         sb = DI.sliceColumn 3 4 boxedCol
-    assertBool "sliced packed stays PackedText" (DI.isPackedText sp)
+    assertBool "sliced packed stays PackedText" (isPackedStorage sp)
     assertBool "sliced packed == sliced boxed" (sp == sb)
     assertEqual
         "sliced packed toList == boxed"
@@ -181,7 +188,7 @@ takeLastPreservesPacked :: Test
 takeLastPreservesPacked = TestCase $ do
     let tp = DI.takeLastColumn 3 packedCol
         tb = DI.takeLastColumn 3 boxedCol
-    assertBool "takeLast packed stays PackedText" (DI.isPackedText tp)
+    assertBool "takeLast packed stays PackedText" (isPackedStorage tp)
     assertEqual
         "takeLast packed toList == boxed"
         (DI.toList @T.Text tb)
@@ -204,9 +211,10 @@ kernelRowBytes =
 
 packedFromBytes :: [[Word8]] -> DI.Column
 packedFromBytes rows =
-    DI.PackedText
-        Nothing
-        ( mkPackedContiguous
+    DI.mkTextColumn
+        (length rows)
+        DI.AllValid
+        ( DI.mkPackedBytes
             (arrayFromBytes (concat rows))
             (VU.fromList (scanl (+) 0 (map length rows)))
         )
@@ -216,13 +224,14 @@ eqLiteralKernelParity :: Test
 eqLiteralKernelParity = TestCase $ do
     let base = D.fromColumns [("k", packedFromBytes kernelRowBytes)]
         sorted = D.sortBy [D.Asc (F.text "k")] base
-        boxed df = D.fromColumns [("k", DI.materializePacked (unsafeGetColumn "k" df))]
+        boxed df =
+            D.fromColumns [("k", DI.fromList (DI.toList @T.Text (unsafeGetColumn "k" df)))]
         lits = ["apple", "", "café", "日本語", "\xFFFD", "caf", "missing"] :: [T.Text]
         result :: D.DataFrame -> D.Expr Bool -> [Bool]
         result df e = DI.toList @Bool (unsafeGetColumn "r" (D.derive "r" e df))
     assertBool
         "sorted payload stays PackedText"
-        (DI.isPackedText (unsafeGetColumn "k" sorted))
+        (isPackedStorage (unsafeGetColumn "k" sorted))
     sequence_
         [ assertEqual
             (label ++ " " ++ show lit)

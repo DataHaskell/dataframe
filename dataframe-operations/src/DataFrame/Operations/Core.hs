@@ -32,7 +32,6 @@ module DataFrame.Operations.Core (
     describeColumns,
     valueCounts,
     valueProportions,
-    showDerivedExpressions,
 
     -- * Folds & matrix/vector conversions
     fold,
@@ -56,7 +55,6 @@ import qualified Data.Vector.Generic as VG
 import qualified Data.Vector.Unboxed as VU
 
 import Control.Exception (throw)
-import Data.Bits (popCount)
 import Data.Either
 import qualified Data.Foldable as Fold
 import Data.Function (on, (&))
@@ -70,21 +68,21 @@ import DataFrame.Internal.Column (
     columnLength,
     columnTypeString,
     fromList,
+    fromUnboxedVector,
     fromVector,
-    materializeMerged,
-    materializePacked,
-    mergedHead,
     toDoubleVector,
     toFloatVector,
     toIntVector,
     toUnboxedVector,
     toVector,
  )
+import DataFrame.Internal.Column.Bits (validityNullCount)
+import DataFrame.Internal.Column.Logical (LogicalType (..), logicalTypeRep)
+import DataFrame.Internal.Column.Physical (PhysicalArray (..))
 import DataFrame.Internal.DataFrame (
     DataFrame (..),
     columnIndices,
     columnNames,
-    derivingExpressions,
     empty,
     fromColumns,
     getColumn,
@@ -189,7 +187,7 @@ insertUnboxedVector ::
     -- | DataFrame to add the column to
     DataFrame ->
     DataFrame
-insertUnboxedVector name xs = insertColumn name (UnboxedColumn Nothing xs)
+insertUnboxedVector name xs = insertColumn name (fromUnboxedVector xs)
 
 -- 'insertColumn' is now defined in "DataFrame.Internal.DataFrame".
 
@@ -246,7 +244,7 @@ describeColumns df =
             [ColumnInfo]
     indexMap = M.fromList (map (\(a, b) -> (b, a)) $ M.toList (columnIndices df))
     columnName i = M.lookup i indexMap
-    go acc i col@(BoxedColumn _bm (_c :: V.Vector a)) =
+    go acc i col =
         let
             cname = columnName i
             countNulls = nulls col
@@ -261,38 +259,25 @@ describeColumns df =
                         countNulls
                         columnType
                         : acc
-    go acc i col@(UnboxedColumn _bm _c) =
-        let
-            cname = columnName i
-            countNulls = nulls col
-            columnType = T.pack $ columnTypeString col
-         in
-            if isNothing cname
-                then acc
-                else
-                    ColumnInfo
-                        (fromMaybe "" cname)
-                        (columnLength col - countNulls)
-                        countNulls
-                        columnType
-                        : acc
-    go acc i col@(PackedText _ _) = go acc i (materializePacked col)
-    go acc i col@(MergedColumn _ _) = go acc i (materializeMerged col)
 
 nulls :: Column -> Int
-nulls (BoxedColumn (Just bm) xs) =
-    let n = VG.length xs
-     in n - VU.foldl' (\acc b -> acc + popCount b) 0 bm
-nulls (BoxedColumn Nothing (xs :: V.Vector a)) = case testEquality (typeRep @a) (typeRep @T.Text) of
-    Just Refl -> VG.length $ VG.filter isNullish xs
-    Nothing -> case testEquality (typeRep @a) (typeRep @String) of
-        Just Refl -> VG.length $ VG.filter (isNullish . T.pack) xs
-        Nothing -> 0
-nulls (UnboxedColumn (Just bm) xs) =
-    let n = VG.length xs
-     in n - VU.foldl' (\acc b -> acc + popCount b) 0 bm
-nulls c@(PackedText _ _) = nulls (materializePacked c)
-nulls _ = 0
+nulls col@(Column lt pa) =
+    let nc = validityNullCount (arrayLength pa) (arrayValidity pa)
+     in if nc > 0
+            then nc
+            else case testEquality (logicalTypeRep lt) (typeRep @T.Text) of
+                Just Refl ->
+                    either
+                        (const 0)
+                        (VG.length . VG.filter isNullish)
+                        (toVector @T.Text @V.Vector col)
+                Nothing -> case testEquality (logicalTypeRep lt) (typeRep @String) of
+                    Just Refl ->
+                        either
+                            (const 0)
+                            (VG.length . VG.filter (isNullish . T.pack))
+                            (toVector @String @V.Vector col)
+                    Nothing -> 0
 
 -- 'fromColumns' is now defined in "DataFrame.Internal.DataFrame".
 
@@ -463,7 +448,7 @@ columnAsUnboxedVector (Col name) df = case getColumn name df of
         Left $
             ColumnsNotFoundException
                 [name]
-                "columnAsFloatVector"
+                "columnAsUnboxedVector"
                 (M.keys $ columnIndices df)
 columnAsUnboxedVector expr df = case interpret df expr of
     Left e -> throw e
@@ -476,29 +461,3 @@ columnAsUnboxedVector expr df = case interpret df expr of
 -- | Get a specific column as a list; the type comes from type application.
 columnAsList :: forall a. (Columnable a) => Expr a -> DataFrame -> [a]
 columnAsList expr df = either throw V.toList (columnAsVector expr df)
-
--- TODO: mchavinda - Expand out these expressions if possible.
-showDerivedExpressions :: DataFrame -> [NamedExpr]
-showDerivedExpressions df =
-    let exprs = derivingExpressions df
-        names = columnNames df
-        toNamedExpr name = case M.lookup name exprs of
-            Just uexpr -> (name, uexpr)
-            Nothing -> (name, identityExpr name)
-     in map toNamedExpr names
-  where
-    identityExpr name = case getColumn name df of
-        Just (BoxedColumn (Just _) (_ :: V.Vector a)) -> SomeExpr (Col @(Maybe a) name)
-        Just (BoxedColumn Nothing (_ :: V.Vector a)) -> SomeExpr (Col @a name)
-        Just (UnboxedColumn (Just _) (_ :: VU.Vector a)) -> SomeExpr (Col @(Maybe a) name)
-        Just (UnboxedColumn Nothing (_ :: VU.Vector a)) -> SomeExpr (Col @a name)
-        Just (PackedText (Just _) _) -> SomeExpr (Col @(Maybe T.Text) name)
-        Just (PackedText Nothing _) -> SomeExpr (Col @T.Text name)
-        Just c@(MergedColumn _ _) -> case mergedHead c of
-            BoxedColumn (Just _) (_ :: V.Vector a) -> SomeExpr (Col @(Maybe a) name)
-            BoxedColumn Nothing (_ :: V.Vector a) -> SomeExpr (Col @a name)
-            _ ->
-                error $
-                    "showDerivedExpressions: merged column did not materialize boxed: "
-                        ++ T.unpack name
-        Nothing -> error $ "showDerivedExpressions: column not found: " ++ T.unpack name

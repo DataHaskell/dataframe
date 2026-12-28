@@ -1,31 +1,65 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE ExplicitNamespaces #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | The aggregation fast-path planner: recognises supported aggregate shapes.
+-- | General AST aggregate decomposition and atomic 'AggSpec' planner. Walks
 module DataFrame.Internal.Aggregation.Plan (
-    AggPlan (..),
-    planAgg,
-    MomentPlan (..),
-    planMoments,
+    NumericSource (..),
+    AggSpec (..),
+    AggAtom (..),
+    perWorkerByteBudget,
+    streamTopKMax,
+    decomposeAggExprs,
+    planAggSpec,
+    aggStateBytes,
+    isTier2Spec,
+    isSingletonIdentitySpec,
+    evalNumSourceAt,
+    evalNumSourceMorsel,
+    cleanDoubleVector,
 ) where
 
-import Data.Int (Int16, Int32, Int64, Int8)
-import qualified Data.Map.Strict as M
-import Data.Maybe (isJust)
+import Control.Monad.ST (ST)
+import qualified Data.Map.Strict as MS
 import qualified Data.Text as T
 import Data.Type.Equality (TestEquality (..), type (:~:) (Refl))
 import qualified Data.Vector.Unboxed as VU
+import qualified Data.Vector.Unboxed.Mutable as VUM
+import Type.Reflection (SomeTypeRep (..), Typeable, typeRep)
 
 import DataFrame.Internal.Aggregation.Kernel.Distinct (distinctSupported)
-import DataFrame.Internal.Aggregation.Reduction (Reduction (..))
-import DataFrame.Internal.Column.Base (Column (..))
+import DataFrame.Internal.Column.Base (
+    Column (..),
+    columnLength,
+    columnValidity,
+    viewDoubleColumn,
+    viewIntColumn,
+ )
+import DataFrame.Internal.Column.Bits (
+    BitSlice,
+    ValidityMask (..),
+    allZerosBitSlice,
+ )
+import DataFrame.Internal.Column.Conversion (toDoubleVector)
+import DataFrame.Internal.Column.Logical (
+    Columnable,
+    LogicalType (..),
+    PrimitiveTag (..),
+ )
+import DataFrame.Internal.Column.Physical (
+    PhysicalArray (..),
+    PhysicalStorage (..),
+    PrimitiveBuffer (..),
+    materializeWrappers,
+    primI64ToIntVec,
+ )
 import DataFrame.Internal.DataFrame (
-    DataFrame (derivingExpressions),
-    GroupedDataFrame (..),
+    DataFrame,
     getColumn,
  )
 import DataFrame.Internal.Expression (
@@ -34,253 +68,434 @@ import DataFrame.Internal.Expression (
     BinOpId (..),
     BinaryOp (binaryId),
     Expr (..),
+    NamedExpr,
     OpRef (..),
     SomeExpr (..),
     UnOpId (..),
     UnaryOp (unaryId),
  )
-import Type.Reflection (Typeable, typeRep)
 
--- | The plan 'planAgg' produces for a recognised output expression.
-data AggPlan
-    = -- | A single scatter reduction over one named column.
-      PlanScatter Reduction T.Text
-    | -- | @max a - min b@ (Q7): two scatters then a vectorized combine.
-      PlanMaxMinusMin T.Text T.Text
-    | -- | Holistic median over one named column.
-      PlanMedian T.Text
-    | -- | Exact distinct count over one named column.
-      PlanCountDistinct T.Text
-    | -- | Largest (True) or smallest (False) k values over a numeric column.
-      PlanTopK !Bool !Int !T.Text
-    | -- | Non-null count over any column type (PackedText, Boxed, Unboxed).
-      PlanCount !T.Text
-    | -- | Lexicographic maximum (True) or minimum (False) of clean PackedText.
-      PlanTextExtrema !Bool !T.Text
-    | -- | Fused scatter reduction over @toDouble col@ for unboxed numerics.
-      PlanScatterToDouble !Reduction !T.Text
+-- | Per-worker accumulator byte budget for dense direct aggregation (4 MiB
+perWorkerByteBudget :: Int
+perWorkerByteBudget = 4 * 1024 * 1024
 
--- | Plan a named output expression, or 'Nothing' if the shape is unsupported.
-planAgg :: GroupedDataFrame -> SomeExpr -> Maybe AggPlan
-planAgg gdf (SomeExpr (expr :: Expr a)) = case expr of
-    Agg (FoldAgg (Builtin tag) _ _) (Col name) -> foldPlan tag name
-    Agg (FoldAgg (Builtin tag) _ _) (Unary op (Col name))
-        | Builtin UToDouble <- unaryId op -> foldToDoublePlan tag name
-    Agg (MergeAgg (Builtin tag) _ _ _ _) (Col name) -> mergePlan tag name
-    Agg (MergeAgg (Builtin tag) _ _ _ _) (Unary op (Col name))
-        | Builtin UToDouble <- unaryId op -> mergeToDoublePlan tag name
-    Agg (CollectAgg (Builtin tag) _) (Col name) -> collectPlan tag name
-    Agg (CollectAgg (Builtin tag) _) (Unary op (Col name))
-        | Builtin UToDouble <- unaryId op -> collectToDoublePlan tag name
-    Binary
-        op
-        (Agg (FoldAgg (Builtin AMaximum) Nothing _) (Col a))
-        (Agg (FoldAgg (Builtin AMinimum) Nothing _) (Col b))
-            | Builtin BSub <- binaryId op -> requireBoth a b (PlanMaxMinusMin a b)
+-- | Maximum @k@ for fixed-state streaming @topK@ / @bottomK@.
+streamTopKMax :: Int
+streamTopKMax = 8
+
+-- | First-order row-level numeric expression evaluated vectorized per L1 morsel
+data NumericSource
+    = SrcInt !(VU.Vector Int)
+    | SrcDouble !(VU.Vector Double)
+    | SrcPrimCast !PrimitiveBuffer
+    | SrcMulDouble !NumericSource !NumericSource
+
+-- | Evaluate a 'NumericSource' at a single row index (used by fallback slice
+evalNumSourceAt :: NumericSource -> Int -> Double
+evalNumSourceAt (SrcInt v) !i = fromIntegral (VU.unsafeIndex v i)
+evalNumSourceAt (SrcDouble v) !i = VU.unsafeIndex v i
+evalNumSourceAt (SrcPrimCast pb) !i = primToDoubleAt pb i
+evalNumSourceAt (SrcMulDouble a b) !i = evalNumSourceAt a i * evalNumSourceAt b i
+{-# INLINE evalNumSourceAt #-}
+
+primToDoubleAt :: PrimitiveBuffer -> Int -> Double
+primToDoubleAt pb !i = case pb of
+    PrimI64 v -> fromIntegral (VU.unsafeIndex v i)
+    PrimI32 v -> fromIntegral (VU.unsafeIndex v i)
+    PrimI16 v -> fromIntegral (VU.unsafeIndex v i)
+    PrimI8 v -> fromIntegral (VU.unsafeIndex v i)
+    PrimU64 v -> fromIntegral (VU.unsafeIndex v i)
+    PrimU32 v -> fromIntegral (VU.unsafeIndex v i)
+    PrimU16 v -> fromIntegral (VU.unsafeIndex v i)
+    PrimU8 v -> fromIntegral (VU.unsafeIndex v i)
+    PrimF32 v -> realToFrac (VU.unsafeIndex v i)
+    PrimF64 v -> VU.unsafeIndex v i
+    PrimBit _ -> 0.0
+{-# INLINE primToDoubleAt #-}
+
+-- | Vectorized L1 morsel evaluation of a 'NumericSource' into @dst[0..hi-lo)@.
+evalNumSourceMorsel ::
+    forall s. NumericSource -> VUM.MVector s Double -> Int -> Int -> ST s ()
+evalNumSourceMorsel src dst !lo !hi = case src of
+    SrcDouble v ->
+        VU.unsafeCopy (VUM.unsafeSlice 0 len dst) (VU.unsafeSlice lo len v)
+    SrcInt v -> go 0
+      where
+        go !j
+            | j >= len = pure ()
+            | otherwise = do
+                VUM.unsafeWrite dst j (fromIntegral (VU.unsafeIndex v (lo + j)))
+                go (j + 1)
+    SrcPrimCast pb -> case pb of
+        PrimI64 v -> mapLoop (fromIntegral . VU.unsafeIndex v)
+        PrimI32 v -> mapLoop (fromIntegral . VU.unsafeIndex v)
+        PrimI16 v -> mapLoop (fromIntegral . VU.unsafeIndex v)
+        PrimI8 v -> mapLoop (fromIntegral . VU.unsafeIndex v)
+        PrimU64 v -> mapLoop (fromIntegral . VU.unsafeIndex v)
+        PrimU32 v -> mapLoop (fromIntegral . VU.unsafeIndex v)
+        PrimU16 v -> mapLoop (fromIntegral . VU.unsafeIndex v)
+        PrimU8 v -> mapLoop (fromIntegral . VU.unsafeIndex v)
+        PrimF32 v -> mapLoop (realToFrac . VU.unsafeIndex v)
+        PrimF64 v -> VU.unsafeCopy (VUM.unsafeSlice 0 len dst) (VU.unsafeSlice lo len v)
+        PrimBit _ -> VUM.set (VUM.unsafeSlice 0 len dst) 0.0
+    SrcMulDouble (SrcInt va) (SrcInt vb) -> go 0
+      where
+        go !j
+            | j >= len = pure ()
+            | otherwise = do
+                let !i = lo + j
+                    !x = fromIntegral (VU.unsafeIndex va i) * fromIntegral (VU.unsafeIndex vb i)
+                VUM.unsafeWrite dst j x
+                go (j + 1)
+    SrcMulDouble (SrcDouble va) (SrcDouble vb) -> go 0
+      where
+        go !j
+            | j >= len = pure ()
+            | otherwise = do
+                let !i = lo + j
+                VUM.unsafeWrite dst j (VU.unsafeIndex va i * VU.unsafeIndex vb i)
+                go (j + 1)
+    SrcMulDouble a b -> do
+        evalNumSourceMorsel a dst lo hi
+        tmp <- VUM.unsafeNew len
+        evalNumSourceMorsel b tmp lo hi
+        let go !j
+                | j >= len = pure ()
+                | otherwise = do
+                    x <- VUM.unsafeRead dst j
+                    y <- VUM.unsafeRead tmp j
+                    VUM.unsafeWrite dst j (x * y)
+                    go (j + 1)
+        go 0
+  where
+    !len = hi - lo
+    mapLoop :: (Int -> Double) -> ST s ()
+    mapLoop f = go 0
+      where
+        go !j
+            | j >= len = pure ()
+            | otherwise = do
+                VUM.unsafeWrite dst j (f (lo + j))
+                go (j + 1)
+    {-# INLINE mapLoop #-}
+{-# INLINE evalNumSourceMorsel #-}
+
+-- | Pure atomic aggregation specs (no composite benchmark-overfit specs).
+data AggSpec
+    = -- Algebraic (streamable / in-place hash-aggregatable)
+      SpecCountAll
+    | SpecCountValid !BitSlice
+    | SpecSumInt !(VU.Vector Int)
+    | SpecSumDouble !NumericSource
+    | SpecMeanDouble !NumericSource
+    | SpecMinInt !(VU.Vector Int)
+    | SpecMaxInt !(VU.Vector Int)
+    | SpecMinDouble !NumericSource
+    | SpecMaxDouble !NumericSource
+    | SpecVarDouble !Bool !NumericSource -- True = stddev, False = variance
+    | SpecTopKDouble !Bool !Int !(VU.Vector Double) -- True = largest, k <= 8
+    | SpecTopKInt !Bool !Int !(VU.Vector Int)
+    | -- Holistic (require per-group payload runs or distinct hash sets)
+      SpecMedian !Column
+    | SpecTopKSliceDouble !Bool !Int !(VU.Vector Double) -- k > 8
+    | SpecTopKSliceInt !Bool !Int !(VU.Vector Int)
+    | SpecTextExtrema !Bool !PhysicalArray -- True = max, False = min
+    | SpecCountDistinct !Column
+
+-- | One hoisted, deduplicated atomic aggregation extracted from a user
+data AggAtom = AggAtom
+    { atomName :: !T.Text
+    , atomExpr :: !SomeExpr
+    , atomSpec :: !(Maybe AggSpec)
+    }
+
+-- | Walk all 'NamedExpr' ASTs, hoist & deduplicate atomic 'Agg' nodes into
+decomposeAggExprs ::
+    DataFrame ->
+    [NamedExpr] ->
+    ([AggAtom], [(T.Text, Either T.Text SomeExpr)])
+decomposeAggExprs df namedExprs =
+    let (residuals, (_, atomsRev, _)) = goList namedExprs (0 :: Int, [], MS.empty)
+     in (reverse atomsRev, residuals)
+  where
+    goList [] st = ([], st)
+    goList ((outName, SomeExpr (expr :: Expr a)) : rest) st =
+        let (res, st') = case expr of
+                -- Bare atomic Agg: reuse outName directly (zero
+                Agg{} ->
+                    let (aname, st1) = internAtom (Just outName) (SomeExpr expr) st
+                     in (Left aname, st1)
+                -- Bare Col or Lit: no atoms needed, leave as residual
+                Col{} -> (Right (SomeExpr expr), st)
+                Lit{} -> (Right (SomeExpr expr), st)
+                -- General composite expression: hoist all nested Agg nodes
+                _ ->
+                    let (expr', st1) = hoistExpr expr st
+                     in (Right (SomeExpr expr'), st1)
+            (restRes, stFinal) = goList rest st'
+         in ((outName, res) : restRes, stFinal)
+
+    hoistExpr ::
+        forall a.
+        Expr a ->
+        (Int, [AggAtom], MS.Map (String, SomeTypeRep) T.Text) ->
+        (Expr a, (Int, [AggAtom], MS.Map (String, SomeTypeRep) T.Text))
+    hoistExpr e st = case e of
+        Agg{} ->
+            let (aname, st') = internAtom Nothing (SomeExpr e) st
+             in (Col @a aname, st')
+        Unary op inner ->
+            let (inner', st') = hoistExpr inner st
+             in (Unary op inner', st')
+        Binary op l r ->
+            let (l', st1) = hoistExpr l st
+                (r', st2) = hoistExpr r st1
+             in (Binary op l' r', st2)
+        If c t f ->
+            let (c', st1) = hoistExpr c st
+                (t', st2) = hoistExpr t st1
+                (f', st3) = hoistExpr f st2
+             in (If c' t' f', st3)
+        CastExprWith tag onRes inner ->
+            let (inner', st') = hoistExpr inner st
+             in (CastExprWith tag onRes inner', st')
+        App fn arg ->
+            let (fn', st1) = hoistExpr fn st
+                (arg', st2) = hoistExpr arg st1
+             in (App fn' arg', st2)
+        _ -> (e, st)
+
+    internAtom ::
+        Maybe T.Text ->
+        SomeExpr ->
+        (Int, [AggAtom], MS.Map (String, SomeTypeRep) T.Text) ->
+        (T.Text, (Int, [AggAtom], MS.Map (String, SomeTypeRep) T.Text))
+    internAtom mPreferred se@(SomeExpr (_ :: Expr a)) (nextId, atoms, seen) =
+        let !key = (show se, SomeTypeRep (typeRep @a))
+         in case MS.lookup key seen of
+                Just existing -> (existing, (nextId, atoms, seen))
+                Nothing ->
+                    let !nm = case mPreferred of
+                            Just pref -> pref
+                            Nothing -> "__agg_atom_" <> T.pack (show nextId)
+                        !atom = AggAtom nm se (planAggSpec df se)
+                     in (nm, (nextId + 1, atom : atoms, MS.insert key nm seen))
+
+-- | Per-group accumulator byte footprint for dense streaming.
+aggStateBytes :: AggSpec -> Int
+aggStateBytes = \case
+    SpecCountAll -> 8
+    SpecCountValid _ -> 8
+    SpecSumInt _ -> 8
+    SpecSumDouble _ -> 8
+    SpecMeanDouble _ -> 16
+    SpecMinInt _ -> 8
+    SpecMaxInt _ -> 8
+    SpecMinDouble _ -> 8
+    SpecMaxDouble _ -> 8
+    SpecVarDouble _ _ -> 24
+    SpecTopKDouble _ k _ -> k * 8 + 8
+    SpecTopKInt _ k _ -> k * 8 + 8
+    _ -> maxBound
+
+-- | Holistic specs that require per-group payload runs or hash sets.
+isTier2Spec :: AggSpec -> Bool
+isTier2Spec = \case
+    SpecMedian _ -> True
+    SpecTopKSliceDouble{} -> True
+    SpecTopKSliceInt{} -> True
+    SpecTextExtrema{} -> True
+    SpecCountDistinct _ -> True
+    _ -> False
+
+-- | Whether a spec is the identity on every 1-row group.
+isSingletonIdentitySpec :: AggSpec -> Bool
+isSingletonIdentitySpec = \case
+    SpecSumInt _ -> True
+    SpecSumDouble (SrcDouble _) -> True
+    SpecMeanDouble (SrcDouble _) -> True
+    SpecMinInt _ -> True
+    SpecMaxInt _ -> True
+    SpecMinDouble (SrcDouble _) -> True
+    SpecMaxDouble (SrcDouble _) -> True
+    SpecTextExtrema{} -> True
+    _ -> False
+
+-- | Classify a single atomic 'Agg' expression into a physical 'AggSpec'.
+planAggSpec :: DataFrame -> SomeExpr -> Maybe AggSpec
+planAggSpec df (SomeExpr (expr :: Expr a)) = case expr of
+    Agg (FoldAgg (Builtin tag) _ _) arg -> planFold tag arg
+    Agg (MergeAgg (Builtin tag) _ _ _ _) arg -> planMerge tag arg
+    Agg (CollectAgg (Builtin tag) _) arg -> planCollect tag arg
     _ -> Nothing
   where
-    foldPlan tag name = case tag of
-        ASum -> require name (PlanScatter RSum name)
-        AMinimum ->
-            case require name (PlanScatter RMin name) of
-                Just p -> Just p
-                Nothing -> textExtremaPlan False name
-        AMaximum ->
-            case require name (PlanScatter RMax name) of
-                Just p -> Just p
-                Nothing -> textExtremaPlan True name
-        _ -> Nothing
-    textExtremaPlan isMax name = do
-        outputType @T.Text
-        PackedText Nothing _ <- getColumn name (fullDataframe gdf)
-        Just (PlanTextExtrema isMax name)
-    scatterToDoublePlan red name = do
-        outputType @Double
-        c <- getColumn name (fullDataframe gdf)
-        if isUnboxedAnyNumeric c then Just (PlanScatterToDouble red name) else Nothing
-    foldToDoublePlan tag name = case tag of
-        ASum -> scatterToDoublePlan RSum name
-        AMinimum -> scatterToDoublePlan RMin name
-        AMaximum -> scatterToDoublePlan RMax name
-        _ -> Nothing
-    mergeToDoublePlan tag name = case tag of
-        AMean -> scatterToDoublePlan RMean name
-        ACount -> do
-            outputType @Int
-            _ <- getColumn name (fullDataframe gdf)
-            Just (PlanCount name)
-        _ -> Nothing
-    collectToDoublePlan tag name = case tag of
-        AStddev -> scatterToDoublePlan RStd name
-        AVariance -> scatterToDoublePlan RVar name
-        _ -> Nothing
-    mergePlan tag name = case tag of
-        AMean -> outputType @Double >> require name (PlanScatter RMean name)
-        ACount -> do
-            outputType @Int
-            case require name (PlanScatter RCount name) of
-                Just p -> Just p
-                Nothing -> do
-                    _ <- getColumn name (fullDataframe gdf)
-                    Just (PlanCount name)
-        ACountDistinct -> do
-            outputType @Int
-            c <- getColumn name (fullDataframe gdf)
-            if distinctSupported c then Just (PlanCountDistinct name) else Nothing
-        ATopK k
-            | k >= 1 && k <= 64 -> topKPlan True k name
-        ABottomK k
-            | k >= 1 && k <= 64 -> topKPlan False k name
-        _ -> Nothing
-    topKPlan largest k name = do
-        c <- getColumn name (fullDataframe gdf)
-        case c of
-            UnboxedColumn Nothing (_ :: VU.Vector e)
-                | Just Refl <- testEquality (typeRep @e) (typeRep @Double) ->
-                    outputType @[Double] >> Just (PlanTopK largest k name)
-                | Just Refl <- testEquality (typeRep @e) (typeRep @Int) ->
-                    outputType @[Int] >> Just (PlanTopK largest k name)
-            _ -> Nothing
     outputType :: forall t. (Typeable t) => Maybe ()
     outputType = case testEquality (typeRep @a) (typeRep @t) of
         Just Refl -> Just ()
         Nothing -> Nothing
-    collectPlan tag name = case tag of
-        AStddev -> require name (PlanScatter RStd name)
-        AVariance -> require name (PlanScatter RVar name)
-        AMedian -> require name (PlanMedian name)
-        _ -> Nothing
-    require name plan = colUnboxedNumeric name >> Just plan
-    requireBoth a b plan = colUnboxedNumeric a >> colUnboxedNumeric b >> Just plan
-    colUnboxedNumeric name = case getColumn name (fullDataframe gdf) of
-        Just c | isUnboxedNumeric c -> Just ()
-        _ -> Nothing
 
--- | The matcher only fires on non-null unboxed Int/Double columns.
-isUnboxedNumeric :: Column -> Bool
-isUnboxedNumeric = \case
-    UnboxedColumn Nothing (_ :: VU.Vector a) ->
-        case testEquality (typeRep @a) (typeRep @Int) of
-            Just Refl -> True
-            Nothing -> case testEquality (typeRep @a) (typeRep @Double) of
-                Just Refl -> True
-                Nothing -> False
-    _ -> False
-
--- | Non-null unboxed numeric columns convertible to 'Double' without boxing.
-isUnboxedAnyNumeric :: Column -> Bool
-isUnboxedAnyNumeric = \case
-    UnboxedColumn Nothing (_ :: VU.Vector a) ->
-        or
-            [ isJust (testEquality (typeRep @a) (typeRep @Int))
-            , isJust (testEquality (typeRep @a) (typeRep @Int8))
-            , isJust (testEquality (typeRep @a) (typeRep @Int16))
-            , isJust (testEquality (typeRep @a) (typeRep @Int32))
-            , isJust (testEquality (typeRep @a) (typeRep @Int64))
-            , isJust (testEquality (typeRep @a) (typeRep @Float))
-            , isJust (testEquality (typeRep @a) (typeRep @Double))
-            ]
-    _ -> False
-
--- | A recognised moment aggregate group: six sufficient-statistic columns.
-data MomentPlan = MomentPlan
-    { mpColX :: T.Text
-    , mpColY :: T.Text
-    , mpNName :: T.Text
-    , mpSxName :: T.Text
-    , mpSyName :: T.Text
-    , mpSxxName :: T.Text
-    , mpSyyName :: T.Text
-    , mpSxyName :: T.Text
-    }
-
--- | The shape of a sum's argument: linear in one base column, or a product.
-data Term
-    = Lin T.Text
-    | Prod T.Text T.Text
-    deriving (Eq, Ord, Show)
-
--- | Recognise the moment shape across a whole @aggregate@ list.
-planMoments :: GroupedDataFrame -> [(T.Text, SomeExpr)] -> Maybe MomentPlan
-planMoments gdf aggs
-    | length aggs /= 6 = Nothing
-    | otherwise = do
-        let exprs = derivingExpressions (fullDataframe gdf)
-        roles <- traverse (classify exprs) aggs
-        let names = M.fromList [(r, nm) | (nm, r) <- roles]
-        nName <- M.lookup RoleN names
-        (x, y) <- pickBaseColumns roles
-        sxName <- M.lookup (RoleLin x) names
-        syName <- M.lookup (RoleLin y) names
-        sxxName <- M.lookup (RoleProd x x) names
-        syyName <- M.lookup (RoleProd y y) names
-        sxyName <- M.lookup (RoleProd x y) names
-        _ <- if x /= y then Just () else Nothing
-        _ <- colUnboxedNumeric x
-        _ <- colUnboxedNumeric y
-        pure
-            MomentPlan
-                { mpColX = x
-                , mpColY = y
-                , mpNName = nName
-                , mpSxName = sxName
-                , mpSyName = syName
-                , mpSxxName = sxxName
-                , mpSyyName = syyName
-                , mpSxyName = sxyName
-                }
-  where
-    colUnboxedNumeric name = case getColumn name (fullDataframe gdf) of
-        Just c | isUnboxedNumeric c -> Just ()
+    planFold :: forall b. (Columnable b) => AggId -> Expr b -> Maybe AggSpec
+    planFold tag arg = case tag of
+        ASum -> case outputType @Int of
+            Just () -> case arg of
+                Col name -> do
+                    c <- getColumn name df
+                    (AllValid, v) <- viewIntColumn c
+                    Just (SpecSumInt v)
+                _ -> Nothing
+            Nothing -> do
+                outputType @Double
+                src <- resolveDoubleSource df (SomeExpr arg)
+                Just (SpecSumDouble src)
+        AMinimum -> case outputType @Int of
+            Just () -> case arg of
+                Col name -> do
+                    c <- getColumn name df
+                    (AllValid, v) <- viewIntColumn c
+                    Just (SpecMinInt v)
+                _ -> Nothing
+            Nothing -> case outputType @Double of
+                Just () -> do
+                    src <- resolveDoubleSource df (SomeExpr arg)
+                    Just (SpecMinDouble src)
+                Nothing -> case arg of
+                    Col name -> do
+                        outputType @T.Text
+                        col <- getColumn name df
+                        case col of
+                            Column LText pa | arrayValidity pa == AllValid -> Just (SpecTextExtrema False pa)
+                            Column (LNullable LText) pa | arrayValidity pa == AllValid -> Just (SpecTextExtrema False pa)
+                            _ -> Nothing
+                    _ -> Nothing
+        AMaximum -> case outputType @Int of
+            Just () -> case arg of
+                Col name -> do
+                    c <- getColumn name df
+                    (AllValid, v) <- viewIntColumn c
+                    Just (SpecMaxInt v)
+                _ -> Nothing
+            Nothing -> case outputType @Double of
+                Just () -> do
+                    src <- resolveDoubleSource df (SomeExpr arg)
+                    Just (SpecMaxDouble src)
+                Nothing -> case arg of
+                    Col name -> do
+                        outputType @T.Text
+                        col <- getColumn name df
+                        case col of
+                            Column LText pa | arrayValidity pa == AllValid -> Just (SpecTextExtrema True pa)
+                            Column (LNullable LText) pa | arrayValidity pa == AllValid -> Just (SpecTextExtrema True pa)
+                            _ -> Nothing
+                    _ -> Nothing
         _ -> Nothing
 
--- | The output role each named aggregation plays in the moment shape.
-data Role
-    = RoleN
-    | RoleLin T.Text
-    | RoleProd T.Text T.Text
-    deriving (Eq, Ord, Show)
+    planMerge :: forall b. (Columnable b) => AggId -> Expr b -> Maybe AggSpec
+    planMerge tag arg = case tag of
+        AMean -> do
+            outputType @Double
+            src <- resolveDoubleSource df (SomeExpr arg)
+            Just (SpecMeanDouble src)
+        ACount -> do
+            outputType @Int
+            case arg of
+                Col name -> countSpecFor name
+                Unary op (Col name) | Builtin UToDouble <- unaryId op -> countSpecFor name
+                _ -> Nothing
+        ACountDistinct -> do
+            outputType @Int
+            Col name <- Just arg
+            c <- getColumn name df
+            if distinctSupported c then Just (SpecCountDistinct c) else Nothing
+        ATopK k | k >= 1 && k <= 64 -> planTopK True k arg
+        ABottomK k | k >= 1 && k <= 64 -> planTopK False k arg
+        _ -> Nothing
 
--- | Tag a single named aggregation with its moment role, or reject the group.
-classify :: M.Map T.Text SomeExpr -> (T.Text, SomeExpr) -> Maybe (T.Text, Role)
-classify exprs (name, SomeExpr expr) = case expr of
-    Agg (MergeAgg (Builtin ACount) _ _ _ _) _ -> Just (name, RoleN)
-    Agg (FoldAgg (Builtin ASum) _ _) arg -> (\t -> (name, termRole t)) <$> resolveTerm exprs (SomeExpr arg)
-    _ -> Nothing
+    countSpecFor name = do
+        c <- getColumn name df
+        case columnValidity c of
+            AllValid -> Just SpecCountAll
+            AllNull -> Just (SpecCountValid (allZerosBitSlice (columnLength c)))
+            SomeValid bs _ -> Just (SpecCountValid bs)
 
-termRole :: Term -> Role
-termRole (Lin a) = RoleLin a
-termRole (Prod a b) = RoleProd a b
+    planTopK :: forall b. Bool -> Int -> Expr b -> Maybe AggSpec
+    planTopK largest k (Col name) = do
+        c <- getColumn name df
+        case viewDoubleColumn c of
+            Just (AllValid, v) -> do
+                outputType @[Double]
+                Just $
+                    if k <= streamTopKMax
+                        then SpecTopKDouble largest k v
+                        else SpecTopKSliceDouble largest k v
+            _ -> do
+                (AllValid, v) <- viewIntColumn c
+                outputType @[Int]
+                Just $
+                    if k <= streamTopKMax
+                        then SpecTopKInt largest k v
+                        else SpecTopKSliceInt largest k v
+    planTopK _ _ _ = Nothing
 
--- | Resolve a sum-argument expression to its 'Term'.
-resolveTerm :: M.Map T.Text SomeExpr -> SomeExpr -> Maybe Term
-resolveTerm exprs = go (8 :: Int)
+    planCollect :: forall b. (Columnable b) => AggId -> Expr b -> Maybe AggSpec
+    planCollect tag arg = case tag of
+        AStddev -> do
+            outputType @Double
+            src <- resolveDoubleSource df (SomeExpr arg)
+            Just (SpecVarDouble True src)
+        AVariance -> do
+            outputType @Double
+            src <- resolveDoubleSource df (SomeExpr arg)
+            Just (SpecVarDouble False src)
+        AMedian -> do
+            outputType @Double
+            Col name <- Just arg
+            c <- getColumn name df
+            case (viewDoubleColumn c, viewIntColumn c) of
+                (Just (AllValid, _), _) -> Just (SpecMedian c)
+                (_, Just (AllValid, _)) -> Just (SpecMedian c)
+                _ -> Nothing
+        _ -> Nothing
+
+-- | Resolve a row-level Double expression (including inline products and
+resolveDoubleSource :: DataFrame -> SomeExpr -> Maybe NumericSource
+resolveDoubleSource df = go (6 :: Int)
   where
     go 0 _ = Nothing
     go fuel (SomeExpr e) = case e of
-        Col nm -> case M.lookup nm exprs of
-            Just ue -> go (fuel - 1) ue
-            Nothing -> Just (Lin nm)
+        Col name -> colToDoubleSource =<< getColumn name df
         Unary op inner
             | Builtin UToDouble <- unaryId op -> go (fuel - 1) (SomeExpr inner)
         Binary op l r
             | Builtin BMult <- binaryId op -> do
-                Lin a <- go (fuel - 1) (SomeExpr l)
-                Lin b <- go (fuel - 1) (SomeExpr r)
-                Just (sortProd a b)
+                sl <- go (fuel - 1) (SomeExpr l)
+                sr <- go (fuel - 1) (SomeExpr r)
+                Just (SrcMulDouble sl sr)
         _ -> Nothing
 
--- | Products are unordered: store the pair sorted so @x*y@ and @y*x@ unify.
-sortProd :: T.Text -> T.Text -> Term
-sortProd a b
-    | a <= b = Prod a b
-    | otherwise = Prod b a
-
--- | Find the unordered pair of base columns that the linear sums name.
-pickBaseColumns :: [(T.Text, Role)] -> Maybe (T.Text, T.Text)
-pickBaseColumns roles =
-    case lins of
-        [a, b] | a /= b -> Just (a, b)
+colToDoubleSource :: Column -> Maybe NumericSource
+colToDoubleSource (Column lt pa)
+    | arrayValidity pa == AllValid = case lt of
+        LPrimitive tag -> extractPrim tag pa
+        LNullable (LPrimitive tag) -> extractPrim tag pa
         _ -> Nothing
   where
-    lins = M.keys (M.fromList [(c, ()) | (_, RoleLin c) <- roles])
+    extractPrim :: PrimitiveTag a -> PhysicalArray -> Maybe NumericSource
+    extractPrim tag p =
+        case arrayStorage (materializeWrappers p) of
+            PrimitiveStorage pb -> case (tag, pb) of
+                (PDouble, PrimF64 v) -> Just (SrcDouble v)
+                (PInt, PrimI64 v) -> Just (SrcInt (primI64ToIntVec v))
+                (PInt64, PrimI64 _) -> Just (SrcPrimCast pb)
+                (PInt32, PrimI32 _) -> Just (SrcPrimCast pb)
+                (PInt16, PrimI16 _) -> Just (SrcPrimCast pb)
+                (PInt8, PrimI8 _) -> Just (SrcPrimCast pb)
+                (PFloat, PrimF32 _) -> Just (SrcPrimCast pb)
+                _ -> Nothing
+            _ -> Nothing
+colToDoubleSource _ = Nothing
+
+-- | Extract a clean 'Double' vector from an Int or Double column (for median).
+cleanDoubleVector :: Column -> Maybe (VU.Vector Double)
+cleanDoubleVector col = case toDoubleVector col of
+    Right v -> Just v
+    Left _ -> Nothing

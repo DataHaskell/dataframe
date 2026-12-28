@@ -42,6 +42,7 @@ import qualified Data.Text as T
 import DataFrame.Internal.Column (Columnable)
 import qualified DataFrame.Internal.DataFrame as D
 import DataFrame.Internal.Expression (Expr, NamedExpr, SomeExpr (..))
+import qualified DataFrame.Internal.Grouping.Partition as GP
 import DataFrame.These (These (..))
 
 -- | A phantom-typed wrapper over the untyped 'DataFrame'.
@@ -84,7 +85,7 @@ data TSortOrder (cols :: [(Symbol, Type)]) where
 
 -- | A phantom-typed wrapper over 'GroupedDataFrame'.
 newtype TypedGrouped (keys :: [Symbol]) (cols :: [(Symbol, Type)])
-    = TGD {unTGD :: D.GroupedDataFrame}
+    = TGD {unTGD :: GP.GroupedDataFrame}
 
 -- | Internal aggregation chain; users compose it via the Aggregators API.
 data TAgg (keys :: [Symbol]) (cols :: [(Symbol, Type)]) (aggs :: [(Symbol, Type)]) where

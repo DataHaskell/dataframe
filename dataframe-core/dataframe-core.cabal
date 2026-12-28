@@ -1,12 +1,12 @@
 cabal-version:      3.4
 name:               dataframe-core
-version:            2.8.2.1
+version:            2.10.0.0
 synopsis:           Core data structures for the dataframe library.
 description:
     Minimal interchange-format types for the @dataframe@ ecosystem:
-    'Column', 'DataFrame', 'Bitmap', the untyped expression/interpreter,
-    and the typed-schema phantom layer. Contains no Template Haskell and
-    no file I/O. Lightweight dependency footprint (base, vector,
+    'Column', 'PhysicalArray', 'ValidityMask', 'DataFrame', the untyped
+    expression/interpreter, and the typed-schema phantom layer. Contains
+    no Template Haskell and no file I/O. Lightweight dependency footprint (base, vector,
     containers, time, random, bytestring, text) so other packages can
     exchange dataframes by-value without pulling in the full
     @dataframe@ package.
@@ -19,6 +19,7 @@ maintainer:         mschavinda@gmail.com
 copyright:          (c) 2024-2026 Michael Chavinda
 category:           Data
 tested-with:        GHC ==9.4.8 || ==9.6.7 || ==9.8.4 || ==9.10.3 || ==9.12.2 || ==9.14.1
+extra-doc-files:    CHANGELOG.md
 
 common warnings
     ghc-options:
@@ -49,36 +50,34 @@ library
                         -- Parallelism
                         DataFrame.Internal.Control.Parallel
                         -- Aggregation kernels and planning.
-                        DataFrame.Internal.Aggregation.Kernel.Dense
                         DataFrame.Internal.Aggregation.Kernel.Distinct
-                        DataFrame.Internal.Aggregation.Kernel.Fused
-                        DataFrame.Internal.Aggregation.Kernel.Moments
-                        DataFrame.Internal.Aggregation.Kernel.Scatter
+                        DataFrame.Internal.Aggregation.HashAgg
                         DataFrame.Internal.Aggregation.Plan
-                        DataFrame.Internal.Aggregation.Reduction
+                        DataFrame.Internal.Aggregation.ReduceByGroup
+                        DataFrame.Internal.Aggregation.StreamByRow
                         -- Shared algorithms.
                         DataFrame.Internal.Algorithms.Hash
                         DataFrame.Internal.Algorithms.Rank.Radix
+                        DataFrame.Internal.Algorithms.Sort
                         DataFrame.Internal.Algorithms.Sort.Radix.Parallel
                         -- The column representation.
                         DataFrame.Internal.Column
                         DataFrame.Internal.Column.Base
-                        DataFrame.Internal.Column.Bitmap
+                        DataFrame.Internal.Column.Bits
                         DataFrame.Internal.Column.Builder
                         DataFrame.Internal.Column.Conversion
                         DataFrame.Internal.Column.Encode
+                        DataFrame.Internal.Column.Logical
                         DataFrame.Internal.Column.Merge
                         DataFrame.Internal.Column.Operations
                         DataFrame.Internal.Column.Operations.Combine
                         DataFrame.Internal.Column.Operations.Fold
                         DataFrame.Internal.Column.Operations.Gather
                         DataFrame.Internal.Column.Operations.Map
-                        DataFrame.Internal.Column.Operations.Primitives
+                        DataFrame.Internal.Column.Physical
                         DataFrame.Internal.Column.Properties
-                        DataFrame.Internal.Column.Types
                         -- Backing data structures.
                         DataFrame.Internal.Data.HashTable
-                        DataFrame.Internal.Data.PackedText
                         DataFrame.Internal.Data.PackedText.Regex
                         DataFrame.Internal.Data.PackedText.Utf8
                         DataFrame.Internal.DataFrame
@@ -92,11 +91,14 @@ library
                         DataFrame.Internal.Expression.Simplify
                         DataFrame.Internal.Grouping
                         DataFrame.Internal.Grouping.Direct
+                        DataFrame.Internal.Grouping.KeyEncoder
+                        DataFrame.Internal.Grouping.Partition
                         DataFrame.Internal.Grouping.Partitioned
                         DataFrame.Internal.Interpreter
                         DataFrame.Internal.Interpreter.Closure
                         DataFrame.Internal.Interpreter.Kernels
                         DataFrame.Internal.Row
+                        DataFrame.Internal.Row.Any
                         DataFrame.Internal.Row.RowHash
     build-depends:      base >= 4 && < 5,
                         bytestring >= 0.11 && < 0.14,
@@ -104,6 +106,7 @@ library
                         primitive >= 0.7 && < 0.11,
                         random >= 1 && < 2,
                         text >= 2.1 && < 3,
+                        time >= 1.12 && < 2,
                         vector >= 0.13 && < 0.15
     hs-source-dirs:     src, src-internal
     default-language:   Haskell2010
