@@ -59,8 +59,11 @@ testGroupLayoutAndKeyEncoder = TestLabel "v2_grouping_layout_and_key_encoder" $ 
                     buf <- VUM.unsafeNew n
                     encodeDenseMorsel fields buf 0 n
                     VU.unsafeFreeze buf
-                [decoded] = decodeDenseKeys fields encoded
-            assertEqual "KeyEncoder encode/decode round-trip" keys (toList @Int decoded)
+            case decodeDenseKeys fields encoded of
+                [decoded] ->
+                    assertEqual "KeyEncoder encode/decode round-trip" keys (toList @Int decoded)
+                other ->
+                    assertFailure ("expected 1 decoded column, got " ++ show (length other))
         _ -> assertFailure "expected DenseKeyDomain for small-range Int key"
     -- Verify GroupLayout slices match rowToGroup for every group
     mapM_
