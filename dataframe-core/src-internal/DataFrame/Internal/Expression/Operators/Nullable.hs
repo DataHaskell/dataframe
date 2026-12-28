@@ -45,7 +45,7 @@ module DataFrame.Internal.Expression.Operators.Nullable (
 
 import Data.Int (Int32, Int64)
 import DataFrame.Internal.Column (Columnable)
-import DataFrame.Internal.Column.Types (Promote, PromoteDiv)
+import DataFrame.Internal.Expression (Promote, PromoteDiv)
 
 -- | Strip one layer of 'Maybe'.
 type family BaseType a where

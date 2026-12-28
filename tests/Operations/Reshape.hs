@@ -1,3 +1,4 @@
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
 
@@ -74,26 +75,54 @@ explodeUnboxedStorage =
                     ]
             res = D.explode (D.col @[Int] "nums") df
         case DI.getColumn "nums" res of
-            Just (DI.UnboxedColumn (Just _) _) -> pure ()
-            other -> assertFailure ("expected nullable UnboxedColumn, got: " ++ show other)
+            Just
+                ( DI.Column
+                        (DI.LNullable (DI.LPrimitive DI.PInt))
+                        (DI.PhysicalArray _ (DI.SomeValid _ _) (DI.PrimitiveStorage _))
+                    ) -> pure ()
+            other ->
+                assertFailure ("expected nullable primitive Int column, got: " ++ show other)
 
-explodeDerivingExpressions :: Test
-explodeDerivingExpressions =
+explodeCleanDoubleFastPath :: Test
+explodeCleanDoubleFastPath =
     TestCase $ do
         let df =
-                D.derive "tagCount" (F.lift length (D.col @[T.Text] "tags"))
-                    . D.derive "doubled" (D.int "id" + D.int "id")
-                    $ D.fromColumns
-                        [ "id" =: ([1, 2] :: [Int])
-                        , "tags" =: ([["a", "b"], []] :: [[T.Text]])
-                        ]
-            res = D.explode (D.col @[T.Text] "tags") df
-            exprs = DI.derivingExpressions res
-        assertBool "unrelated derived column preserved" (M.member "doubled" exprs)
-        assertBool "dependent derived column dropped" (not (M.member "tagCount" exprs))
-        assertBool
-            "exploded column not in derivingExpressions"
-            (not (M.member "tags" exprs))
+                D.fromColumns
+                    [ "id" =: ([1, 2, 3] :: [Int])
+                    , "top2" =: ([[9.5, 8.0], [7.25], [6.0, 5.5]] :: [[Double]])
+                    ]
+            res = D.explode (D.col @[Double] "top2") df
+        assertEqual "row count" 5 (D.nRows res)
+        assertEqual "ids" ([1, 1, 2, 3, 3] :: [Int]) (D.columnAsList (D.int "id") res)
+        assertEqual
+            "exploded doubles"
+            ([Just 9.5, Just 8.0, Just 7.25, Just 6.0, Just 5.5] :: [Maybe Double])
+            (D.columnAsList (D.maybeDouble "top2") res)
+        () <- case DI.getColumn "top2" res of
+            Just
+                ( DI.Column
+                        (DI.LNullable (DI.LPrimitive DI.PDouble))
+                        (DI.PhysicalArray 5 DI.AllValid (DI.PrimitiveStorage _))
+                    ) -> pure ()
+            other ->
+                assertFailure
+                    ("expected AllValid nullable primitive Double column, got: " ++ show other)
+        -- Also verify direct PackedBytesStorage & PrimBit & LEncoded (Char)
+        let df2 =
+                D.fromColumns
+                    [ "id" =: ([1, 2] :: [Int])
+                    , "bs" =: ([[True, False], []] :: [[Bool]])
+                    , "cs" =: ([['a', 'z'], ['m']] :: [[Char]])
+                    ]
+            res2 = D.explode (D.col @[Char] "cs") (D.explode (D.col @[Bool] "bs") df2)
+        assertEqual
+            "exploded bools"
+            ([Just True, Just False, Nothing] :: [Maybe Bool])
+            (D.columnAsList (D.col @(Maybe Bool) "bs") (D.explode (D.col @[Bool] "bs") df2))
+        assertEqual
+            "exploded chars (LEncoded -> PrimitiveStorage)"
+            ([Just 'a', Just 'z', Just 'a', Just 'z', Just 'm'] :: [Maybe Char])
+            (D.columnAsList (D.col @(Maybe Char) "cs") res2)
 
 -- Flatten tests
 
@@ -300,7 +329,7 @@ tests =
     , TestLabel "explodeMaybeList" explodeMaybeList
     , TestLabel "explodeEmptyFrame" explodeEmptyFrame
     , TestLabel "explodeUnboxedStorage" explodeUnboxedStorage
-    , TestLabel "explodeDerivingExpressions" explodeDerivingExpressions
+    , TestLabel "explodeCleanDoubleFastPath" explodeCleanDoubleFastPath
     , TestLabel "flattenExpr" flattenExpr
     , TestLabel "flattenColumn" flattenColumn
     , TestLabel "unnestMapBasic" unnestMapBasic

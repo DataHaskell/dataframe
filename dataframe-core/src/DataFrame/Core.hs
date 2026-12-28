@@ -107,13 +107,12 @@ import DataFrame.Internal.Column (
     toList,
     toVector,
  )
-import DataFrame.Internal.Column.Types (Columnable')
+import DataFrame.Internal.Column.Logical (Columnable')
 import DataFrame.Internal.DataFrame (
     DataFrame,
     DisplayOption,
     DisplayOptions (..),
     FloatFormat (..),
-    GroupedDataFrame,
     IntFormat (..),
     NestedFormat (..),
     TruncateConfig (..),
@@ -171,6 +170,7 @@ import DataFrame.Internal.Expression (
     toNamedExpr,
     toSomeExpr,
  )
+import DataFrame.Internal.Grouping.Partition (GroupedDataFrame)
 import DataFrame.Internal.Row (
     Any,
     Row,

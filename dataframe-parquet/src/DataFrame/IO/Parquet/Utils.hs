@@ -45,8 +45,12 @@ import DataFrame.Internal.Column (
     Column (..),
     Columnable,
     fromList,
+    fromUnboxedVector,
+    fromVector,
+    mkPhysicalArray,
+    validityFromValidBytes,
  )
-import DataFrame.Internal.Column.Bitmap (buildBitmapFromValid)
+import qualified DataFrame.Internal.Column as DI
 
 -- | A left-fold driver over a column's per-page triples.
 type PageFold m v a =
@@ -176,7 +180,7 @@ foldNonNullable totalRows runPages = do
             )
             (0 :: Int)
     v <- liftIO $ VB.unsafeFreeze mv
-    return (BoxedColumn Nothing v)
+    return (fromVector v)
 
 {-# INLINEABLE foldNonNullableUnboxed #-}
 foldNonNullableUnboxed ::
@@ -196,7 +200,7 @@ foldNonNullableUnboxed totalRows runPages = do
             )
             (0 :: Int)
     dat <- liftIO $ VU.unsafeFreeze mv
-    return (UnboxedColumn Nothing dat)
+    return (fromUnboxedVector dat)
 
 -- | Fold a column's value and def-level pages into a nullable 'Column'.
 {-# INLINEABLE foldNullable #-}
@@ -209,9 +213,7 @@ foldNullable ::
     m Column
 foldNullable maxDef totalRows runPages = do
     -- The '!v' bang forces each value so decoder errors surface immediately.
-    mvDat <-
-        liftIO $ VBM.replicate totalRows (error "parquet: null slot accessed")
-    mvValid <- liftIO (VUM.new totalRows :: IO (VUM.IOVector Word8))
+    mvDat <- liftIO $ VBM.replicate totalRows Nothing
     (_, hasNull) <-
         runPages
             ( \(rowOff, anyNull) (vals, defs, _) ->
@@ -219,8 +221,13 @@ foldNullable maxDef totalRows runPages = do
                     if VU.null defs
                         then do
                             let !n = VB.length vals
-                            VB.copy (VBM.unsafeSlice rowOff n mvDat) vals
-                            VUM.set (VUM.unsafeSlice rowOff n mvValid) 1
+                                go !i
+                                    | i >= n = return ()
+                                    | otherwise = do
+                                        let !v = VB.unsafeIndex vals i
+                                        VBM.unsafeWrite mvDat (rowOff + i) (Just v)
+                                        go (i + 1)
+                            go 0
                             return (rowOff + n, anyNull)
                         else do
                             let nDefs = VU.length defs
@@ -228,8 +235,7 @@ foldNullable maxDef totalRows runPages = do
                                     | i >= nDefs = return acc
                                     | VU.unsafeIndex defs i == maxDef = do
                                         let !v = VB.unsafeIndex vals j
-                                        VBM.unsafeWrite mvDat (rowOff + i) v
-                                        VUM.unsafeWrite mvValid (rowOff + i) 1
+                                        VBM.unsafeWrite mvDat (rowOff + i) (Just v)
                                         go (i + 1) (j + 1) acc
                                     | otherwise = go (i + 1) j True
                             newNull <- go 0 0 False
@@ -237,13 +243,11 @@ foldNullable maxDef totalRows runPages = do
             )
             (0 :: Int, False)
     dat <- liftIO $ VB.unsafeFreeze mvDat
-    maybeBm <-
-        if hasNull
-            then do
-                validV <- liftIO $ VU.unsafeFreeze mvValid
-                return (Just (buildBitmapFromValid validV))
-            else return Nothing
-    return (BoxedColumn maybeBm dat)
+    if hasNull
+        then return (fromVector dat)
+        else
+            return
+                (fromVector (VB.map (fromMaybe (error "parquet: unexpected null")) dat))
 
 {-# INLINEABLE foldNullableUnboxed #-}
 foldNullableUnboxed ::
@@ -281,13 +285,15 @@ foldNullableUnboxed maxDef totalRows runPages = do
             )
             (0 :: Int, False)
     dat <- liftIO $ VU.unsafeFreeze mvDat
-    maybeBm <-
-        if hasNull
-            then do
-                validV <- liftIO $ VU.unsafeFreeze mvValid
-                return (Just (buildBitmapFromValid validV))
-            else return Nothing
-    return (UnboxedColumn maybeBm dat)
+    if hasNull
+        then do
+            validV <- liftIO $ VU.unsafeFreeze mvValid
+            let !vm = validityFromValidBytes validV
+            case fromUnboxedVector dat of
+                Column lt pa ->
+                    return
+                        (Column (DI.LNullable lt) (mkPhysicalArray totalRows vm (DI.arrayStorage pa)))
+        else return (fromUnboxedVector dat)
 
 -- | Fold page triples into a repeated (list) 'Column' by level stitching.
 {-# INLINEABLE foldRepeated #-}

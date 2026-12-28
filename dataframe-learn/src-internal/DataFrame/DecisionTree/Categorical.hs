@@ -59,8 +59,8 @@ import qualified Data.Vector.Unboxed as VU
 import Type.Reflection (typeRep)
 
 -- | Valid-slot view of a nullable boxed column (null slots hold crash-thunks).
-validBoxedValues :: Bitmap -> V.Vector a -> V.Vector a
-validBoxedValues bm = V.ifilter (\i _ -> bitmapTestBit bm i)
+validBoxedValues :: ValidityMask -> V.Vector a -> V.Vector a
+validBoxedValues vm = V.ifilter (\i _ -> validityIsValidAt vm i)
 
 -- | Target-column summary driving the categorical generator.
 data TargetInfo target = TargetInfo
@@ -238,7 +238,7 @@ nonNullColConds ctx colName column =
 nullableColConds ::
     forall a target.
     (Columnable a, Ord target) =>
-    CatCtx target -> T.Text -> Bitmap -> V.Vector a -> [Expr Bool]
+    CatCtx target -> T.Text -> ValidityMask -> V.Vector a -> [Expr Bool]
 nullableColConds ctx colName bm column
     | V.null valid = []
     | otherwise =
@@ -339,7 +339,7 @@ withCategory ::
     CatCtx target ->
     DataFrame ->
     T.Text ->
-    (forall a. (Columnable a) => Maybe Bitmap -> V.Vector a -> [r]) ->
+    (forall a. (Columnable a) => Maybe ValidityMask -> V.Vector a -> [r]) ->
     [r]
 withCategory ctx df colName k =
     let col = unsafeGetColumn colName df

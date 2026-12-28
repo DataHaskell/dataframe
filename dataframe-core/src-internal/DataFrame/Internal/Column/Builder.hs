@@ -1,6 +1,7 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE UndecidableInstances #-}
 
 -- | Mutable, growable column builders for high-throughput ingest.
@@ -41,13 +42,16 @@ import Data.Bits (shiftL, shiftR, (.|.))
 import Data.STRef
 import Data.Text.Internal (Text (..))
 import Data.Word (Word32, Word8)
-import DataFrame.Internal.Column.Base (Column (UnboxedColumn), Columnable)
-import DataFrame.Internal.Column.Bitmap (packValidity)
+import DataFrame.Internal.Column.Base (Column (..))
+import DataFrame.Internal.Column.Bits (ValidityMask (..), packValidityMask)
+import DataFrame.Internal.Column.Conversion (fromUnboxedVector)
+import DataFrame.Internal.Column.Logical (Columnable, LogicalType (..))
 import DataFrame.Internal.Column.Merge (
     TextChunk (..),
     concatColumns,
     mergeTextChunks,
  )
+import DataFrame.Internal.Column.Physical (PhysicalArray (..), mkPhysicalArray)
 import Foreign.Ptr (Ptr, plusPtr)
 import Foreign.Storable (peekByteOff)
 
@@ -156,11 +160,14 @@ instance (Columnable a, VU.Unbox a) => ColumnBuilder (NumBuilder a) where
         anyNull <- VUM.unsafeRead (nbCounters b) cAnyNull
         NumArrays dat val <- readSTRef (nbArrays b)
         !vs <- freezeTrimmed n dat
+        let !baseCol = fromUnboxedVector vs
         if anyNull /= 0
             then do
-                !bm <- packValidity n val
-                pure $! UnboxedColumn (Just bm) vs
-            else pure $! UnboxedColumn Nothing vs
+                !vm <- packValidityMask n val
+                case baseCol of
+                    Column lt pa ->
+                        pure $! Column (LNullable lt) (mkPhysicalArray n vm (arrayStorage pa))
+            else pure $! baseCol
 
 -- Zero-copy freeze; copies to exact size when slack exceeds a quarter of n.
 freezeTrimmed :: (VU.Unbox a) => Int -> VUM.MVector s a -> ST s (VU.Vector a)
@@ -268,11 +275,11 @@ freezeTextChunk b = do
     when (used < bcap) (A.shrinkM bytes used)
     arr <- A.unsafeFreeze bytes
     offs <- VU.unsafeFreeze (VUM.slice 0 (n + 1) offsets)
-    bm <-
+    vm <-
         if anyNull /= 0
-            then Just <$> packValidity n val
-            else pure Nothing
-    pure (TextChunk arr used offs bm)
+            then packValidityMask n val
+            else pure AllValid
+    pure (TextChunk arr used offs vm)
 
 instance ColumnBuilder TextBuilder where
     appendNull b = do

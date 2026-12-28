@@ -3,7 +3,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE StrictData #-}
-{-# LANGUAGE TypeApplications #-}
 
 -- | Simple column-oriented binary spill format (DFBN).
 module DataFrame.Lazy.IO.Binary (
@@ -20,6 +19,7 @@ import qualified Data.ByteString.Internal as BSI
 import qualified Data.ByteString.Unsafe as BSU
 import qualified Data.List as L
 import qualified Data.Map.Strict as M
+import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
@@ -27,20 +27,29 @@ import qualified Data.Vector.Storable as VS
 import qualified Data.Vector.Unboxed as VU
 
 import Data.Bits (setBit, shiftL, testBit, (.|.))
-import Data.Type.Equality (TestEquality (testEquality), type (:~:) (Refl))
 import Data.Word (Word16, Word32, Word64, Word8)
 import qualified DataFrame.Internal.Binary as Binary
 import DataFrame.Internal.Column (
     Column (..),
-    materializeMerged,
-    materializePacked,
+    LogicalType (..),
+    PhysicalArray (..),
+    PhysicalStorage (..),
+    PrimitiveBuffer (..),
+    PrimitiveTag (..),
+    fromUnboxedVector,
+    fromVector,
+    intVecToPrimI64,
+    mkPhysicalArray,
+    toVectorLogical,
+    validityFromValidBytes,
+    validityIsValidAt,
+    viewDoubleColumn,
+    viewIntColumn,
  )
-import DataFrame.Internal.Column.Bitmap (bitmapTestBit, buildBitmapFromValid)
 import DataFrame.Internal.DataFrame (DataFrame (..))
 import Foreign (ForeignPtr, castForeignPtr, plusForeignPtr, sizeOf)
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.IO (IOMode (..), hClose, openTempFile, withFile)
-import Type.Reflection (typeRep)
 
 tagInt, tagDouble, tagText, tagMaybeInt, tagMaybeDouble, tagMaybeText :: Word8
 tagInt = 0
@@ -82,56 +91,55 @@ buildColumnSchema name col =
     nameLen = fromIntegral (BS.length nameBytes) :: Word16
 
 columnTypeTag :: Column -> Word8
-columnTypeTag c@(MergedColumn _ _) = columnTypeTag (materializeMerged c)
-columnTypeTag (UnboxedColumn Nothing (_ :: VU.Vector a)) =
-    case testEquality (typeRep @a) (typeRep @Int) of
-        Just Refl -> tagInt
-        Nothing -> case testEquality (typeRep @a) (typeRep @Double) of
-            Just Refl -> tagDouble
-            Nothing -> error "spillToDisk: unsupported UnboxedColumn element type"
-columnTypeTag (UnboxedColumn (Just _) (_ :: VU.Vector a)) =
-    case testEquality (typeRep @a) (typeRep @Int) of
-        Just Refl -> tagMaybeInt
-        Nothing -> case testEquality (typeRep @a) (typeRep @Double) of
-            Just Refl -> tagMaybeDouble
-            Nothing -> error "spillToDisk: unsupported nullable UnboxedColumn element type"
-columnTypeTag (BoxedColumn Nothing _) = tagText
-columnTypeTag (BoxedColumn (Just _) _) = tagMaybeText
-columnTypeTag (PackedText Nothing _) = tagText
-columnTypeTag (PackedText (Just _) _) = tagMaybeText
+columnTypeTag (Column lt _) = case lt of
+    LPrimitive PInt -> tagInt
+    LPrimitive PDouble -> tagDouble
+    LText -> tagText
+    LNullable (LPrimitive PInt) -> tagMaybeInt
+    LNullable (LPrimitive PDouble) -> tagMaybeDouble
+    LNullable LText -> tagMaybeText
+    _ ->
+        error
+            "spillToDisk: unsupported column element type (DFBN supports Int, Double, Text, and Maybe variants)"
 
 buildColumnData :: Int -> Column -> BSB.Builder
-buildColumnData n c@(MergedColumn _ _) = buildColumnData n (materializeMerged c)
-buildColumnData _ (UnboxedColumn Nothing (v :: VU.Vector a)) =
-    case testEquality (typeRep @a) (typeRep @Int) of
-        Just Refl -> buildIntVector v
-        Nothing ->
-            case testEquality (typeRep @a) (typeRep @Double) of
-                Just Refl -> buildDoubleVector v
-                Nothing -> error "spillToDisk: unsupported UnboxedColumn element type"
-buildColumnData _ (UnboxedColumn (Just bm) (v :: VU.Vector a)) =
-    case testEquality (typeRep @a) (typeRep @Int) of
-        Just Refl ->
-            buildNullBitmap (V.generate (VU.length v) (bitmapTestBit bm))
-                <> buildIntVector v
-        Nothing ->
-            case testEquality (typeRep @a) (typeRep @Double) of
-                Just Refl ->
-                    buildNullBitmap (V.generate (VU.length v) (bitmapTestBit bm))
-                        <> buildDoubleVector v
-                Nothing -> error "spillToDisk: unsupported nullable UnboxedColumn element type"
-buildColumnData _ (BoxedColumn Nothing (v :: V.Vector a)) =
-    case testEquality (typeRep @a) (typeRep @T.Text) of
-        Just Refl -> buildTextVector v
-        Nothing -> error "spillToDisk: unsupported BoxedColumn element type"
-buildColumnData _ (BoxedColumn (Just bm) (v :: V.Vector a)) =
-    let isValidVec = V.generate (V.length v) (bitmapTestBit bm)
-        showText x = case testEquality (typeRep @a) (typeRep @T.Text) of
-            Just Refl -> x
-            Nothing -> T.pack (show x)
-        texts = V.imap (\i x -> if bitmapTestBit bm i then showText x else T.empty) v
-     in buildNullBitmap isValidVec <> buildTextVector texts
-buildColumnData n c@(PackedText _ _) = buildColumnData n (materializePacked c)
+buildColumnData _ col@(Column lt pa) =
+    let n = arrayLength pa
+        vm = arrayValidity pa
+     in case lt of
+            LPrimitive PInt ->
+                case viewIntColumn col of
+                    Just (_, v) -> buildIntVector v
+                    Nothing -> error "spillToDisk: expected Int column"
+            LPrimitive PDouble ->
+                case viewDoubleColumn col of
+                    Just (_, v) -> buildDoubleVector v
+                    Nothing -> error "spillToDisk: expected Double column"
+            LPrimitive _ ->
+                error "spillToDisk: unsupported primitive column element type"
+            LNullable (LPrimitive PInt) ->
+                case viewIntColumn col of
+                    Just (_, v) ->
+                        buildNullBitmap (V.generate n (validityIsValidAt vm))
+                            <> buildIntVector v
+                    Nothing -> error "spillToDisk: expected nullable Int column"
+            LNullable (LPrimitive PDouble) ->
+                case viewDoubleColumn col of
+                    Just (_, v) ->
+                        buildNullBitmap (V.generate n (validityIsValidAt vm))
+                            <> buildDoubleVector v
+                    Nothing -> error "spillToDisk: expected nullable Double column"
+            LNullable (LPrimitive _) ->
+                error "spillToDisk: unsupported nullable primitive column element type"
+            LText ->
+                buildTextVector (toVectorLogical LText pa)
+            LNullable LText ->
+                let isValidVec = V.generate n (validityIsValidAt vm)
+                    texts = V.map (fromMaybe T.empty) (toVectorLogical (LNullable LText) pa)
+                 in buildNullBitmap isValidVec <> buildTextVector texts
+            _ ->
+                error
+                    "spillToDisk: unsupported column element type (DFBN supports Int, Double, Text, and Maybe variants)"
 
 -- | Bulk-encode an Int vector as 8-byte little-endian values.
 buildIntVector :: VU.Vector Int -> BSB.Builder
@@ -207,7 +215,6 @@ parseDataFrame bs off0 = do
             { columns = V.fromList cols
             , columnIndices = M.fromList (zip names [0 ..])
             , dataframeDimensions = (nrows, ncolsInt)
-            , derivingExpressions = M.empty
             }
         )
 
@@ -223,28 +230,38 @@ readColumnData :: BS.ByteString -> Int -> Int -> Word8 -> ParseResult Column
 readColumnData bs off nrows tag
     | tag == tagInt = do
         (off', v) <- readIntColumn bs off nrows
-        return (off', UnboxedColumn Nothing v)
+        return (off', fromUnboxedVector v)
     | tag == tagDouble = do
         (off', v) <- readDoubleColumn bs off nrows
-        return (off', UnboxedColumn Nothing v)
+        return (off', fromUnboxedVector v)
     | tag == tagText = do
         (off', v) <- readTextColumn bs off nrows
-        return (off', BoxedColumn Nothing v)
+        return (off', fromVector v)
     | tag == tagMaybeInt = do
         (off1, bitmap) <- readNullBitmap bs off nrows
         (off2, v) <- readIntColumn bs off1 nrows
-        let bm = buildBitmapFromValid (VU.fromList (map (\b -> if b then 1 else 0) bitmap))
-        return (off2, UnboxedColumn (Just bm) v)
+        let vm = validityFromValidBytes (VU.fromList (map (\b -> if b then 1 else 0) bitmap))
+        return
+            ( off2
+            , Column
+                (LNullable (LPrimitive PInt))
+                (mkPhysicalArray nrows vm (PrimitiveStorage (intVecToPrimI64 v)))
+            )
     | tag == tagMaybeDouble = do
         (off1, bitmap) <- readNullBitmap bs off nrows
         (off2, v) <- readDoubleColumn bs off1 nrows
-        let bm = buildBitmapFromValid (VU.fromList (map (\b -> if b then 1 else 0) bitmap))
-        return (off2, UnboxedColumn (Just bm) v)
+        let vm = validityFromValidBytes (VU.fromList (map (\b -> if b then 1 else 0) bitmap))
+        return
+            ( off2
+            , Column
+                (LNullable (LPrimitive PDouble))
+                (mkPhysicalArray nrows vm (PrimitiveStorage (PrimF64 v)))
+            )
     | tag == tagMaybeText = do
         (off1, bitmap) <- readNullBitmap bs off nrows
         (off2, v) <- readTextColumn bs off1 nrows
-        let bm = buildBitmapFromValid (VU.fromList (map (\b -> if b then 1 else 0) bitmap))
-        return (off2, BoxedColumn (Just bm) v)
+        let vs = V.zipWith (\ok t -> if ok then Just t else Nothing) (V.fromList bitmap) v
+        return (off2, fromVector vs)
     | otherwise = Left ("unknown type tag " <> show tag)
 
 -- | Zero-copy Int column read that reuses the ByteString's buffer.

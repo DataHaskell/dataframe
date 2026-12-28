@@ -261,7 +261,7 @@ parseBoolsWithoutSafeRead =
         afterParse = replicate 10 True ++ replicate 10 False
         beforeParse :: [T.Text]
         beforeParse = replicate 10 "true" ++ replicate 10 "false"
-        expected = DI.UnboxedColumn Nothing $ VU.fromList afterParse
+        expected = DI.fromUnboxedVector $ VU.fromList afterParse
         actual =
             D.parseDefault
                 (D.defaultParseOptions{D.sampleSize = 10, D.parseSafe = D.NoSafeRead})
@@ -269,7 +269,7 @@ parseBoolsWithoutSafeRead =
                 $ V.fromList beforeParse
      in TestCase
             ( assertEqual
-                "Correctly parses Bools without missing values as UnboxedColumn of Bools, when safeRead is off"
+                "Correctly parses Bools without missing values as primitive Bool column, when safeRead is off"
                 expected
                 actual
             )
@@ -278,7 +278,7 @@ parseIntsWithoutSafeRead :: Test
 parseIntsWithoutSafeRead =
     let afterParse = intsExpected
         beforeParse = intsInput
-        expected = DI.UnboxedColumn Nothing $ VU.fromList afterParse
+        expected = DI.fromUnboxedVector $ VU.fromList afterParse
         actual =
             D.parseDefault
                 (D.defaultParseOptions{D.sampleSize = 10, D.parseSafe = D.NoSafeRead})
@@ -286,7 +286,7 @@ parseIntsWithoutSafeRead =
                 $ V.fromList beforeParse
      in TestCase
             ( assertEqual
-                "Correctly parses Ints without missing values as UnboxedColumn of Ints, when safeRead is off"
+                "Correctly parses Ints without missing values as primitive Int column, when safeRead is off"
                 expected
                 actual
             )
@@ -295,7 +295,7 @@ parseDoublesWithoutSafeRead :: Test
 parseDoublesWithoutSafeRead =
     let afterParse = doublesExpected
         beforeParse = doublesInput
-        expected = DI.UnboxedColumn Nothing $ VU.fromList afterParse
+        expected = DI.fromUnboxedVector $ VU.fromList afterParse
         actual =
             D.parseDefault
                 (D.defaultParseOptions{D.sampleSize = 10, D.parseSafe = D.NoSafeRead})
@@ -303,7 +303,7 @@ parseDoublesWithoutSafeRead =
                 $ V.fromList beforeParse
      in TestCase
             ( assertEqual
-                "Correctly parses Doubles without missing values as UnboxedColumn of Doubles, when safeRead is off"
+                "Correctly parses Doubles without missing values as primitive Double column, when safeRead is off"
                 expected
                 actual
             )
@@ -312,7 +312,7 @@ parseDatesWithoutSafeRead :: Test
 parseDatesWithoutSafeRead =
     let afterParse = datesExpected
         beforeParse = datesInput
-        expected = DI.BoxedColumn Nothing $ V.fromList afterParse
+        expected = DI.fromVector $ V.fromList afterParse
         actual =
             D.parseDefault
                 (D.defaultParseOptions{D.sampleSize = 10, D.parseSafe = D.NoSafeRead})
@@ -320,7 +320,7 @@ parseDatesWithoutSafeRead =
                 $ V.fromList beforeParse
      in TestCase
             ( assertEqual
-                "Correctly parses Dates without missing values as BoxedColumn of Days"
+                "Correctly parses Dates without missing values as Day column"
                 expected
                 actual
             )
@@ -328,14 +328,14 @@ parseDatesWithoutSafeRead =
 parseTextsWithoutSafeRead :: Test
 parseTextsWithoutSafeRead = TestCase $ do
     texts <- T.lines <$> TIO.readFile (typingDataDir <> "texts.txt")
-    let expected = DI.BoxedColumn Nothing $ V.fromList texts
+    let expected = DI.fromVector $ V.fromList texts
         actual =
             D.parseDefault
                 (D.defaultParseOptions{D.sampleSize = 10, D.parseSafe = D.NoSafeRead})
                 $ DI.fromVector
                 $ V.fromList texts
     assertEqual
-        "Correctly parses Text without missing values as BoxedColumn of Text"
+        "Correctly parses Text without missing values as Text column"
         expected
         actual
 
@@ -451,7 +451,7 @@ parseBoolsAndNullishStringsWithoutSafeRead =
         afterParse = replicate 10 "N/A" ++ replicate 10 "True" ++ replicate 10 "False"
         beforeParse :: [T.Text]
         beforeParse = replicate 10 "N/A" ++ replicate 10 "True" ++ replicate 10 "False"
-        expected = DI.BoxedColumn Nothing $ V.fromList afterParse
+        expected = DI.fromVector $ V.fromList afterParse
         actual =
             D.parseDefault
                 (D.defaultParseOptions{D.sampleSize = 10, D.parseSafe = D.NoSafeRead})
@@ -459,7 +459,7 @@ parseBoolsAndNullishStringsWithoutSafeRead =
                 $ V.fromList beforeParse
      in TestCase
             ( assertEqual
-                "Correctly parses Bools with nullish values as BoxedColumn of Texts, when safeRead is off"
+                "Correctly parses Bools with nullish values as Text column, when safeRead is off"
                 expected
                 actual
             )
@@ -469,7 +469,7 @@ parseIntsAndNullishStringsWithoutSafeRead =
     let beforeParse = replicate 5 "N/A" ++ intsInput
         afterParse :: [T.Text]
         afterParse = beforeParse
-        expected = DI.BoxedColumn Nothing $ V.fromList afterParse
+        expected = DI.fromVector $ V.fromList afterParse
         actual =
             D.parseDefault
                 (D.defaultParseOptions{D.sampleSize = 10, D.parseSafe = D.NoSafeRead})
@@ -477,7 +477,7 @@ parseIntsAndNullishStringsWithoutSafeRead =
                 $ V.fromList beforeParse
      in TestCase
             ( assertEqual
-                "Correctly parses Ints with nullish values as BoxedColumn of Texts, when safeRead is off"
+                "Correctly parses Ints with nullish values as Text column, when safeRead is off"
                 expected
                 actual
             )
@@ -499,7 +499,7 @@ parseIntsAndDoublesAndNullishStringsWithoutSafeRead =
                 ++ doublesSpecialInput
         afterParse :: [T.Text]
         afterParse = beforeParse
-        expected = DI.BoxedColumn Nothing $ V.fromList afterParse
+        expected = DI.fromVector $ V.fromList afterParse
         actual =
             D.parseDefault
                 (D.defaultParseOptions{D.sampleSize = 10, D.parseSafe = D.NoSafeRead})
@@ -922,11 +922,11 @@ parseDefaultsPerColumnOverrides = TestCase $ do
                     ]
                 }
         result = D.parseDefaults opts df
-    case getColumn "ages" result of
-        Just (DI.UnboxedColumn Nothing _) -> pure () -- strict Int
+    () <- case getColumn "ages" result of
+        Just (DI.Column (DI.LPrimitive DI.PInt) (DI.PhysicalArray _ DI.AllValid _)) -> pure ()
         Just col ->
             assertFailure $
-                "'ages' should be bare UnboxedColumn, got "
+                "'ages' should be non-nullable Int column, got "
                     <> show col
         Nothing -> assertFailure "ages column missing"
     let expectedNotes =
@@ -955,16 +955,16 @@ parseDefaultsNoSafeReadWithMaybeOverride = TestCase $ do
                 , D.parseSafeOverrides = [("y", D.MaybeRead)]
                 }
         result = D.parseDefaults opts df
-    -- 'x': NoSafeRead default → bare Int, no bitmap.
-    case getColumn "x" result of
-        Just (DI.UnboxedColumn Nothing _) -> pure ()
+    -- 'x': NoSafeRead default → non-nullable Int.
+    () <- case getColumn "x" result of
+        Just (DI.Column (DI.LPrimitive DI.PInt) (DI.PhysicalArray _ DI.AllValid _)) -> pure ()
         Just col ->
             assertFailure $
-                "'x' should be bare UnboxedColumn, got " <> show col
+                "'x' should be non-nullable Int column, got " <> show col
         Nothing -> assertFailure "x column missing"
-    -- 'y': MaybeRead override → nullable Text with bitmap.
+    -- 'y': MaybeRead override → nullable Text.
     case getColumn "y" result of
-        Just (DI.BoxedColumn (Just _) _) -> pure ()
+        Just (DI.Column (DI.LNullable DI.LText) _) -> pure () :: IO ()
         Just col ->
             assertFailure $
                 "'y' MaybeRead override should yield nullable column, got " <> show col
@@ -985,12 +985,12 @@ parseDefaultsEitherReadWithNoSafeOverride = TestCase $ do
                 , D.parseSafeOverrides = [("nums", D.NoSafeRead)]
                 }
         result = D.parseDefaults opts df
-    -- 'nums': NoSafeRead override → bare Int.
-    case getColumn "nums" result of
-        Just (DI.UnboxedColumn Nothing _) -> pure ()
+    -- 'nums': NoSafeRead override → non-nullable Int.
+    () <- case getColumn "nums" result of
+        Just (DI.Column (DI.LPrimitive DI.PInt) (DI.PhysicalArray _ DI.AllValid _)) -> pure ()
         Just col ->
             assertFailure $
-                "'nums' NoSafeRead override should give bare UnboxedColumn, got "
+                "'nums' NoSafeRead override should give non-nullable Int column, got "
                     <> show col
         Nothing -> assertFailure "nums column missing"
     -- 'tags': default EitherRead → Either Text Text.
@@ -1028,10 +1028,10 @@ parseDefaultsNonExistentOverride = TestCase $ do
         result = D.parseDefaults opts df
     -- 'a' should parse normally under the default (MaybeRead).
     case getColumn "a" result of
-        Just (DI.UnboxedColumn (Just _) _) -> pure ()
+        Just (DI.Column (DI.LNullable (DI.LPrimitive DI.PInt)) _) -> pure () :: IO ()
         Just col ->
             assertFailure $
-                "'a' should be nullable UnboxedColumn under MaybeRead default, got "
+                "'a' should be nullable Int column under MaybeRead default, got "
                     <> show col
         Nothing -> assertFailure "a column missing"
 

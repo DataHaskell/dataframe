@@ -57,11 +57,11 @@ import Type.Reflection (TypeRep, tyConName, typeRep, typeRepTyCon, pattern App)
 
 import Control.Exception (throw)
 import DataFrame.Internal.Column (
-    Column (MergedColumn),
+    Column,
     Columnable,
-    bitmapTestBit,
-    columnBitmap,
-    materializeMerged,
+    ValidityMask (..),
+    columnValidity,
+    validityIsValidAt,
  )
 import DataFrame.Internal.DataFrame (DataFrame, dataframeDimensions, getColumn)
 import DataFrame.Internal.Expression (Expr (Col))
@@ -236,15 +236,15 @@ materialiseExpr df expr = either throw id $ do
 
 -- | A column's values as JSON, with null slots as 'Null'.
 columnToValues :: FieldType -> Column -> [Value]
-columnToValues ft col = case col of
-    MergedColumn _ _ -> columnToValues ft (materializeMerged col)
-    _ -> maskNulls (raw ft)
+columnToValues ft col = maskNulls (raw ft)
   where
     raw Quantitative = map toJSON (columnToDoubles col)
     raw _ = map (toJSON :: T.Text -> Value) (columnToStrings col)
-    maskNulls vs = case columnBitmap col of
-        Nothing -> vs
-        Just bm -> zipWith (\i v -> if bitmapTestBit bm i then v else Null) [0 ..] vs
+    maskNulls vs = case columnValidity col of
+        AllValid -> vs
+        AllNull -> map (const Null) vs
+        vm@(SomeValid _ _) ->
+            zipWith (\i v -> if validityIsValidAt vm i then v else Null) [0 ..] vs
 
 -- | A nominal field built directly from text values (for pre-computed data).
 textField :: T.Text -> [T.Text] -> ResolvedField

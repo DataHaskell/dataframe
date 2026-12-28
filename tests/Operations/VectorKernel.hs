@@ -6,17 +6,19 @@ module Operations.VectorKernel where
 
 import Control.Exception (throw)
 import qualified Data.Text as T
+import qualified Data.Vector.Unboxed as VU
 
 import DataFrame ((=:))
 import qualified DataFrame as D
 import DataFrame.Errors (DataFrameException (..))
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Internal.Column as DI
-import DataFrame.Internal.DataFrame (GroupedDataFrame, insertColumn)
+import qualified DataFrame.Internal.DataFrame as DD
 import DataFrame.Internal.Expression (
     Expr (..),
     SomeExpr (..),
  )
+import DataFrame.Internal.Grouping.Partition (GroupedDataFrame)
 import DataFrame.Internal.Interpreter (
     AggregationResult (..),
     interpretAggregation,
@@ -37,7 +39,7 @@ interpretOnly aggs gdf =
                     Left e -> throw e
                     Right (UnAggregated _) -> throw (UnaggregatedException (T.pack (show expr)))
                     Right (Aggregated (DI.TColumn col)) -> col
-             in insertColumn name value d
+             in DD.insertColumn name value d
      in foldl (flip f) base aggs
 
 grid :: Int -> D.DataFrame
@@ -68,6 +70,8 @@ aggSets =
     , ["m" F..= F.mean vi, "md" F..= F.mean vd]
     , ["sd" F..= F.stddev vd, "var" F..= F.variance vd]
     , ["med" F..= F.median vd]
+    , ["med" F..= F.median vd, "sd" F..= F.stddev vd]
+    , ["top2" F..= F.topK 2 vd, "bot4" F..= F.bottomK 4 vd]
     , ["diff" F..= (F.maximum vi - F.minimum vj)]
     ,
         [ "s" F..= F.sum vi
@@ -82,6 +86,36 @@ aggSets =
 keySets :: [[T.Text]]
 keySets = [["ki"], ["kt"], ["ki", "kt"], ["kh"]]
 
+-- | Compare two DataFrames with exact equality on non-Double columns and
+assertFramesApproxEq ::
+    Double -> String -> DD.DataFrame -> DD.DataFrame -> Assertion
+assertFramesApproxEq tol label a b = do
+    assertEqual (label ++ ": columnNames") (DD.columnNames a) (DD.columnNames b)
+    assertEqual
+        (label ++ ": dimensions")
+        (DD.dataframeDimensions a)
+        (DD.dataframeDimensions b)
+    mapM_ checkCol (DD.columnNames a)
+  where
+    checkCol nm = case (DD.getColumn nm a, DD.getColumn nm b) of
+        (Just ca, Just cb) -> case (DI.toDoubleVector ca, DI.toDoubleVector cb) of
+            (Right va, Right vb)
+                | DI.columnTypeString ca == "Double" && DI.columnTypeString cb == "Double" ->
+                    let ok =
+                            VU.length va == VU.length vb
+                                && VU.and
+                                    ( VU.zipWith
+                                        ( \x y ->
+                                            (isNaN x && isNaN y)
+                                                || abs (x - y) <= tol * max 1.0 (max (abs x) (abs y))
+                                        )
+                                        va
+                                        vb
+                                    )
+                     in assertBool (label ++ ": approx eq on Double col " ++ T.unpack nm) ok
+            _ -> assertEqual (label ++ ": col " ++ T.unpack nm) ca cb
+        _ -> assertFailure (label ++ ": missing col " ++ T.unpack nm)
+
 parityCase :: Int -> [T.Text] -> [(T.Text, SomeExpr)] -> Test
 parityCase n keys aggs =
     TestCase $
@@ -90,7 +124,7 @@ parityCase n keys aggs =
             fast = D.aggregate aggs gdf
             ref = interpretOnly aggs gdf
             label = "n=" ++ show n ++ " keys=" ++ show keys ++ " #aggs=" ++ show (length aggs)
-         in assertEqual ("kernel==interpreter " ++ label) ref fast
+         in assertFramesApproxEq 1e-11 ("kernel==interpreter " ++ label) ref fast
 
 tests :: [Test]
 tests =

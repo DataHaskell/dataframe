@@ -1,20 +1,31 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE ExplicitNamespaces #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE NumericUnderscores #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
 
 -- | Validated import from Arrow C Data & Stream Interface structs.
 module DataFrame.IO.Arrow.Import (
+    ImportPolicy (..),
+    DecimalPolicy (..),
+    DuplicateColumnPolicy (..),
+    defaultImportPolicy,
+    strictSqlImportPolicy,
     fromArrowBatch,
     foldArrowStream,
+    foldArrowStreamWith,
     fromArrowStream,
+    fromArrowStreamWith,
 ) where
 
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Internal as BSI
 import qualified Data.Map.Strict as M
+import qualified Data.Set as S
 import qualified Data.Text as T
 import qualified Data.Text.Array as A
 import qualified Data.Vector as V
@@ -27,8 +38,8 @@ import qualified DataFrame.Internal.Column as DI
 
 import Control.Exception (evaluate, finally, mask, throwIO)
 import Control.Monad (forM, forM_, unless, when)
-import Control.Monad.ST (ST, runST, stToIO)
-import Data.Bits (shiftL, shiftR, testBit, (.&.), (.|.))
+import Control.Monad.ST (runST, stToIO)
+import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Int (Int16, Int32, Int64, Int8)
 import Data.List (elemIndex)
@@ -36,6 +47,7 @@ import Data.Ratio ((%))
 import Data.Time.Calendar (Day (ModifiedJulianDay))
 import Data.Time.Clock (DiffTime, UTCTime (UTCTime), picosecondsToDiffTime)
 import Data.Time.LocalTime (TimeOfDay, timeToTimeOfDay)
+import Data.Type.Equality (TestEquality (testEquality), type (:~:) (Refl))
 import Data.Word (Word16, Word32, Word64, Word8)
 import Foreign (
     FunPtr,
@@ -54,16 +66,32 @@ import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CInt (..))
 import GHC.Float (castWord64ToDouble)
 import Text.Read (readMaybe)
+import Type.Reflection (typeRep)
 
 import DataFrame.IO.Arrow.Concat (concatBatches)
 import DataFrame.IO.Arrow.Internal
-import DataFrame.Internal.Column (Column (..))
-import DataFrame.Internal.Data.PackedText (
-    PackedTextData,
-    mkPackedContiguous,
-    mkPackedContiguous32,
-    packedIndexText,
-    packedSlice,
+import DataFrame.Internal.Column (
+    BitSlice (..),
+    Column (..),
+    LogicalType (..),
+    PhysicalArray (..),
+    PhysicalStorage (..),
+    PrimitiveBuffer (..),
+    PrimitiveTag (..),
+    ValidityMask (..),
+    consumesValidity,
+    gatherPhysicalWithSentinel,
+    indexLogical,
+    logicalType,
+    logicalTypeRep,
+    mkAllNullColumn,
+    mkEmptyArray,
+    mkPackedBytes,
+    mkPackedBytes32,
+    mkPhysicalArray,
+    mkTextColumn,
+    mkValidityMask,
+    validityIsValidAt,
  )
 import DataFrame.Internal.DataFrame (DataFrame, fromColumns)
 import qualified DataFrame.Internal.Row as Row
@@ -113,13 +141,59 @@ fromArrowBatch rawSchema rawArray = do
                             `finally` releaseSchemaIfLive schemaPtr
                       )
 
+-- | How Arrow Decimal columns (@Decimal32/64/128/256@) are handled on import.
+data DecimalPolicy
+    = -- | Convert decimal columns to 'Double' (legacy default).
+      DecimalAsDouble
+    | -- | Reject decimal columns before conversion to avoid silent precision
+      DecimalReject
+    deriving (Eq, Show)
+
+-- | How duplicate column names in an Arrow schema are handled on import.
+data DuplicateColumnPolicy
+    = AllowDuplicateColumns
+    | RejectDuplicateColumns
+    deriving (Eq, Show)
+
+-- | Schema validation and conversion policy for Arrow stream imports.
+data ImportPolicy = ImportPolicy
+    { policyDecimal :: !DecimalPolicy
+    , policyDuplicateColumns :: !DuplicateColumnPolicy
+    }
+    deriving (Eq, Show)
+
+-- | Default backwards-compatible import policy.
+defaultImportPolicy :: ImportPolicy
+defaultImportPolicy =
+    ImportPolicy
+        { policyDecimal = DecimalAsDouble
+        , policyDuplicateColumns = AllowDuplicateColumns
+        }
+
+-- | Conservative SQL import policy: rejects lossy decimal-to-Double coercion
+strictSqlImportPolicy :: ImportPolicy
+strictSqlImportPolicy =
+    ImportPolicy
+        { policyDecimal = DecimalReject
+        , policyDuplicateColumns = RejectDuplicateColumns
+        }
+
 -- | Strict left fold over 'DataFrame' batches from an @ArrowArrayStream@.
 foldArrowStream ::
     Ptr stream ->
     acc ->
     (acc -> DataFrame -> IO acc) ->
     IO acc
-foldArrowStream rawStream z step = do
+foldArrowStream = foldArrowStreamWith defaultImportPolicy
+
+-- | Policy-aware strict left fold over 'DataFrame' batches from an
+foldArrowStreamWith ::
+    ImportPolicy ->
+    Ptr stream ->
+    acc ->
+    (acc -> DataFrame -> IO acc) ->
+    IO acc
+foldArrowStreamWith policy rawStream z step = do
     when (rawStream == nullPtr) $ invalidArrow "NULL ArrowArrayStream pointer"
     let streamPtr = castPtr rawStream :: Ptr ArrowArrayStream
     mask $ \restore ->
@@ -135,7 +209,7 @@ foldArrowStream rawStream z step = do
                         (getSchemaFn, getNextFn) <- readStreamCallbacks streamPtr
                         rcS <- callStreamGetSchema getSchemaFn streamPtr schemaBuf
                         when (rcS /= 0) $ throwStreamError streamPtr rcS
-                        _ <- restore (parseTopSchema schemaBuf)
+                        _ <- restore (emptyDataFrameFromSchemaWith policy schemaBuf)
                         let loop !acc = do
                                 mDf <- pullNextBatch restore streamPtr getNextFn schemaBuf
                                 case mDf of
@@ -151,7 +225,11 @@ foldArrowStream rawStream z step = do
 
 -- | Import an @ArrowArrayStream@ into one 'DataFrame', preserving schema.
 fromArrowStream :: Ptr stream -> IO DataFrame
-fromArrowStream rawStream = do
+fromArrowStream = fromArrowStreamWith defaultImportPolicy
+
+-- | Policy-aware import of an @ArrowArrayStream@ into one 'DataFrame'
+fromArrowStreamWith :: ImportPolicy -> Ptr stream -> IO DataFrame
+fromArrowStreamWith policy rawStream = do
     when (rawStream == nullPtr) $ invalidArrow "NULL ArrowArrayStream pointer"
     let streamPtr = castPtr rawStream :: Ptr ArrowArrayStream
     mask $ \restore ->
@@ -167,7 +245,7 @@ fromArrowStream rawStream = do
                         (getSchemaFn, getNextFn) <- readStreamCallbacks streamPtr
                         rcS <- callStreamGetSchema getSchemaFn streamPtr schemaBuf
                         when (rcS /= 0) $ throwStreamError streamPtr rcS
-                        emptyDf <- restore (emptyDataFrameFromSchema schemaBuf)
+                        emptyDf <- restore (emptyDataFrameFromSchemaWith policy schemaBuf)
                         batchesRef <- newIORef []
                         let loop = do
                                 mDf <- pullNextBatch restore streamPtr getNextFn schemaBuf
@@ -342,16 +420,24 @@ parseTopSchema schemaPtr = do
         throwIO (UnsupportedArrowFormat (T.pack "<root>") rootFmt)
     readSchemaChildren schemaPtr
 
-emptyDataFrameFromSchema :: Ptr ArrowSchema -> IO DataFrame
-emptyDataFrameFromSchema schemaPtr = do
+emptyDataFrameFromSchemaWith :: ImportPolicy -> Ptr ArrowSchema -> IO DataFrame
+emptyDataFrameFromSchemaWith policy schemaPtr = do
     fields <- parseTopSchema schemaPtr
+    when (policyDuplicateColumns policy == RejectDuplicateColumns) $
+        checkDuplicateNames S.empty (map (\(n, _, _) -> n) fields)
     cols <- forM fields $ \(name, fmtStr, cs) -> do
-        col <- emptyColumnFromSchema name fmtStr cs
+        col <- emptyColumnFromSchemaWith policy name fmtStr cs
         pure (name, col)
     pure (fromColumns cols)
+  where
+    checkDuplicateNames _ [] = pure ()
+    checkDuplicateNames seen (n : ns)
+        | S.member n seen = throwIO (DuplicateArrowColumn n)
+        | otherwise = checkDuplicateNames (S.insert n seen) ns
 
-emptyColumnFromSchema :: T.Text -> String -> Ptr ArrowSchema -> IO Column
-emptyColumnFromSchema name fmtStr schemaPtr = do
+emptyColumnFromSchemaWith ::
+    ImportPolicy -> T.Text -> String -> Ptr ArrowSchema -> IO Column
+emptyColumnFromSchemaWith policy name fmtStr schemaPtr = do
     dictPtr <- readAt schemaPtr _schemaDictionary :: IO (Ptr ArrowSchema)
     if dictPtr /= nullPtr
         then do
@@ -365,85 +451,129 @@ emptyColumnFromSchema name fmtStr schemaPtr = do
             when (dictFmtCS == nullPtr) $
                 throwIO (UnsupportedArrowFormat name "<null>")
             dictFmt <- peekCString dictFmtCS
-            emptyColumnFromSchema name dictFmt dictPtr
+            emptyColumnFromSchemaWith policy name dictFmt dictPtr
         else case fmtStr of
-            "n" -> pure (BoxedColumn Nothing (V.empty :: V.Vector ()))
-            "b" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Bool))
-            "c" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int8))
-            "s" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int16))
-            "i" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int32))
-            "l" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int64))
-            "C" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Word8))
-            "S" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Word16))
-            "I" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Word32))
-            "L" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Word64))
-            "e" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Double))
-            "f" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Double))
-            "g" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Double))
+            "n" -> pure (mkEmptyCol @())
+            "b" -> pure (mkEmptyCol @Bool)
+            "c" -> pure (mkEmptyCol @Int8)
+            "s" -> pure (mkEmptyCol @Int16)
+            "i" -> pure (mkEmptyCol @Int32)
+            "l" -> pure (mkEmptyCol @Int64)
+            "C" -> pure (mkEmptyCol @Word8)
+            "S" -> pure (mkEmptyCol @Word16)
+            "I" -> pure (mkEmptyCol @Word32)
+            "L" -> pure (mkEmptyCol @Word64)
+            "e" -> pure (mkEmptyCol @Double)
+            "f" -> pure (mkEmptyCol @Double)
+            "g" -> pure (mkEmptyCol @Double)
             "u" -> pure emptyPackedText
             "U" -> pure emptyPackedText
             "vu" -> pure emptyPackedText
-            "z" -> pure (BoxedColumn Nothing (V.empty :: V.Vector BS.ByteString))
-            "Z" -> pure (BoxedColumn Nothing (V.empty :: V.Vector BS.ByteString))
-            "vz" -> pure (BoxedColumn Nothing (V.empty :: V.Vector BS.ByteString))
-            "tdD" -> pure (BoxedColumn Nothing (V.empty :: V.Vector Day))
-            "tdm" -> pure (BoxedColumn Nothing (V.empty :: V.Vector Day))
-            "tts" -> pure (BoxedColumn Nothing (V.empty :: V.Vector TimeOfDay))
-            "ttm" -> pure (BoxedColumn Nothing (V.empty :: V.Vector TimeOfDay))
-            "ttu" -> pure (BoxedColumn Nothing (V.empty :: V.Vector TimeOfDay))
-            "ttn" -> pure (BoxedColumn Nothing (V.empty :: V.Vector TimeOfDay))
-            "tDs" -> pure (BoxedColumn Nothing (V.empty :: V.Vector DiffTime))
-            "tDm" -> pure (BoxedColumn Nothing (V.empty :: V.Vector DiffTime))
-            "tDu" -> pure (BoxedColumn Nothing (V.empty :: V.Vector DiffTime))
-            "tDn" -> pure (BoxedColumn Nothing (V.empty :: V.Vector DiffTime))
-            "tiM" -> pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int32))
-            "tiD" ->
-                pure (UnboxedColumn Nothing (VU.empty :: VU.Vector (Int32, Int32)))
-            "tin" ->
-                pure (BoxedColumn Nothing (V.empty :: V.Vector (Int32, Int32, Int64)))
-            "+l" -> emptyListColumn name schemaPtr
-            "+L" -> emptyListColumn name schemaPtr
-            "+vl" -> emptyListColumn name schemaPtr
-            "+vL" -> emptyListColumn name schemaPtr
-            "+m" -> emptyMapColumn name schemaPtr
+            "z" -> pure (mkEmptyCol @BS.ByteString)
+            "Z" -> pure (mkEmptyCol @BS.ByteString)
+            "vz" -> pure (mkEmptyCol @BS.ByteString)
+            "tdD" -> pure (mkEmptyCol @Day)
+            "tdm" -> pure (mkEmptyCol @Day)
+            "tts" -> pure (mkEmptyCol @TimeOfDay)
+            "ttm" -> pure (mkEmptyCol @TimeOfDay)
+            "ttu" -> pure (mkEmptyCol @TimeOfDay)
+            "ttn" -> pure (mkEmptyCol @TimeOfDay)
+            "tDs" -> pure (mkEmptyCol @DiffTime)
+            "tDm" -> pure (mkEmptyCol @DiffTime)
+            "tDu" -> pure (mkEmptyCol @DiffTime)
+            "tDn" -> pure (mkEmptyCol @DiffTime)
+            "tiM" -> pure (mkEmptyCol @Int32)
+            "tiD" -> pure (mkEmptyCol @(Int32, Int32))
+            "tin" -> pure (mkEmptyCol @(Int32, Int32, Int64))
+            "+l" -> emptyListColumnWith policy name schemaPtr
+            "+L" -> emptyListColumnWith policy name schemaPtr
+            "+vl" -> emptyListColumnWith policy name schemaPtr
+            "+vL" -> emptyListColumnWith policy name schemaPtr
+            "+m" -> emptyMapColumnWith policy name schemaPtr
             "+s" -> do
                 children <- readSchemaChildren schemaPtr
-                forM_ children $ \(cn, cf, cs) -> emptyColumnFromSchema cn cf cs
-                pure (BoxedColumn Nothing (V.empty :: V.Vector (M.Map T.Text Row.Any)))
+                forM_ children $ \(cn, cf, cs) -> emptyColumnFromSchemaWith policy cn cf cs
+                pure (mkEmptyCol @(M.Map T.Text Row.Any))
             "+r" -> do
                 children <- readSchemaChildren schemaPtr
                 case children of
                     [(_, reFmt, _), (vn, vFmt, vs)]
                         | reFmt `elem` ["s", "i", "l"] ->
-                            emptyColumnFromSchema vn vFmt vs
+                            emptyColumnFromSchemaWith policy vn vFmt vs
                     _ -> invalidArrow "invalid Run-End Encoded schema children"
             _
                 | Just _ <- parseDecimalFormat fmtStr ->
-                    pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Double))
+                    case policyDecimal policy of
+                        DecimalAsDouble ->
+                            pure (mkEmptyCol @Double)
+                        DecimalReject ->
+                            throwIO
+                                ( UnsupportedArrowFormat
+                                    name
+                                    ( fmtStr
+                                        ++ " (decimal rejected by strict policy; cast to VARCHAR in SQL for exact transport)"
+                                    )
+                                )
                 | Just _ <- parseFixedWidth "w:" fmtStr ->
-                    pure (BoxedColumn Nothing (V.empty :: V.Vector BS.ByteString))
+                    pure (mkEmptyCol @BS.ByteString)
                 | Just _ <- parseTimestampFormat fmtStr ->
-                    pure (BoxedColumn Nothing (V.empty :: V.Vector UTCTime))
+                    pure (mkEmptyCol @UTCTime)
                 | Just _ <- parseFixedWidth "+w:" fmtStr ->
-                    emptyListColumn name schemaPtr
+                    emptyListColumnWith policy name schemaPtr
                 | Just (_, typeIds) <- parseUnionFormat fmtStr -> do
                     children <- readSchemaChildren schemaPtr
                     when (length children /= length typeIds) $
                         invalidArrow "union schema children count mismatch"
-                    forM_ children $ \(cn, cf, cs) -> emptyColumnFromSchema cn cf cs
-                    pure (BoxedColumn Nothing (V.empty :: V.Vector Row.Any))
+                    forM_ children $ \(cn, cf, cs) -> emptyColumnFromSchemaWith policy cn cf cs
+                    pure (mkEmptyCol @Row.Any)
                 | otherwise -> throwIO (UnsupportedArrowFormat name fmtStr)
 
-emptyPackedText :: Column
-emptyPackedText =
-    PackedText Nothing (mkPackedContiguous32 A.empty (VU.singleton 0))
+emptyColumnFromSchema :: T.Text -> String -> Ptr ArrowSchema -> IO Column
+emptyColumnFromSchema = emptyColumnFromSchemaWith defaultImportPolicy
 
 emptyListColumn :: T.Text -> Ptr ArrowSchema -> IO Column
-emptyListColumn name schemaPtr = do
+emptyListColumn = emptyListColumnWith defaultImportPolicy
+
+emptyMapColumn :: T.Text -> Ptr ArrowSchema -> IO Column
+emptyMapColumn = emptyMapColumnWith defaultImportPolicy
+
+mkEmptyCol :: forall a. (DI.Columnable a) => Column
+mkEmptyCol = Column (logicalType @a) mkEmptyArray
+
+mkPrimCol ::
+    forall a.
+    (DI.Columnable a) =>
+    PrimitiveTag a -> Int -> ValidityMask -> PrimitiveBuffer -> Column
+mkPrimCol tag n AllValid pb =
+    Column (LPrimitive tag) (mkPhysicalArray n AllValid (PrimitiveStorage pb))
+mkPrimCol tag n vm pb =
+    Column (LNullable (LPrimitive tag)) (mkPhysicalArray n vm (PrimitiveStorage pb))
+
+mkBoxedOrEncodedCol ::
+    forall a.
+    (DI.Columnable a) =>
+    Int -> ValidityMask -> V.Vector a -> Column
+mkBoxedOrEncodedCol _ AllValid vec =
+    DI.fromVector vec
+mkBoxedOrEncodedCol n AllNull _ =
+    mkAllNullColumn @a n
+mkBoxedOrEncodedCol n vm vec =
+    DI.fromVector
+        ( V.generate n $ \i ->
+            if validityIsValidAt vm i
+                then Just (V.unsafeIndex vec i)
+                else Nothing
+        )
+
+emptyPackedText :: Column
+emptyPackedText = mkEmptyCol @T.Text
+
+emptyListColumnWith :: ImportPolicy -> T.Text -> Ptr ArrowSchema -> IO Column
+emptyListColumnWith policy name schemaPtr = do
     children <- readSchemaChildren schemaPtr
     case children of
         [(cn, cf, cs)] -> do
-            elemEmpty <- emptyColumnFromSchema cn cf cs
+            elemEmpty <- emptyColumnFromSchemaWith policy cn cf cs
             pure (wrapEmptyList elemEmpty)
         _ ->
             invalidArrow
@@ -453,24 +583,19 @@ emptyListColumn name schemaPtr = do
                 )
 
 wrapEmptyList :: Column -> Column
-wrapEmptyList (BoxedColumn _ (_ :: V.Vector a)) =
-    BoxedColumn Nothing (V.empty :: V.Vector [Maybe a])
-wrapEmptyList (UnboxedColumn _ (_ :: VU.Vector a)) =
-    BoxedColumn Nothing (V.empty :: V.Vector [Maybe a])
-wrapEmptyList (PackedText _ _) =
-    BoxedColumn Nothing (V.empty :: V.Vector [Maybe T.Text])
-wrapEmptyList c@(MergedColumn _ _) = wrapEmptyList (DI.materializeMerged c)
+wrapEmptyList (Column (_ :: LogicalType a) _) =
+    mkEmptyCol @[Maybe a]
 
-emptyMapColumn :: T.Text -> Ptr ArrowSchema -> IO Column
-emptyMapColumn name schemaPtr = do
+emptyMapColumnWith :: ImportPolicy -> T.Text -> Ptr ArrowSchema -> IO Column
+emptyMapColumnWith policy name schemaPtr = do
     children <- readSchemaChildren schemaPtr
     case children of
         [(_, "+s", entrySchema)] -> do
             entryChildren <- readSchemaChildren entrySchema
             case entryChildren of
                 [(kn, kf, ks), (vn, vf, vs)] -> do
-                    keyEmpty <- emptyColumnFromSchema kn kf ks
-                    valEmpty <- emptyColumnFromSchema vn vf vs
+                    keyEmpty <- emptyColumnFromSchemaWith policy kn kf ks
+                    valEmpty <- emptyColumnFromSchemaWith policy vn vf vs
                     pure (wrapEmptyMap keyEmpty valEmpty)
                 _ ->
                     invalidArrow
@@ -486,21 +611,8 @@ emptyMapColumn name schemaPtr = do
                 )
 
 wrapEmptyMap :: Column -> Column -> Column
-wrapEmptyMap keyCol valCol = case (materializeIfPacked keyCol, materializeIfPacked valCol) of
-    (BoxedColumn _ (_ :: V.Vector k), BoxedColumn _ (_ :: V.Vector v)) ->
-        BoxedColumn Nothing (V.empty :: V.Vector [(k, Maybe v)])
-    (BoxedColumn _ (_ :: V.Vector k), UnboxedColumn _ (_ :: VU.Vector v)) ->
-        BoxedColumn Nothing (V.empty :: V.Vector [(k, Maybe v)])
-    (UnboxedColumn _ (_ :: VU.Vector k), BoxedColumn _ (_ :: V.Vector v)) ->
-        BoxedColumn Nothing (V.empty :: V.Vector [(k, Maybe v)])
-    (UnboxedColumn _ (_ :: VU.Vector k), UnboxedColumn _ (_ :: VU.Vector v)) ->
-        BoxedColumn Nothing (V.empty :: V.Vector [(k, Maybe v)])
-    _ -> BoxedColumn Nothing (V.empty :: V.Vector [(Row.Any, Maybe Row.Any)])
-
-materializeIfPacked :: Column -> Column
-materializeIfPacked c@(PackedText _ _) = DI.materializePacked c
-materializeIfPacked c@(MergedColumn _ _) = DI.materializeMerged c
-materializeIfPacked c = c
+wrapEmptyMap (Column (_ :: LogicalType k) _) (Column (_ :: LogicalType v) _) =
+    mkEmptyCol @[(k, Maybe v)]
 
 -- * Batch & Column Import
 
@@ -656,9 +768,9 @@ readPlainColumn name fmtStr schemaPtr nRows topOff childOff arrayPtr = do
 
 -- * Validity Bitmap Helpers
 
-readValidity :: Int -> Int -> Int64 -> Ptr () -> IO (Maybe DI.Bitmap)
+readValidity :: Int -> Int -> Int64 -> Ptr () -> IO ValidityMask
 readValidity !off !n !nullCnt !bitmapVoid
-    | n <= 0 || nullCnt == 0 || bitmapVoid == nullPtr = pure Nothing
+    | n <= 0 || nullCnt == 0 || bitmapVoid == nullPtr = pure AllValid
     | otherwise = do
         let bitmapPtr = castPtr bitmapVoid :: Ptr Word8
             !outBytes = (n + 7) `shiftR` 3
@@ -667,16 +779,14 @@ readValidity !off !n !nullCnt !bitmapVoid
             if off .&. 7 == 0
                 then readAlignedBitmap bitmapPtr (off `shiftR` 3) outBytes tmask
                 else readShiftedBitmap bitmapPtr off n outBytes tmask
-        if nullCnt > 0 || DI.bitmapHasNulls n bm
-            then pure (Just bm)
-            else pure Nothing
+        pure (mkValidityMask (BitSlice 0 n bm))
 
 validityTailMask :: Int -> Word8
 validityTailMask !n =
     let !r = n .&. 7
      in if r == 0 then 0xFF else (1 `shiftL` r) - 1
 
-readAlignedBitmap :: Ptr Word8 -> Int -> Int -> Word8 -> IO DI.Bitmap
+readAlignedBitmap :: Ptr Word8 -> Int -> Int -> Word8 -> IO (VU.Vector Word8)
 readAlignedBitmap bitmapPtr !byteOff !outBytes !tmask = stToIO $ do
     marr <- A.new outBytes
     A.copyFromPointer marr 0 (bitmapPtr `plusPtr` byteOff) outBytes
@@ -687,7 +797,8 @@ readAlignedBitmap bitmapPtr !byteOff !outBytes !tmask = stToIO $ do
     farr <- A.unsafeFreeze marr
     pure (VUB.V_Word8 (VP.Vector 0 outBytes farr))
 
-readShiftedBitmap :: Ptr Word8 -> Int -> Int -> Int -> Word8 -> IO DI.Bitmap
+readShiftedBitmap ::
+    Ptr Word8 -> Int -> Int -> Int -> Word8 -> IO (VU.Vector Word8)
 readShiftedBitmap bitmapPtr !off !n !outBytes !tmask =
     let !byteOff = off `shiftR` 3
         !sh = off .&. 7
@@ -724,124 +835,123 @@ requireNonNullData p label =
 
 readNullCol :: Int -> Column
 readNullCol !n
-    | n <= 0 = BoxedColumn Nothing (V.empty :: V.Vector ())
-    | otherwise =
-        let !nBytes = (n + 7) `shiftR` 3
-            !bm = VU.replicate nBytes (0 :: Word8)
-         in BoxedColumn (Just bm) (V.replicate n ())
+    | n <= 0 = mkEmptyCol @()
+    | otherwise = mkAllNullColumn @() n
 
 readBoolCol :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readBoolCol !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Bool))
+    | n == 0 = pure (mkEmptyCol @Bool)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Bool data"
         let dataPtr = castPtr dataVoid :: Ptr Word8
-        mbm <- readValidity off n nullCnt bitmapVoid
-        vec <- VU.generateM n $ \i -> do
-            let !bitPos = off + i
-            b <- peekElemOff dataPtr (bitPos `shiftR` 3)
-            pure (testBit b (bitPos .&. 7))
-        pure (UnboxedColumn mbm vec)
+            !outBytes = (n + 7) `shiftR` 3
+            !tmask = validityTailMask n
+        vm <- readValidity off n nullCnt bitmapVoid
+        bytes <-
+            if off .&. 7 == 0
+                then readAlignedBitmap dataPtr (off `shiftR` 3) outBytes tmask
+                else readShiftedBitmap dataPtr off n outBytes tmask
+        pure (mkPrimCol PBool n vm (PrimBit (BitSlice 0 n bytes)))
 
 -- * Integer & Unsigned Integer Readers
 
 readInt8Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readInt8Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int8))
+    | n == 0 = pure (mkEmptyCol @Int8)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Int8 data"
         let dataPtr = (castPtr dataVoid :: Ptr Int8) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         arr <- copyPtrToByteArray dataPtr n
-        pure (UnboxedColumn mbm (VUB.V_Int8 (VP.Vector 0 n arr)))
+        pure (mkPrimCol PInt8 n vm (PrimI8 (VUB.V_Int8 (VP.Vector 0 n arr))))
 
 readInt16Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readInt16Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int16))
+    | n == 0 = pure (mkEmptyCol @Int16)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Int16 data"
         let dataPtr = (castPtr dataVoid :: Ptr Int16) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         arr <- copyPtrToByteArray dataPtr (n * 2)
-        pure (UnboxedColumn mbm (VUB.V_Int16 (VP.Vector 0 n arr)))
+        pure (mkPrimCol PInt16 n vm (PrimI16 (VUB.V_Int16 (VP.Vector 0 n arr))))
 
 readInt32Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readInt32Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int32))
+    | n == 0 = pure (mkEmptyCol @Int32)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Int32 data"
         let dataPtr = (castPtr dataVoid :: Ptr Int32) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         arr <- copyPtrToByteArray dataPtr (n * 4)
-        pure (UnboxedColumn mbm (VUB.V_Int32 (VP.Vector 0 n arr)))
+        pure (mkPrimCol PInt32 n vm (PrimI32 (VUB.V_Int32 (VP.Vector 0 n arr))))
 
 readInt64Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readInt64Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int64))
+    | n == 0 = pure (mkEmptyCol @Int64)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Int64 data"
         let dataPtr = (castPtr dataVoid :: Ptr Int64) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         arr <- copyPtrToByteArray dataPtr (n * 8)
-        pure (UnboxedColumn mbm (VUB.V_Int64 (VP.Vector 0 n arr)))
+        pure (mkPrimCol PInt64 n vm (PrimI64 (VUB.V_Int64 (VP.Vector 0 n arr))))
 
 readWord8Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readWord8Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Word8))
+    | n == 0 = pure (mkEmptyCol @Word8)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "UInt8 data"
         let dataPtr = (castPtr dataVoid :: Ptr Word8) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         arr <- copyPtrToByteArray dataPtr n
-        pure (UnboxedColumn mbm (VUB.V_Word8 (VP.Vector 0 n arr)))
+        pure (mkPrimCol PWord8 n vm (PrimU8 (VUB.V_Word8 (VP.Vector 0 n arr))))
 
 readWord16Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readWord16Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Word16))
+    | n == 0 = pure (mkEmptyCol @Word16)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "UInt16 data"
         let dataPtr = (castPtr dataVoid :: Ptr Word16) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         arr <- copyPtrToByteArray dataPtr (n * 2)
-        pure (UnboxedColumn mbm (VUB.V_Word16 (VP.Vector 0 n arr)))
+        pure (mkPrimCol PWord16 n vm (PrimU16 (VUB.V_Word16 (VP.Vector 0 n arr))))
 
 readWord32Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readWord32Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Word32))
+    | n == 0 = pure (mkEmptyCol @Word32)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "UInt32 data"
         let dataPtr = (castPtr dataVoid :: Ptr Word32) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         arr <- copyPtrToByteArray dataPtr (n * 4)
-        pure (UnboxedColumn mbm (VUB.V_Word32 (VP.Vector 0 n arr)))
+        pure (mkPrimCol PWord32 n vm (PrimU32 (VUB.V_Word32 (VP.Vector 0 n arr))))
 
 readWord64Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readWord64Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Word64))
+    | n == 0 = pure (mkEmptyCol @Word64)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "UInt64 data"
         let dataPtr = (castPtr dataVoid :: Ptr Word64) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         arr <- copyPtrToByteArray dataPtr (n * 8)
-        pure (UnboxedColumn mbm (VUB.V_Word64 (VP.Vector 0 n arr)))
+        pure (mkPrimCol PWord64 n vm (PrimU64 (VUB.V_Word64 (VP.Vector 0 n arr))))
 
 -- * Floating Point & Decimal Readers
 
@@ -867,42 +977,42 @@ halfToDouble w =
 
 readFloat16Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readFloat16Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Double))
+    | n == 0 = pure (mkEmptyCol @Double)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Float16 data"
         let dataPtr = (castPtr dataVoid :: Ptr Word16) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         vec <- VU.generateM n (fmap halfToDouble . peekElemOff dataPtr)
-        pure (UnboxedColumn mbm vec)
+        pure (mkPrimCol PDouble n vm (PrimF64 vec))
 
 readFloat32Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readFloat32Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Double))
+    | n == 0 = pure (mkEmptyCol @Double)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Float32 data"
         let dataPtr = (castPtr dataVoid :: Ptr Float) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         vec <-
             VU.generateM
                 n
                 (fmap (realToFrac :: Float -> Double) . peekElemOff dataPtr)
-        pure (UnboxedColumn mbm vec)
+        pure (mkPrimCol PDouble n vm (PrimF64 vec))
 
 readFloat64Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readFloat64Col !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Double))
+    | n == 0 = pure (mkEmptyCol @Double)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Float64 data"
         let dataPtr = (castPtr dataVoid :: Ptr Double) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         arr <- copyPtrToByteArray dataPtr (n * 8)
-        pure (UnboxedColumn mbm (VUB.V_Double (VP.Vector 0 n arr)))
+        pure (mkPrimCol PDouble n vm (PrimF64 (VUB.V_Double (VP.Vector 0 n arr))))
 
 scaleDecimalToDouble :: Int -> Integer -> Double
 scaleDecimalToDouble !scale !val
@@ -912,12 +1022,12 @@ scaleDecimalToDouble !scale !val
 
 readDecimalCol :: Int -> Int -> Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readDecimalCol !bitWidth !scale !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Double))
+    | n == 0 = pure (mkEmptyCol @Double)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Decimal data"
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         vec <- case bitWidth of
             32 -> do
                 let p = (castPtr dataVoid :: Ptr Int32) `advancePtr` off
@@ -948,7 +1058,7 @@ readDecimalCol !bitWidth !scale !off !n !nullCnt bufArr
                                 .|. toInteger w0
                     pure (scaleDecimalToDouble scale val)
             _ -> invalidArrow ("unsupported decimal bit width: " ++ show bitWidth)
-        pure (UnboxedColumn mbm vec)
+        pure (mkPrimCol PDouble n vm (PrimF64 vec))
 
 -- * String & Binary Readers
 
@@ -1003,9 +1113,9 @@ readUtf8Col !off !n !nullCnt bufArr
                         (n + 1)
                         (fmap (subtract baseOff32) . peekElemOff offsetPtr)
         validateMonotonic32 foffs
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         farr <- copyPtrToByteArray (charPtr `plusPtr` baseByte) totalBytes
-        pure (PackedText mbm (mkPackedContiguous32 farr foffs))
+        pure (mkTextColumn n vm (mkPackedBytes32 farr foffs))
 
 readLargeUtf8Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readLargeUtf8Col !off !n !nullCnt bufArr
@@ -1024,7 +1134,7 @@ readLargeUtf8Col !off !n !nullCnt bufArr
         let !baseByte = fromIntegral baseOff64 :: Int
             !totalBytes = fromIntegral (endOff64 - baseOff64) :: Int
         when (totalBytes > 0) $ requireNonNullData charVoid "LargeUtf8 data"
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         if totalBytes <= int32Max
             then do
                 foffs <-
@@ -1033,7 +1143,7 @@ readLargeUtf8Col !off !n !nullCnt bufArr
                         pure (fromIntegral (o - baseOff64) :: Int32)
                 validateMonotonic32 foffs
                 farr <- copyPtrToByteArray (charPtr `plusPtr` baseByte) totalBytes
-                pure (PackedText mbm (mkPackedContiguous32 farr foffs))
+                pure (mkTextColumn n vm (mkPackedBytes32 farr foffs))
             else do
                 foffs <-
                     VU.generateM (n + 1) $ \i -> do
@@ -1041,7 +1151,7 @@ readLargeUtf8Col !off !n !nullCnt bufArr
                         pure (fromIntegral (o - baseOff64) :: Int)
                 validateMonotonicInt foffs
                 farr <- copyPtrToByteArray (charPtr `plusPtr` baseByte) totalBytes
-                pure (PackedText mbm (mkPackedContiguous farr foffs))
+                pure (mkTextColumn n vm (mkPackedBytes farr foffs))
 
 readViewSlicePtr ::
     Ptr Word8 -> Int64 -> Ptr (Ptr ()) -> Int -> IO (Ptr Word8, Int)
@@ -1070,11 +1180,10 @@ readUtf8ViewCol !off !n !nullCnt !nBufs bufArr
         bitmapVoid <- peekElemOff bufArr 0
         viewsVoid <- peekElemOff bufArr 1
         requireNonNullData viewsVoid "Utf8View views"
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         let viewsPtr = castPtr viewsVoid :: Ptr Word8
-            isValid i = maybe True (`DI.bitmapTestBit` i) mbm
         slices <- V.generateM n $ \i ->
-            if isValid i
+            if validityIsValidAt vm i
                 then readViewSlicePtr viewsPtr nBufs bufArr (off + i)
                 else pure (nullPtr, 0)
         let !totalBytes = V.foldl' (\acc (_, l) -> acc + l) 0 slices
@@ -1095,18 +1204,18 @@ readUtf8ViewCol !off !n !nullCnt !nBufs bufArr
                             (\acc i -> acc + fromIntegral (snd (V.unsafeIndex slices i)))
                             (0 :: Int32)
                             (VU.enumFromN 0 n)
-                pure (PackedText mbm (mkPackedContiguous32 farr foffs))
+                pure (mkTextColumn n vm (mkPackedBytes32 farr foffs))
             else do
                 let !foffs =
                         VU.scanl'
                             (\acc i -> acc + snd (V.unsafeIndex slices i))
                             (0 :: Int)
                             (VU.enumFromN 0 n)
-                pure (PackedText mbm (mkPackedContiguous farr foffs))
+                pure (mkTextColumn n vm (mkPackedBytes farr foffs))
 
 readBinaryCol :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readBinaryCol !off !n !nullCnt bufArr
-    | n == 0 = pure (BoxedColumn Nothing (V.empty :: V.Vector BS.ByteString))
+    | n == 0 = pure (mkEmptyCol @BS.ByteString)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         offsetVoid <- peekElemOff bufArr 1
@@ -1121,16 +1230,16 @@ readBinaryCol !off !n !nullCnt bufArr
                     - fromIntegral (VU.unsafeIndex offs 0) ::
                     Int
         when (totalBytes > 0) $ requireNonNullData dataVoid "Binary data"
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         vec <- V.generateM n $ \i -> do
             let !s = fromIntegral (VU.unsafeIndex offs i) :: Int
                 !e = fromIntegral (VU.unsafeIndex offs (i + 1)) :: Int
             copyPtrToByteString (dataPtr `plusPtr` s) (e - s)
-        pure (BoxedColumn mbm vec)
+        pure (mkBoxedOrEncodedCol n vm vec)
 
 readLargeBinaryCol :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readLargeBinaryCol !off !n !nullCnt bufArr
-    | n == 0 = pure (BoxedColumn Nothing (V.empty :: V.Vector BS.ByteString))
+    | n == 0 = pure (mkEmptyCol @BS.ByteString)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         offsetVoid <- peekElemOff bufArr 1
@@ -1142,43 +1251,42 @@ readLargeBinaryCol !off !n !nullCnt bufArr
         validateMonotonicInt offs
         let !totalBytes = VU.unsafeIndex offs n - VU.unsafeIndex offs 0
         when (totalBytes > 0) $ requireNonNullData dataVoid "LargeBinary data"
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         vec <- V.generateM n $ \i -> do
             let !s = VU.unsafeIndex offs i
                 !e = VU.unsafeIndex offs (i + 1)
             copyPtrToByteString (dataPtr `plusPtr` s) (e - s)
-        pure (BoxedColumn mbm vec)
+        pure (mkBoxedOrEncodedCol n vm vec)
 
 readBinaryViewCol :: Int -> Int -> Int64 -> Int64 -> Ptr (Ptr ()) -> IO Column
 readBinaryViewCol !off !n !nullCnt !nBufs bufArr
-    | n == 0 = pure (BoxedColumn Nothing (V.empty :: V.Vector BS.ByteString))
+    | n == 0 = pure (mkEmptyCol @BS.ByteString)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         viewsVoid <- peekElemOff bufArr 1
         requireNonNullData viewsVoid "BinaryView views"
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         let viewsPtr = castPtr viewsVoid :: Ptr Word8
-            isValid i = maybe True (`DI.bitmapTestBit` i) mbm
         vec <- V.generateM n $ \i ->
-            if isValid i
+            if validityIsValidAt vm i
                 then do
                     (srcPtr, len) <- readViewSlicePtr viewsPtr nBufs bufArr (off + i)
                     copyPtrToByteString srcPtr len
                 else pure BS.empty
-        pure (BoxedColumn mbm vec)
+        pure (mkBoxedOrEncodedCol n vm vec)
 
 readFixedBinaryCol :: Int -> Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readFixedBinaryCol !byteWidth !off !n !nullCnt bufArr
-    | n == 0 = pure (BoxedColumn Nothing (V.empty :: V.Vector BS.ByteString))
+    | n == 0 = pure (mkEmptyCol @BS.ByteString)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         when (byteWidth > 0) $ requireNonNullData dataVoid "FixedSizeBinary data"
         let dataPtr = castPtr dataVoid :: Ptr Word8
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         vec <- V.generateM n $ \i ->
             copyPtrToByteString (dataPtr `plusPtr` ((off + i) * byteWidth)) byteWidth
-        pure (BoxedColumn mbm vec)
+        pure (mkBoxedOrEncodedCol n vm vec)
 
 -- * Temporal Readers (Date, Time, Timestamp, Duration, Interval)
 
@@ -1196,134 +1304,133 @@ epochToUTCTime !ticksPerSecond !psPerTick !v =
 
 readDate32Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readDate32Col !off !n !nullCnt bufArr
-    | n == 0 = pure (BoxedColumn Nothing (V.empty :: V.Vector Day))
+    | n == 0 = pure (mkEmptyCol @Day)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Date32 data"
         let dataPtr = (castPtr dataVoid :: Ptr Int32) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         vec <- V.generateM n $ \i -> do
             d <- peekElemOff dataPtr i
             pure (ModifiedJulianDay (40_587 + fromIntegral d))
-        pure (BoxedColumn mbm vec)
+        pure (mkBoxedOrEncodedCol n vm vec)
 
 readDate64Col :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readDate64Col !off !n !nullCnt bufArr
-    | n == 0 = pure (BoxedColumn Nothing (V.empty :: V.Vector Day))
+    | n == 0 = pure (mkEmptyCol @Day)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Date64 data"
         let dataPtr = (castPtr dataVoid :: Ptr Int64) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         vec <- V.generateM n $ \i -> do
             ms <- peekElemOff dataPtr i
             let !days = ms `div` 86_400_000
             pure (ModifiedJulianDay (40_587 + fromIntegral days))
-        pure (BoxedColumn mbm vec)
+        pure (mkBoxedOrEncodedCol n vm vec)
 
 readTime32Col :: Integer -> Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readTime32Col !psPerTick !off !n !nullCnt bufArr
-    | n == 0 = pure (BoxedColumn Nothing (V.empty :: V.Vector TimeOfDay))
+    | n == 0 = pure (mkEmptyCol @TimeOfDay)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Time32 data"
         let dataPtr = (castPtr dataVoid :: Ptr Int32) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         vec <- V.generateM n $ \i -> do
             v <- peekElemOff dataPtr i
             pure (timeToTimeOfDay (picosecondsToDiffTime (fromIntegral v * psPerTick)))
-        pure (BoxedColumn mbm vec)
+        pure (mkBoxedOrEncodedCol n vm vec)
 
 readTime64Col :: Integer -> Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readTime64Col !psPerTick !off !n !nullCnt bufArr
-    | n == 0 = pure (BoxedColumn Nothing (V.empty :: V.Vector TimeOfDay))
+    | n == 0 = pure (mkEmptyCol @TimeOfDay)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Time64 data"
         let dataPtr = (castPtr dataVoid :: Ptr Int64) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         vec <- V.generateM n $ \i -> do
             v <- peekElemOff dataPtr i
             pure (timeToTimeOfDay (picosecondsToDiffTime (fromIntegral v * psPerTick)))
-        pure (BoxedColumn mbm vec)
+        pure (mkBoxedOrEncodedCol n vm vec)
 
 readTimestampCol ::
     Int64 -> Integer -> Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readTimestampCol !tps !psPerTick !off !n !nullCnt bufArr
-    | n == 0 = pure (BoxedColumn Nothing (V.empty :: V.Vector UTCTime))
+    | n == 0 = pure (mkEmptyCol @UTCTime)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Timestamp data"
         let dataPtr = (castPtr dataVoid :: Ptr Int64) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         vec <- V.generateM n $ \i -> do
             v <- peekElemOff dataPtr i
             pure (epochToUTCTime tps psPerTick v)
-        pure (BoxedColumn mbm vec)
+        pure (mkBoxedOrEncodedCol n vm vec)
 
 readDurationCol :: Integer -> Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readDurationCol !psPerTick !off !n !nullCnt bufArr
-    | n == 0 = pure (BoxedColumn Nothing (V.empty :: V.Vector DiffTime))
+    | n == 0 = pure (mkEmptyCol @DiffTime)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Duration data"
         let dataPtr = (castPtr dataVoid :: Ptr Int64) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         vec <- V.generateM n $ \i -> do
             v <- peekElemOff dataPtr i
             pure (picosecondsToDiffTime (fromIntegral v * psPerTick))
-        pure (BoxedColumn mbm vec)
+        pure (mkBoxedOrEncodedCol n vm vec)
 
 readIntervalMonthsCol :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readIntervalMonthsCol !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector Int32))
+    | n == 0 = pure (mkEmptyCol @Int32)
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Interval(months) data"
         let dataPtr = (castPtr dataVoid :: Ptr Int32) `advancePtr` off
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         arr <- copyPtrToByteArray dataPtr (n * 4)
-        pure (UnboxedColumn mbm (VUB.V_Int32 (VP.Vector 0 n arr)))
+        pure (mkPrimCol PInt32 n vm (PrimI32 (VUB.V_Int32 (VP.Vector 0 n arr))))
 
 readIntervalDayTimeCol :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readIntervalDayTimeCol !off !n !nullCnt bufArr
-    | n == 0 = pure (UnboxedColumn Nothing (VU.empty :: VU.Vector (Int32, Int32)))
+    | n == 0 = pure (mkEmptyCol @(Int32, Int32))
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Interval(day_time) data"
         let dataPtr = (castPtr dataVoid :: Ptr Int32) `advancePtr` (off * 2)
-        mbm <- readValidity off n nullCnt bitmapVoid
-        vec <- VU.generateM n $ \i -> do
+        vm <- readValidity off n nullCnt bitmapVoid
+        vec <- V.generateM n $ \i -> do
             d <- peekElemOff dataPtr (i * 2)
             ms <- peekElemOff dataPtr (i * 2 + 1)
             pure (d, ms)
-        pure (UnboxedColumn mbm vec)
+        pure (mkBoxedOrEncodedCol n vm vec)
 
 readIntervalMonthDayNanoCol :: Int -> Int -> Int64 -> Ptr (Ptr ()) -> IO Column
 readIntervalMonthDayNanoCol !off !n !nullCnt bufArr
-    | n == 0 =
-        pure (BoxedColumn Nothing (V.empty :: V.Vector (Int32, Int32, Int64)))
+    | n == 0 = pure (mkEmptyCol @(Int32, Int32, Int64))
     | otherwise = do
         bitmapVoid <- peekElemOff bufArr 0
         dataVoid <- peekElemOff bufArr 1
         requireNonNullData dataVoid "Interval(month_day_nano) data"
         let basePtr = castPtr dataVoid :: Ptr Word8
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         vec <- V.generateM n $ \i -> do
             let !p = basePtr `plusPtr` ((off + i) * 16)
             m <- readAt p 0 :: IO Int32
             d <- readAt p 4 :: IO Int32
             ns <- readAt p 8 :: IO Int64
             pure (m, d, ns)
-        pure (BoxedColumn mbm vec)
+        pure (mkBoxedOrEncodedCol n vm vec)
 
 -- * Dictionary-Encoded Column Reader
 
@@ -1388,140 +1495,37 @@ readDictionaryCol name fmtStr dictSchemaPtr nRows topOff childOff arrayPtr = do
             dataVoid <- peekElemOff bufArr 1
             requireNonNullData dataVoid "Dictionary index"
             let !off = fromIntegral (topOff + childOff) :: Int
-            idxBm <- readValidity off nRows nullCnt bitmapVoid
+            idxVm <- readValidity off nRows nullCnt bitmapVoid
             idxs <- readIndexBuffer fmtStr off nRows dataVoid
             dictLen64 <- readAt dictArrayPtr _arrayLength :: IO Int64
             when (dictLen64 < 0) $ invalidArrow "negative dictionary ArrowArray length"
             let !dictLen = fromIntegral dictLen64 :: Int
             dictCol <-
                 readArrowColumn name dictFmt dictSchemaPtr dictLen dictLen64 0 dictArrayPtr
-            gatherColumn idxBm idxs dictCol
+            gatherColumn idxVm idxs dictCol
 
-buildBitmapFromPredicate :: Int -> (Int -> Bool) -> Maybe DI.Bitmap
-buildBitmapFromPredicate !n isValid
-    | n <= 0 = Nothing
-    | otherwise =
-        let !nBytes = (n + 7) `shiftR` 3
-            !bm = runST $ do
-                marr <- A.newFilled nBytes 0
-                let mv = VUB.MV_Word8 (VPM.MVector 0 nBytes marr)
-                    goByte !b
-                        | b >= nBytes = pure ()
-                        | otherwise = do
-                            let !base = b * 8
-                                !limit = min 8 (n - base)
-                                pack !k !acc
-                                    | k >= limit = acc
-                                    | isValid (base + k) =
-                                        pack (k + 1) (acc .|. (1 `shiftL` k))
-                                    | otherwise = pack (k + 1) acc
-                            VUM.unsafeWrite mv b (pack 0 0)
-                            goByte (b + 1)
-                goByte 0
-                farr <- A.unsafeFreeze marr
-                pure (VUB.V_Word8 (VP.Vector 0 nBytes farr))
-         in if DI.bitmapHasNulls n bm then Just bm else Nothing
-
-gatherColumn :: Maybe DI.Bitmap -> VU.Vector Int -> Column -> IO Column
-gatherColumn idxBm idxs dictCol = do
+gatherColumn :: ValidityMask -> VU.Vector Int -> Column -> IO Column
+gatherColumn idxVm idxs (Column lt dictPa) = do
     let !n = VU.length idxs
-        !dictLen = DI.columnLength dictCol
-        idxValid i = maybe True (`DI.bitmapTestBit` i) idxBm
+        !dictLen = arrayLength dictPa
     forM_ [0 .. n - 1] $ \i ->
-        when (idxValid i) $ do
+        when (validityIsValidAt idxVm i) $ do
             let !dIdx = VU.unsafeIndex idxs i
             when (dIdx < 0 || dIdx >= dictLen) $
                 invalidArrow "dictionary index out of bounds"
-    let dictBm = DI.columnBitmap dictCol
-        rowValid i =
-            idxValid i
-                && maybe True (\bm -> DI.bitmapTestBit bm (VU.unsafeIndex idxs i)) dictBm
-        !outBm = case (idxBm, dictBm) of
-            (Nothing, Nothing) -> Nothing
-            _ -> buildBitmapFromPredicate n rowValid
-    case dictCol of
-        UnboxedColumn _ vec ->
-            pure $
-                UnboxedColumn outBm $
-                    runST $ do
-                        mv <- VUM.new n
-                        forM_ [0 .. n - 1] $ \i ->
-                            when (rowValid i) $
-                                VUM.unsafeWrite
-                                    mv
-                                    i
-                                    (VU.unsafeIndex vec (VU.unsafeIndex idxs i))
-                        VU.unsafeFreeze mv
-        BoxedColumn _ vec ->
-            pure $
-                BoxedColumn outBm $
-                    V.generate n $ \i ->
-                        if rowValid i
-                            then V.unsafeIndex vec (VU.unsafeIndex idxs i)
-                            else error "DataFrame.IO.Arrow: accessed null dictionary slot"
-        PackedText _ p -> do
-            let !totalBytes =
-                    VU.foldl'
-                        ( \acc i ->
-                            if rowValid i
-                                then
-                                    let (_, _, l) = packedSlice p (VU.unsafeIndex idxs i)
-                                     in acc + l
-                                else acc
-                        )
-                        0
-                        (VU.enumFromN 0 n)
-            pure $ runST $ gatherPackedTextST n totalBytes outBm rowValid idxs p
-        MergedColumn _ _ ->
-            gatherColumn idxBm idxs (DI.materializeMerged dictCol)
-
-gatherPackedTextST ::
-    Int ->
-    Int ->
-    Maybe DI.Bitmap ->
-    (Int -> Bool) ->
-    VU.Vector Int ->
-    PackedTextData ->
-    ST s Column
-gatherPackedTextST !n !totalBytes outBm rowValid idxs p = do
-    marr <- A.new (max 1 totalBytes)
-    if totalBytes <= int32Max
-        then do
-            offsMV <- VUM.unsafeNew (n + 1)
-            VUM.unsafeWrite offsMV 0 (0 :: Int32)
-            let go !i !pos
-                    | i >= n = pure ()
-                    | not (rowValid i) = do
-                        VUM.unsafeWrite offsMV (i + 1) (fromIntegral pos)
-                        go (i + 1) pos
-                    | otherwise = do
-                        let (srcArr, srcOff, len) = packedSlice p (VU.unsafeIndex idxs i)
-                        when (len > 0) $ A.copyI len marr pos srcArr srcOff
-                        let !pos' = pos + len
-                        VUM.unsafeWrite offsMV (i + 1) (fromIntegral pos')
-                        go (i + 1) pos'
-            go 0 0
-            farr <- A.unsafeFreeze marr
-            foffs <- VU.unsafeFreeze offsMV
-            pure (PackedText outBm (mkPackedContiguous32 farr foffs))
-        else do
-            offsMV <- VUM.unsafeNew (n + 1)
-            VUM.unsafeWrite offsMV 0 (0 :: Int)
-            let go !i !pos
-                    | i >= n = pure ()
-                    | not (rowValid i) = do
-                        VUM.unsafeWrite offsMV (i + 1) pos
-                        go (i + 1) pos
-                    | otherwise = do
-                        let (srcArr, srcOff, len) = packedSlice p (VU.unsafeIndex idxs i)
-                        when (len > 0) $ A.copyI len marr pos srcArr srcOff
-                        let !pos' = pos + len
-                        VUM.unsafeWrite offsMV (i + 1) pos'
-                        go (i + 1) pos'
-            go 0 0
-            farr <- A.unsafeFreeze marr
-            foffs <- VU.unsafeFreeze offsMV
-            pure (PackedText outBm (mkPackedContiguous farr foffs))
+    let !sentIxs =
+            VU.generate n $ \i ->
+                if validityIsValidAt idxVm i
+                    then VU.unsafeIndex idxs i
+                    else (-1)
+        !gathered = gatherPhysicalWithSentinel sentIxs dictPa
+        !outVm = arrayValidity gathered
+    pure $ case (lt, outVm) of
+        (LNullable inner, AllValid)
+            | not (consumesValidity inner) -> Column inner gathered
+        (LNullable _, _) -> Column lt gathered
+        (_, AllValid) -> Column lt gathered
+        (_, _) -> Column (LNullable lt) gathered
 
 -- * Nested / Compound Type Readers
 
@@ -1558,7 +1562,7 @@ readListCol name schemaPtr arrayPtr !off !n !nullCnt bufArr !isLarge
         bitmapVoid <- peekElemOff bufArr 0
         offsetVoid <- peekElemOff bufArr 1
         requireNonNullData offsetVoid "List offset"
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         offs <-
             if isLarge
                 then do
@@ -1586,7 +1590,7 @@ readListCol name schemaPtr arrayPtr !off !n !nullCnt bufArr !isLarge
         let !starts = VU.generate n (\i -> VU.unsafeIndex offs i - start0)
             !lens =
                 VU.generate n (\i -> VU.unsafeIndex offs (i + 1) - VU.unsafeIndex offs i)
-        pure (sliceIntoListColumn mbm n starts lens childCol)
+        pure (sliceIntoListColumn vm n starts lens childCol)
 
 readListViewCol ::
     T.Text ->
@@ -1611,7 +1615,7 @@ readListViewCol name schemaPtr arrayPtr !off !n !nullCnt bufArr !isLarge
         sizeVoid <- peekElemOff bufArr 2
         requireNonNullData offsetVoid "ListView offset"
         requireNonNullData sizeVoid "ListView size"
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         (starts, lens) <-
             if isLarge
                 then do
@@ -1629,15 +1633,14 @@ readListViewCol name schemaPtr arrayPtr !off !n !nullCnt bufArr !isLarge
         childLen64 <- readAt childArr _arrayLength :: IO Int64
         when (childLen64 < 0) $ invalidArrow "negative list view child length"
         let !childLen = fromIntegral childLen64 :: Int
-            isValid i = maybe True (`DI.bitmapTestBit` i) mbm
         forM_ [0 .. n - 1] $ \i ->
-            when (isValid i) $ do
+            when (validityIsValidAt vm i) $ do
                 let !s = VU.unsafeIndex starts i
                     !l = VU.unsafeIndex lens i
                 when (s < 0 || l < 0 || s + l > childLen) $
                     invalidArrow "out-of-bounds ListView offset/size"
         childCol <- readArrowColumn cn cf cs childLen childLen64 0 childArr
-        pure (sliceIntoListColumn mbm n starts lens childCol)
+        pure (sliceIntoListColumn vm n starts lens childCol)
 
 readFixedSizeListCol ::
     T.Text ->
@@ -1658,7 +1661,7 @@ readFixedSizeListCol name schemaPtr arrayPtr !listSize !off !n !nullCnt bufArr
             _ -> invalidArrow "fixed-size list schema must have exactly 1 child"
         childArr <- readChildArray arrayPtr 0
         bitmapVoid <- peekElemOff bufArr 0
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         let !start0 = off * listSize
             !childSliceLen = n * listSize
         childCol <-
@@ -1672,54 +1675,29 @@ readFixedSizeListCol name schemaPtr arrayPtr !listSize !off !n !nullCnt bufArr
                 childArr
         let !starts = VU.generate n (* listSize)
             !lens = VU.replicate n listSize
-        pure (sliceIntoListColumn mbm n starts lens childCol)
+        pure (sliceIntoListColumn vm n starts lens childCol)
 
 sliceIntoListColumn ::
-    Maybe DI.Bitmap -> Int -> VU.Vector Int -> VU.Vector Int -> Column -> Column
-sliceIntoListColumn mbm !n starts lens childCol =
-    let isValid i = maybe True (`DI.bitmapTestBit` i) mbm
-     in case childCol of
-            UnboxedColumn cbm vec ->
-                BoxedColumn mbm $
-                    V.generate n $ \i ->
-                        if not (isValid i)
-                            then []
-                            else
-                                let !s = VU.unsafeIndex starts i
-                                    !l = VU.unsafeIndex lens i
-                                 in [ if maybe True (`DI.bitmapTestBit` k) cbm
-                                        then Just (VU.unsafeIndex vec k)
-                                        else Nothing
-                                    | k <- [s .. s + l - 1]
-                                    ]
-            BoxedColumn cbm vec ->
-                BoxedColumn mbm $
-                    V.generate n $ \i ->
-                        if not (isValid i)
-                            then []
-                            else
-                                let !s = VU.unsafeIndex starts i
-                                    !l = VU.unsafeIndex lens i
-                                 in [ if maybe True (`DI.bitmapTestBit` k) cbm
-                                        then Just (V.unsafeIndex vec k)
-                                        else Nothing
-                                    | k <- [s .. s + l - 1]
-                                    ]
-            PackedText cbm p ->
-                BoxedColumn mbm $
-                    V.generate n $ \i ->
-                        if not (isValid i)
-                            then []
-                            else
-                                let !s = VU.unsafeIndex starts i
-                                    !l = VU.unsafeIndex lens i
-                                 in [ if maybe True (`DI.bitmapTestBit` k) cbm
-                                        then Just (packedIndexText p k)
-                                        else Nothing
-                                    | k <- [s .. s + l - 1]
-                                    ]
-            MergedColumn _ _ ->
-                sliceIntoListColumn mbm n starts lens (DI.materializeMerged childCol)
+    ValidityMask -> Int -> VU.Vector Int -> VU.Vector Int -> Column -> Column
+sliceIntoListColumn vm !n starts lens (Column lt childPa) = case lt of
+    LNullable _ ->
+        let !vec = V.generate n $ \i ->
+                if not (validityIsValidAt vm i)
+                    then []
+                    else
+                        let !s = VU.unsafeIndex starts i
+                            !l = VU.unsafeIndex lens i
+                         in [indexLogical lt childPa k | k <- [s .. s + l - 1]]
+         in mkBoxedOrEncodedCol n vm vec
+    _ ->
+        let !vec = V.generate n $ \i ->
+                if not (validityIsValidAt vm i)
+                    then []
+                    else
+                        let !s = VU.unsafeIndex starts i
+                            !l = VU.unsafeIndex lens i
+                         in [Just (indexLogical lt childPa k) | k <- [s .. s + l - 1]]
+         in mkBoxedOrEncodedCol n vm vec
 
 readMapCol ::
     T.Text ->
@@ -1749,7 +1727,7 @@ readMapCol name schemaPtr arrayPtr !off !n !nullCnt bufArr
         bitmapVoid <- peekElemOff bufArr 0
         offsetVoid <- peekElemOff bufArr 1
         requireNonNullData offsetVoid "Map offset"
-        mbm <- readValidity off n nullCnt bitmapVoid
+        vm <- readValidity off n nullCnt bitmapVoid
         let p = (castPtr offsetVoid :: Ptr Int32) `advancePtr` off
         offs32 <- VU.generateM (n + 1) (peekElemOff p)
         validateMonotonic32 offs32
@@ -1770,65 +1748,82 @@ readMapCol name schemaPtr arrayPtr !off !n !nullCnt bufArr
                         fromIntegral (VU.unsafeIndex offs32 (i + 1))
                             - fromIntegral (VU.unsafeIndex offs32 i)
                     )
-        pure (sliceIntoMapColumn mbm n starts lens keyCol valCol)
+        pure (sliceIntoMapColumn vm n starts lens keyCol valCol)
 
 sliceIntoMapColumn ::
-    Maybe DI.Bitmap ->
+    ValidityMask ->
     Int ->
     VU.Vector Int ->
     VU.Vector Int ->
     Column ->
     Column ->
     Column
-sliceIntoMapColumn mbm !n starts lens keyCol valCol =
-    let isValid i = maybe True (`DI.bitmapTestBit` i) mbm
-        build ::
-            (DI.Columnable k, DI.Columnable v) =>
-            (Int -> k) ->
-            Maybe DI.Bitmap ->
-            (Int -> v) ->
-            Column
-        build keyAt valBm valAt =
-            BoxedColumn mbm $
-                V.generate n $ \i ->
-                    if not (isValid i)
+sliceIntoMapColumn vm !n starts lens (Column kLt kPa) (Column vLt vPa) =
+    case vLt of
+        LNullable _ ->
+            let !vec = V.generate n $ \i ->
+                    if not (validityIsValidAt vm i)
                         then []
                         else
                             let !s = VU.unsafeIndex starts i
                                 !l = VU.unsafeIndex lens i
-                             in [ ( keyAt k
-                                  , if maybe True (`DI.bitmapTestBit` k) valBm
-                                        then Just (valAt k)
-                                        else Nothing
-                                  )
-                                | k <- [s .. s + l - 1]
+                             in [(indexLogical kLt kPa k, indexLogical vLt vPa k) | k <- [s .. s + l - 1]]
+             in mkBoxedOrEncodedCol n vm vec
+        _ ->
+            let !vec = V.generate n $ \i ->
+                    if not (validityIsValidAt vm i)
+                        then []
+                        else
+                            let !s = VU.unsafeIndex starts i
+                                !l = VU.unsafeIndex lens i
+                             in [ (indexLogical kLt kPa k, Just (indexLogical vLt vPa k)) | k <- [s .. s + l - 1]
                                 ]
-     in case (materializeIfPacked keyCol, materializeIfPacked valCol) of
-            (BoxedColumn _ kv, BoxedColumn vbm vv) ->
-                build (V.unsafeIndex kv) vbm (V.unsafeIndex vv)
-            (BoxedColumn _ kv, UnboxedColumn vbm vv) ->
-                build (V.unsafeIndex kv) vbm (VU.unsafeIndex vv)
-            (UnboxedColumn _ kv, BoxedColumn vbm vv) ->
-                build (VU.unsafeIndex kv) vbm (V.unsafeIndex vv)
-            (UnboxedColumn _ kv, UnboxedColumn vbm vv) ->
-                build (VU.unsafeIndex kv) vbm (VU.unsafeIndex vv)
-            _ -> BoxedColumn mbm (V.replicate n ([] :: [(Row.Any, Maybe Row.Any)]))
+             in mkBoxedOrEncodedCol n vm vec
 
 colElemToAny :: Column -> Int -> Row.Any
-colElemToAny col !i = case col of
-    UnboxedColumn bm vec ->
-        if maybe True (`DI.bitmapTestBit` i) bm
-            then Row.toAny (VU.unsafeIndex vec i)
-            else Row.Null
-    BoxedColumn bm vec ->
-        if maybe True (`DI.bitmapTestBit` i) bm
-            then Row.toAny (V.unsafeIndex vec i)
-            else Row.Null
-    PackedText bm p ->
-        if maybe True (`DI.bitmapTestBit` i) bm
-            then Row.toAny (packedIndexText p i)
-            else Row.Null
-    MergedColumn _ _ -> colElemToAny (DI.materializeMerged col) i
+colElemToAny (Column lt pa) !i = case lt of
+    LNullable inner ->
+        case indexLogical lt pa i of
+            Nothing -> Row.Null
+            Just x -> toAnyWithLogical inner x (Row.toAny (Just x))
+    _ -> Row.toAny (indexLogical lt pa i)
+
+toAnyWithLogical :: LogicalType a -> a -> Row.Any -> Row.Any
+toAnyWithLogical lt x fallback = case lt of
+    LPrimitive tag -> case tag of
+        PInt -> Row.toAny x
+        PInt8 -> Row.toAny x
+        PInt16 -> Row.toAny x
+        PInt32 -> Row.toAny x
+        PInt64 -> Row.toAny x
+        PWord -> Row.toAny x
+        PWord8 -> Row.toAny x
+        PWord16 -> Row.toAny x
+        PWord32 -> Row.toAny x
+        PWord64 -> Row.toAny x
+        PFloat -> Row.toAny x
+        PDouble -> Row.toAny x
+        PBool -> Row.toAny x
+    LText -> Row.toAny x
+    LBytes -> Row.toAny x
+    _
+        | Just Refl <- testEquality (logicalTypeRep lt) (typeRep @Day) -> Row.toAny x
+        | Just Refl <- testEquality (logicalTypeRep lt) (typeRep @TimeOfDay) ->
+            Row.toAny x
+        | Just Refl <- testEquality (logicalTypeRep lt) (typeRep @UTCTime) ->
+            Row.toAny x
+        | Just Refl <- testEquality (logicalTypeRep lt) (typeRep @DiffTime) ->
+            Row.toAny x
+        | Just Refl <- testEquality (logicalTypeRep lt) (typeRep @()) -> Row.toAny x
+        | Just Refl <- testEquality (logicalTypeRep lt) (typeRep @(Int32, Int32)) ->
+            Row.toAny x
+        | Just Refl <- testEquality (logicalTypeRep lt) (typeRep @(Int32, Int32, Int64)) ->
+            Row.toAny x
+        | Just Refl <- testEquality (logicalTypeRep lt) (typeRep @(M.Map T.Text Row.Any)) ->
+            Row.toAny x
+        | Just Refl <- testEquality (logicalTypeRep lt) (typeRep @Row.Any) ->
+            Row.toAny x
+        | otherwise -> fallback
 
 readStructCol ::
     Ptr ArrowSchema ->
@@ -1843,23 +1838,22 @@ readStructCol schemaPtr arrayPtr !off !n !nullCnt bufArr = do
     if n == 0
         then do
             forM_ children $ \(cn, cf, cs) -> emptyColumnFromSchema cn cf cs
-            pure (BoxedColumn Nothing (V.empty :: V.Vector (M.Map T.Text Row.Any)))
+            pure (mkEmptyCol @(M.Map T.Text Row.Any))
         else do
             bitmapVoid <- peekElemOff bufArr 0
-            mbm <- readValidity off n nullCnt bitmapVoid
+            vm <- readValidity off n nullCnt bitmapVoid
             childCols <- forM (zip [0 ..] children) $ \(idx, (cn, cf, cs)) -> do
                 ca <- readChildArray arrayPtr idx
                 col <-
                     readArrowColumn cn cf cs n (fromIntegral n) (fromIntegral off) ca
                 pure (cn, col)
-            let isValid i = maybe True (`DI.bitmapTestBit` i) mbm
-                !vec = V.generate n $ \i ->
-                    if not (isValid i)
+            let !vec = V.generate n $ \i ->
+                    if not (validityIsValidAt vm i)
                         then M.empty
                         else
                             M.fromList
                                 [(cn, colElemToAny col i) | (cn, col) <- childCols]
-            pure (BoxedColumn mbm vec)
+            pure (mkBoxedOrEncodedCol n vm vec)
 
 readUnionCol ::
     Ptr ArrowSchema ->
@@ -1877,7 +1871,7 @@ readUnionCol schemaPtr arrayPtr !isDense typeIds !off !n bufArr = do
     if n == 0
         then do
             forM_ children $ \(cn, cf, cs) -> emptyColumnFromSchema cn cf cs
-            pure (BoxedColumn Nothing (V.empty :: V.Vector Row.Any))
+            pure (mkEmptyCol @Row.Any)
         else do
             typeIdVoid <- peekElemOff bufArr 0
             requireNonNullData typeIdVoid "Union type_ids"
@@ -1907,7 +1901,7 @@ readUnionCol schemaPtr arrayPtr !isDense typeIds !off !n bufArr = do
                                 when (cOff < 0 || cOff >= DI.columnLength col) $
                                     invalidArrow "dense union offset out of bounds"
                                 pure (colElemToAny col cOff)
-                    pure (BoxedColumn Nothing vec)
+                    pure (DI.fromVector vec)
                 else do
                     childCols <-
                         V.fromList
@@ -1922,7 +1916,7 @@ readUnionCol schemaPtr arrayPtr !isDense typeIds !off !n bufArr = do
                         case elemIndex tid typeIds of
                             Nothing -> invalidArrow ("unknown union type_id: " ++ show tid)
                             Just cIdx -> pure (colElemToAny (V.unsafeIndex childCols cIdx) i)
-                    pure (BoxedColumn Nothing vec)
+                    pure (DI.fromVector vec)
 
 readRunEndEncodedCol ::
     Ptr ArrowSchema -> Ptr ArrowArray -> Int -> Int -> IO Column
@@ -1946,7 +1940,7 @@ readRunEndEncodedCol schemaPtr arrayPtr !off !n = do
             runEndsCol <- readArrowColumn rn rFmt rs nRuns nRuns64 0 runEndsArr
             valuesCol <- readArrowColumn vn vFmt vs nRuns nRuns64 0 valuesArr
             runEnds <- case runEndsCol of
-                UnboxedColumn Nothing _ ->
+                Column (LPrimitive _) pa | arrayValidity pa == AllValid ->
                     case DI.toIntVector runEndsCol of
                         Right iv -> pure iv
                         Left _ -> invalidArrow "run_ends must be integer vector"
@@ -1979,4 +1973,4 @@ readRunEndEncodedCol schemaPtr arrayPtr !off !n = do
                                 fill (i + 1) r'
                     fill 0 (findStart 0)
                     VU.unsafeFreeze mv
-            gatherColumn Nothing idxs valuesCol
+            gatherColumn AllValid idxs valuesCol

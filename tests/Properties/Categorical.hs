@@ -3,6 +3,7 @@
 -- | Property tests pinning the categorical laws of set algebra and migration.
 module Properties.Categorical (tests) where
 
+import qualified Data.List as L
 import Data.Text ()
 
 import qualified DataFrame as D
@@ -20,7 +21,9 @@ nRows = fst . dataframeDimensions
 
 -- | Equality of the underlying row sets, a sound oracle for the topos laws.
 sameRows :: DataFrame -> DataFrame -> Property
-sameRows x y = x === y
+sameRows x y =
+    (columnNames x, L.sortOn (map (fmap show)) (D.toRowList x))
+        === (columnNames y, L.sortOn (map (fmap show)) (D.toRowList y))
 
 -- | A schema-compatible pair: two row-subsets of a common base frame.
 data Pair = Pair DataFrame DataFrame deriving (Show)

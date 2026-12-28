@@ -38,7 +38,6 @@ import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import Data.Type.Equality (TestEquality (testEquality), type (:~:) (Refl))
 import qualified Data.Vector as V
-import qualified Data.Vector.Generic as VG
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word8)
 import GHC.Stack (HasCallStack)
@@ -46,12 +45,17 @@ import Type.Reflection (TypeRep, typeRep)
 
 import DataFrame.Internal.Column (
     Column (..),
-    Columnable,
+    LogicalType (..),
+    PhysicalArray (..),
+    ValidityMask (..),
+    columnToTextVec,
+    columnTypeString,
     isNumeric,
-    materializeMerged,
-    materializePacked,
+    isNumericLogical,
+    logicalTypeRep,
+    toDoubleVector,
+    toVectorLogical,
  )
-import DataFrame.Internal.Column.Types
 import DataFrame.Internal.DataFrame (DataFrame (..), getColumn)
 
 -- | Aggregation strategy for grouped/categorical plots.
@@ -152,46 +156,20 @@ extractNumericColumn colName df =
 
 -- | Render a column's values as strings (@Text@ as is, @show@ otherwise).
 columnToStrings :: (HasCallStack) => Column -> [T.Text]
-columnToStrings col = case col of
-    BoxedColumn _ (vec :: V.Vector a) ->
-        case testEquality (typeRep @a) (typeRep @T.Text) of
-            Just Refl -> V.toList vec
-            Nothing -> V.toList $ V.map (T.pack . show) vec
-    UnboxedColumn _ vec ->
-        V.toList $ VG.map (T.pack . show) (VG.convert vec)
-    PackedText _ _ -> columnToStrings (materializePacked col)
-    MergedColumn _ _ -> columnToStrings (materializeMerged col)
+columnToStrings = V.toList . columnToTextVec
 
 -- | Coerce a numeric column to @[Double]@; errors on non-numeric elements.
 columnToDoubles :: (HasCallStack) => Column -> [Double]
-columnToDoubles col = case col of
-    BoxedColumn _ vec -> vectorToDoubles vec
-    UnboxedColumn _ vec -> unboxedVectorToDoubles vec
-    PackedText _ _ -> columnToDoubles (materializePacked col)
-    MergedColumn _ _ -> columnToDoubles (materializeMerged col)
-
-vectorToDoubles :: forall a. (Columnable a, Show a) => V.Vector a -> [Double]
-vectorToDoubles vec =
-    case testEquality (typeRep @a) (typeRep @Double) of
-        Just Refl -> V.toList vec
-        Nothing -> case sIntegral @a of
-            STrue -> V.toList $ V.map fromIntegral vec
-            SFalse -> case sFloating @a of
-                STrue -> V.toList $ V.map realToFrac vec
-                SFalse ->
-                    error $ "Column is not numeric (type: " ++ show (typeRep @a) ++ ")"
-
-unboxedVectorToDoubles ::
-    forall a. (Columnable a, VU.Unbox a, Show a) => VU.Vector a -> [Double]
-unboxedVectorToDoubles vec =
-    case testEquality (typeRep @a) (typeRep @Double) of
-        Just Refl -> VU.toList vec
-        Nothing -> case sIntegral @a of
-            STrue -> VU.toList $ VU.map fromIntegral vec
-            SFalse -> case sFloating @a of
-                STrue -> VU.toList $ VU.map realToFrac vec
-                SFalse ->
-                    error $ "Column is not numeric (type: " ++ show (typeRep @a) ++ ")"
+columnToDoubles col@(Column lt pa) = case lt of
+    LNullable inner ->
+        if not (isNumericLogical inner)
+            then error $ "Column is not numeric (type: " ++ columnTypeString col ++ ")"
+            else case arrayValidity pa of
+                AllNull -> replicate (arrayLength pa) 0
+                _ -> columnToDoubles (Column inner pa{arrayValidity = AllValid})
+    _ -> case toDoubleVector col of
+        Right v -> VU.toList v
+        Left _ -> error $ "Column is not numeric (type: " ++ columnTypeString col ++ ")"
 
 getCategoricalCounts ::
     (HasCallStack) => T.Text -> DataFrame -> Maybe [(T.Text, Double)]
@@ -199,18 +177,8 @@ getCategoricalCounts colName df =
     case M.lookup colName (columnIndices df) of
         Nothing -> error $ "Column " ++ T.unpack colName ++ " not found"
         Just idx ->
-            let col = columns df V.! idx
-             in case col of
-                    BoxedColumn _ (vec :: V.Vector a) ->
-                        Just (countBoxed (typeRep @a) vec)
-                    UnboxedColumn _ (vec :: VU.Vector a) ->
-                        Just (countUnboxed (typeRep @a) vec)
-                    PackedText _ _ -> case materializePacked col of
-                        BoxedColumn _ (vec :: V.Vector a) -> Just (countBoxed (typeRep @a) vec)
-                        _ -> Nothing
-                    MergedColumn _ _ -> case materializeMerged col of
-                        BoxedColumn _ (vec :: V.Vector a) -> Just (countBoxed (typeRep @a) vec)
-                        _ -> Nothing
+            case columns df V.! idx of
+                Column lt pa -> Just (countBoxed (logicalTypeRep lt) (toVectorLogical lt pa))
   where
     countBoxed ::
         forall a. (Show a) => TypeRep a -> V.Vector a -> [(T.Text, Double)]
@@ -223,23 +191,8 @@ getCategoricalCounts colName df =
         | Just Refl <- testEquality tr (typeRep @Float) = toPairs $ countValues vec
         | Just Refl <- testEquality tr (typeRep @Bool) = toPairs $ countValues vec
         | Just Refl <- testEquality tr (typeRep @Char) = toPairs $ countValues vec
+        | Just Refl <- testEquality tr (typeRep @Word8) = toPairs $ countValues vec
         | otherwise = countByShow $ V.toList vec
-
-    countUnboxed ::
-        forall a. (Show a, VU.Unbox a) => TypeRep a -> VU.Vector a -> [(T.Text, Double)]
-    countUnboxed tr vec
-        | Just Refl <- testEquality tr (typeRep @Int) = toPairs $ countValuesUnboxed vec
-        | Just Refl <- testEquality tr (typeRep @Double) =
-            toPairs $ countValuesUnboxed vec
-        | Just Refl <- testEquality tr (typeRep @Float) =
-            toPairs $ countValuesUnboxed vec
-        | Just Refl <- testEquality tr (typeRep @Bool) =
-            toPairs $ countValuesUnboxed vec
-        | Just Refl <- testEquality tr (typeRep @Char) =
-            toPairs $ countValuesUnboxed vec
-        | Just Refl <- testEquality tr (typeRep @Word8) =
-            toPairs $ countValuesUnboxed vec
-        | otherwise = countByShow $ VU.toList vec
 
     toPairs :: (Show a) => [(a, Int)] -> [(T.Text, Double)]
     toPairs = map (\(k, v) -> (T.pack (show k), fromIntegral v))
@@ -249,9 +202,6 @@ getCategoricalCounts colName df =
 
     countValues :: (Ord a) => V.Vector a -> [(a, Int)]
     countValues vec = M.toList $ V.foldr' (\x acc -> M.insertWith (+) x 1 acc) M.empty vec
-
-    countValuesUnboxed :: (Ord a, VU.Unbox a) => VU.Vector a -> [(a, Int)]
-    countValuesUnboxed vec = M.toList $ VU.foldr' (\x acc -> M.insertWith (+) x 1 acc) M.empty vec
 
     countByShow :: (Show a) => [a] -> [(T.Text, Double)]
     countByShow xs =

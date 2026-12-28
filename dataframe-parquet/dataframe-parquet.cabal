@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-parquet
-version:            1.6.2.3
+version:            1.8.0.0
 synopsis:           Parquet reader and writer for the dataframe ecosystem.
 description:
     @DataFrame.IO.Parquet@ — pure-Haskell Parquet 2.0 reader and writer
@@ -16,6 +16,7 @@ maintainer:         mschavinda@gmail.com
 copyright:          (c) 2024-2026 Michael Chavinda
 category:           Data
 tested-with:        GHC ==9.4.8 || ==9.6.7 || ==9.8.4 || ==9.10.3 || ==9.12.2 || ==9.14.1
+extra-doc-files:    CHANGELOG.md
 extra-source-files: tests/data/*.parquet
 
 common warnings
@@ -57,9 +58,9 @@ library
                         async >= 2.2 && < 3,
                         bytestring >= 0.11 && < 0.14,
                         containers >= 0.6.7 && < 0.10,
-                        dataframe-core >= 2.8.2.1 && < 2.9,
-                        dataframe-operations >= 2.8.1 && < 2.9,
-                        dataframe-parsing >= 2.3 && < 2.4,
+                        dataframe-core >= 2.10 && < 2.11,
+                        dataframe-operations >= 2.10 && < 2.11,
+                        dataframe-parsing >= 2.5 && < 2.6,
                         primitive >= 0.7 && < 0.11,
                         directory >= 1.3.0.0 && < 2,
                         filepath >= 1.4 && < 2,
@@ -82,8 +83,8 @@ test-suite dataframe-parquet-tests
     hs-source-dirs:     tests
     build-depends:      base >= 4 && < 5,
                         bytestring >= 0.11 && < 0.14,
-                        dataframe-core >= 2.8.2.1 && < 2.9,
-                        dataframe-operations >= 2.8 && < 2.9,
+                        dataframe-core >= 2.10 && < 2.11,
+                        dataframe-operations >= 2.10 && < 2.11,
                         dataframe-parquet,
                         directory >= 1.3.0.0 && < 2,
                         filepath >= 1.4 && < 2,
@@ -94,11 +95,13 @@ test-suite dataframe-parquet-tests
 
 executable dataframe-parquet-10gb-stress
     import:             warnings
+    if !flag(stress-tests)
+        buildable:      False
     main-is:            StressMain.hs
     other-modules:      DataFrame10GB
     hs-source-dirs:     stress
     build-depends:      base >= 4 && < 5,
-                        dataframe-core >= 2.8.2.1 && < 2.9,
+                        dataframe-core >= 2.10 && < 2.11,
                         dataframe-parquet,
                         filepath >= 1.4 && < 2,
                         temporary >= 1.3 && < 1.5,
@@ -117,7 +120,7 @@ benchmark dataframe-parquet-writer-10gb
     build-depends:      base >= 4 && < 5,
                         criterion >= 1 && < 2,
                         deepseq >= 1.4 && < 2,
-                        dataframe-core >= 2.8.2.1 && < 2.9,
+                        dataframe-core >= 2.10 && < 2.11,
                         dataframe-parquet,
                         directory >= 1.3 && < 2,
                         filepath >= 1.4 && < 2,

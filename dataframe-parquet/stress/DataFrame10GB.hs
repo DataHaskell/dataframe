@@ -1,4 +1,5 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE NumericUnderscores #-}
 
 module DataFrame10GB (
@@ -16,9 +17,19 @@ import Data.Time (UTCTime (UTCTime), addDays, fromGregorian, secondsToDiffTime)
 import qualified Data.Vector as VB
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word8)
-import DataFrame.Internal.Column (Column (..))
-import DataFrame.Internal.Column.Bitmap (Bitmap)
-import DataFrame.Internal.Data.PackedText (mkPackedContiguous32)
+import DataFrame.Internal.Column (
+    BitSlice (..),
+    Column (..),
+    LogicalType (..),
+    PhysicalArray (..),
+    ValidityMask (..),
+    fromUnboxedVector,
+    fromVector,
+    mkPackedBytes32,
+    mkPhysicalArray,
+    mkTextColumn,
+    mkValidityMask,
+ )
 import DataFrame.Internal.DataFrame (DataFrame, fromColumns)
 
 stressRows :: Int
@@ -44,38 +55,60 @@ stressDataFrame = fromColumns (concatMap columnGroup [0 .. stressGroups - 1])
 
 columnGroup :: Int -> [(T.Text, Column)]
 columnGroup group =
-    [ named "int32" (UnboxedColumn Nothing (int32Values group))
-    , named "int64" (UnboxedColumn Nothing (int64Values group))
-    , named "float" (UnboxedColumn Nothing (floatValues group))
-    , named "double" (UnboxedColumn Nothing (doubleValues group))
-    , named "bool" (UnboxedColumn Nothing (boolValues group))
-    , named "timestamp" (BoxedColumn Nothing (timestampValues group))
-    , named "text" (textColumn Nothing group)
+    [ named "int32" (fromUnboxedVector (int32Values group))
+    , named "int64" (fromUnboxedVector (int64Values group))
+    , named "float" (fromUnboxedVector (floatValues group))
+    , named "double" (fromUnboxedVector (doubleValues group))
+    , named "bool" (fromUnboxedVector (boolValues group))
+    , named "timestamp" (fromVector (timestampValues group))
+    , named "text" (textColumn AllValid group)
     , named
         "nullable_int32"
-        (UnboxedColumn (Just nullableBitmap) (int32Values (group + stressGroups)))
+        ( withValidity
+            nullableValidity
+            (fromUnboxedVector (int32Values (group + stressGroups)))
+        )
     , named
         "nullable_int64"
-        (UnboxedColumn (Just nullableBitmap) (int64Values (group + stressGroups)))
+        ( withValidity
+            nullableValidity
+            (fromUnboxedVector (int64Values (group + stressGroups)))
+        )
     , named
         "nullable_float"
-        (UnboxedColumn (Just nullableBitmap) (floatValues (group + stressGroups)))
+        ( withValidity
+            nullableValidity
+            (fromUnboxedVector (floatValues (group + stressGroups)))
+        )
     , named
         "nullable_double"
-        (UnboxedColumn (Just nullableBitmap) (doubleValues (group + stressGroups)))
+        ( withValidity
+            nullableValidity
+            (fromUnboxedVector (doubleValues (group + stressGroups)))
+        )
     , named
         "nullable_bool"
-        (UnboxedColumn (Just nullableBitmap) (boolValues (group + stressGroups)))
+        ( withValidity
+            nullableValidity
+            (fromUnboxedVector (boolValues (group + stressGroups)))
+        )
     , named
         "nullable_timestamp"
-        (BoxedColumn (Just nullableBitmap) (timestampValues (group + stressGroups)))
-    , named "nullable_text" (textColumn (Just nullableBitmap) (group + stressGroups))
+        ( withValidity
+            nullableValidity
+            (fromVector (timestampValues (group + stressGroups)))
+        )
+    , named "nullable_text" (textColumn nullableValidity (group + stressGroups))
     ]
   where
     named suffix column = (T.pack ("group_" <> show group <> "_" <> suffix), column)
+    withValidity vm (Column lt pa) =
+        Column (LNullable lt) (mkPhysicalArray (arrayLength pa) vm (arrayStorage pa))
 
-nullableBitmap :: Bitmap
-nullableBitmap = VU.replicate (stressRows `div` 8) (0xFE :: Word8)
+nullableValidity :: ValidityMask
+nullableValidity =
+    mkValidityMask
+        (BitSlice 0 stressRows (VU.replicate (stressRows `div` 8) (0xFE :: Word8)))
 
 int32Values :: Int -> VU.Vector Int32
 int32Values salt =
@@ -109,8 +142,8 @@ timestampValues salt =
             (secondsToDiffTime (fromIntegral (salt * 1_337 `mod` 86_400)))
         )
 
-textColumn :: Maybe Bitmap -> Int -> Column
-textColumn bitmap salt = PackedText bitmap $ runST $ do
+textColumn :: ValidityMask -> Int -> Column
+textColumn vm salt = mkTextColumn stressRows vm $ runST $ do
     target <- A.new (stressRows * textBytesPerRow)
     let template = textTemplate salt
         fill !row
@@ -124,7 +157,7 @@ textColumn bitmap salt = PackedText bitmap $ runST $ do
             VU.generate
                 (stressRows + 1)
                 (\row -> fromIntegral (row * textBytesPerRow) :: Int32)
-    pure (mkPackedContiguous32 bytes offsets)
+    pure (mkPackedBytes32 bytes offsets)
 
 textTemplate :: Int -> A.Array
 textTemplate salt = A.run $ do

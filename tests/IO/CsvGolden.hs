@@ -579,14 +579,16 @@ dupHeaders = TestLabel "dup_headers" $ TestCase $ do
     assertEqual "dims" (2, 2) (dataframeDimensions df)
     assertEqual "index map" [("a", 1)] (M.toList (columnIndices df))
 
--- Ingest pin: string columns freeze to a shared-buffer 'PackedText'.
+-- Ingest pin: string columns freeze to a shared-buffer 'PackedBytesStorage'.
 textFreezesPacked :: Test
 textFreezesPacked = TestLabel "text_freezes_packed" $ TestCase $ do
     df <- decodeSeparated defaultReadOptions (BL.fromStrict "a,b\n1,x\n2,y\n")
     case getColumn "b" df of
         Nothing -> assertFailure "missing text column"
         Just col -> do
-            assertBool "text column is PackedText" (DI.isPackedText col)
+            assertBool
+                "text column is packed"
+                ("PackedBytes" == drop 1 (dropWhile (/= ':') (DI.columnStorageDescription col)))
             assertEqual "values equal" (texts ["x", "y"]) col
 
 tests :: [Test]

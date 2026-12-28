@@ -13,7 +13,6 @@ import qualified Data.Vector.Unboxed as VU
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Internal.Column as DI
-import DataFrame.Internal.Data.PackedText (mkPackedContiguous)
 import Test.HUnit
 
 -- | Packed UTF-8 column of the given texts.
@@ -22,7 +21,10 @@ packed ts =
     let bytes = BS.concat (map TE.encodeUtf8 ts)
         offs = scanl (+) 0 (map (BS.length . TE.encodeUtf8) ts)
         Text arr _ _ = TE.decodeUtf8 bytes
-     in DI.PackedText Nothing (mkPackedContiguous (arr :: A.Array) (VU.fromList offs))
+     in DI.mkTextColumn
+            (length ts)
+            DI.AllValid
+            (DI.mkPackedBytes (arr :: A.Array) (VU.fromList offs))
 
 rows :: [T.Text]
 rows =

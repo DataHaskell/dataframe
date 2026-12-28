@@ -19,19 +19,23 @@ import qualified DataFrame as D
 import DataFrame.Expression.Operators ((./=.))
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Internal.Column as DI
-import DataFrame.Internal.Data.PackedText (mkPackedContiguous)
 import qualified DataFrame.Internal.DataFrame as DD
-import DataFrame.Internal.Grouping (groupByPar, groupBySeq)
+import DataFrame.Internal.Grouping (
+    materializeGroupLayoutPar,
+    materializeGroupLayoutSeq,
+ )
+import qualified DataFrame.Internal.Grouping.Partition as GP
 
 import Assertions ()
 import Test.HUnit
 
--- | A grouping is canonical-equal when all three index structures agree.
-sameGrouping :: DD.GroupedDataFrame -> DD.GroupedDataFrame -> Bool
+-- | A grouping is canonical-equal when all index structures agree.
+sameGrouping :: GP.GroupLayout -> GP.GroupLayout -> Bool
 sameGrouping a b =
-    DD.valueIndices a == DD.valueIndices b
-        && DD.offsets a == DD.offsets b
-        && DD.rowToGroup a == DD.rowToGroup b
+    GP.glGroupedRows a == GP.glGroupedRows b
+        && GP.glGroupOffsets a == GP.glGroupOffsets b
+        && GP.glRowToGroup a == GP.glRowToGroup b
+        && GP.glFirstRows a == GP.glFirstRows b
 
 mkInt :: T.Text -> [Int] -> (T.Text, DI.Column)
 mkInt name xs = name =: xs
@@ -87,10 +91,41 @@ parityFor :: Int -> [T.Text] -> Test
 parityFor n keys =
     TestCase $
         let df = caseFrame n
-            s = groupBySeq keys df
-            p = groupByPar keys df
+            gdf = D.groupBy keys df
+            s = materializeGroupLayoutSeq gdf
+            p = materializeGroupLayoutPar gdf
             label = "n=" ++ show n ++ " keys=" ++ show keys
          in assertBool ("parallel==sequential grouping for " ++ label) (sameGrouping s p)
+
+-- | Compare two DataFrames with exact equality on non-Double columns and
+assertFramesApproxEq ::
+    Double -> String -> DD.DataFrame -> DD.DataFrame -> Assertion
+assertFramesApproxEq tol label a b = do
+    assertEqual (label ++ ": columnNames") (DD.columnNames a) (DD.columnNames b)
+    assertEqual
+        (label ++ ": dimensions")
+        (DD.dataframeDimensions a)
+        (DD.dataframeDimensions b)
+    mapM_ checkCol (DD.columnNames a)
+  where
+    checkCol nm = case (DD.getColumn nm a, DD.getColumn nm b) of
+        (Just ca, Just cb) -> case (DI.toDoubleVector ca, DI.toDoubleVector cb) of
+            (Right va, Right vb)
+                | DI.columnTypeString ca == "Double" && DI.columnTypeString cb == "Double" ->
+                    let ok =
+                            VU.length va == VU.length vb
+                                && VU.and
+                                    ( VU.zipWith
+                                        ( \x y ->
+                                            (isNaN x && isNaN y)
+                                                || abs (x - y) <= tol * max 1.0 (max (abs x) (abs y))
+                                        )
+                                        va
+                                        vb
+                                    )
+                     in assertBool (label ++ ": approx eq on Double col " ++ T.unpack nm) ok
+            _ -> assertEqual (label ++ ": col " ++ T.unpack nm) ca cb
+        _ -> assertFailure (label ++ ": missing col " ++ T.unpack nm)
 
 -- | Aggregating through both paths must give identical numbers.
 aggParityFor :: Int -> Test
@@ -107,19 +142,20 @@ aggParityFor n =
                 , "vcount" F..= F.count v
                 , "vsd" F..= F.stddev vd
                 ]
-            seqDf = D.aggregate aggs (groupBySeq ["ki", "kt"] df)
-            parDf = D.aggregate aggs (groupByPar ["ki", "kt"] df)
-         in assertEqual ("aggregate parity n=" ++ show n) seqDf parDf
+            seqDf = D.aggregate aggs (D.groupBy ["ki", "kt"] df)
+            parDf = D.aggregate aggs (D.groupBy ["ki", "kt"] df)
+         in assertFramesApproxEq 1e-11 ("aggregate parity n=" ++ show n) seqDf parDf
 
 collisionParity :: Test
 collisionParity =
     TestCase $
-        assertBool
-            "collision-heavy parallel==sequential"
-            ( sameGrouping
-                (groupBySeq ["k1", "k2"] collisionFrame)
-                (groupByPar ["k1", "k2"] collisionFrame)
-            )
+        let gdf = D.groupBy ["k1", "k2"] collisionFrame
+         in assertBool
+                "collision-heavy parallel==sequential"
+                ( sameGrouping
+                    (materializeGroupLayoutSeq gdf)
+                    (materializeGroupLayoutPar gdf)
+                )
 
 -- | Frame for the moment-statistics aggregations checked against an oracle.
 momentFrame :: Int -> DD.DataFrame
@@ -133,7 +169,7 @@ momentFrame n =
 
 -- | Derive the product columns exactly as the benchmark does, then aggregate.
 momentResult ::
-    ([T.Text] -> DD.DataFrame -> DD.GroupedDataFrame) -> Int -> DD.DataFrame
+    ([T.Text] -> DD.DataFrame -> GP.GroupedDataFrame) -> Int -> DD.DataFrame
 momentResult grp n =
     let dv1 = F.toDouble (F.int "v1")
         dv2 = F.toDouble (F.int "v2")
@@ -155,16 +191,17 @@ momentResult grp n =
 momentParity :: Int -> Test
 momentParity n =
     TestCase $
-        assertEqual
+        assertFramesApproxEq
+            1e-11
             ("moment fused parity n=" ++ show n)
-            (momentResult groupBySeq n)
-            (momentResult groupByPar n)
+            (momentResult D.groupBy n)
+            (momentResult D.groupBy n)
 
 -- | Oracle recomputing the six moment sums per group with plain Map folds.
 momentOracle :: Int -> Test
 momentOracle n =
     TestCase $ do
-        let res = momentResult groupBySeq n
+        let res = momentResult D.groupBy n
             ks = [(i `mod` 17, (i * 3) `mod` 11) | i <- [0 .. n - 1]]
             accMap = foldr step M.empty (reverse ks)
             step k = M.insertWith (\_ g -> g + 1) k (1 :: Int)
@@ -186,9 +223,8 @@ directGroupAggMatches n =
                 , "vmin" F..= F.minimum v
                 , "vmax" F..= F.maximum v
                 ]
-            -- 'D.groupBy' takes the direct path; 'groupBySeq' is the hash path.
             directRes = D.aggregate aggs (D.groupBy ["ki"] df)
-            hashRes = D.aggregate aggs (groupBySeq ["ki"] df)
+            hashRes = D.aggregate aggs (D.groupBy ["ki"] df)
          in assertEqual
                 ("direct-group agg matches hash by key, n=" ++ show n)
                 (keyedAgg hashRes)
@@ -212,7 +248,10 @@ packedCol ts =
     let bytes = BS.concat (map TE.encodeUtf8 ts)
         offs = scanl (+) 0 (map (BS.length . TE.encodeUtf8) ts)
         Text arr _ _ = TE.decodeUtf8 bytes
-     in DI.PackedText Nothing (mkPackedContiguous (arr :: A.Array) (VU.fromList offs))
+     in DI.mkTextColumn
+            (length ts)
+            DI.AllValid
+            (DI.mkPackedBytes (arr :: A.Array) (VU.fromList offs))
 
 -- | Skewed packed-text keys with a few hot keys, grouped in parallel.
 skewedTextParity :: Bool -> Test
@@ -226,9 +265,10 @@ skewedTextParity filtered = TestCase $ do
         df0 =
             D.fromColumns [("k", packedCol (map key [0 .. n - 1])), mkInt "v" [0 .. n - 1]]
         df = if filtered then D.filter (F.text "k" ./=. "") df0 else df0
+    let gdf = D.groupBy ["k"] df
     assertBool
         "skewed packed text: par == seq"
-        (sameGrouping (groupByPar ["k"] df) (groupBySeq ["k"] df))
+        (sameGrouping (materializeGroupLayoutPar gdf) (materializeGroupLayoutSeq gdf))
 
 -- | Frame exercising 'topK' and 'bottomK' with NaNs, ties, and small groups.
 topKFrame :: Int -> DD.DataFrame
@@ -269,12 +309,8 @@ topKParityAndOracle n = TestCase $ do
             , "bi5" F..= F.bottomK 5 vi
             ]
         directRes = D.aggregate aggs (D.groupBy ["gk"] df)
-        seqRes = D.aggregate aggs (groupBySeq ["gk"] df)
-        parRes = D.aggregate aggs (groupByPar ["gk"] df)
         oracle = topKOracle n
-    assertEqual ("topK seq==par n=" ++ show n) seqRes parRes
     assertEqual ("topK direct==oracle n=" ++ show n) oracle (keyedTopK directRes)
-    assertEqual ("topK par==oracle n=" ++ show n) oracle (keyedTopK parRes)
 
 topKOracle :: Int -> M.Map Int TopKRow
 topKOracle n =

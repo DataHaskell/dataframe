@@ -15,20 +15,20 @@ import Control.Monad.ST (stToIO)
 
 import Data.Int (Int32)
 import DataFrame.IO.CSV.Internal.Async (pooledSequence)
-import DataFrame.Internal.Column (Column (..))
-import DataFrame.Internal.Column.Bitmap (Validity (Validity))
+import DataFrame.Internal.Column (
+    Column,
+    concatValidityMasks,
+    mkPackedBytes,
+    mkPackedBytes32,
+    mkTextColumn,
+ )
 import DataFrame.Internal.Column.Merge (
     TextChunk (..),
-    concatValidity,
     mergeTextChunks,
     tcRows,
  )
-import DataFrame.Internal.Data.PackedText (
-    mkPackedContiguous,
-    mkPackedContiguous32,
- )
 
--- | Merge text chunks with parallel byte copies into a 'PackedText'.
+-- | Merge text chunks with parallel byte copies into a packed text 'Column'.
 mergeTextChunksPar :: Int -> [TextChunk] -> IO Column
 mergeTextChunksPar _ [c] = pure $! mergeTextChunks [c]
 mergeTextChunksPar width cs = do
@@ -59,15 +59,15 @@ mergeTextChunksPar width cs = do
                 offsMV <- VUM.unsafeNew (totalRows + 1) :: IO (VUM.IOVector Int32)
                 VUM.unsafeWrite offsMV 0 0
                 splice (\i v -> VUM.unsafeWrite offsMV i (fromIntegral v))
-                mkPackedContiguous32
+                mkPackedBytes32
                     <$> stToIO (A.unsafeFreeze marr)
                     <*> VU.unsafeFreeze offsMV
             else do
                 offsMV <- VUM.unsafeNew (totalRows + 1) :: IO (VUM.IOVector Int)
                 VUM.unsafeWrite offsMV 0 0
                 splice (VUM.unsafeWrite offsMV)
-                mkPackedContiguous
+                mkPackedBytes
                     <$> stToIO (A.unsafeFreeze marr)
                     <*> VU.unsafeFreeze offsMV
-    let !bm = concatValidity [Validity (tcBitmap c) (tcRows c) | c <- cs]
-    pure (PackedText bm packed)
+    let !vm = concatValidityMasks [(tcRows c, tcValidity c) | c <- cs]
+    pure (mkTextColumn totalRows vm packed)

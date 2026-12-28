@@ -24,7 +24,6 @@ import DataFrame.Internal.Aggregation.Kernel.Distinct (
     countDistinctColumn,
     countDistinctGroups,
  )
-import DataFrame.Internal.Data.PackedText (mkPackedContiguous)
 import Test.HUnit
 
 -- | Deterministic pseudo-random stream (splitmix-style).
@@ -54,7 +53,10 @@ packed ts =
     let bytes = BS.concat (map TE.encodeUtf8 ts)
         offs = scanl (+) 0 (map (BS.length . TE.encodeUtf8) ts)
         Text arr _ _ = TE.decodeUtf8 bytes
-     in DI.PackedText Nothing (mkPackedContiguous (arr :: A.Array) (VU.fromList offs))
+     in DI.mkTextColumn
+            (length ts)
+            DI.AllValid
+            (DI.mkPackedBytes (arr :: A.Array) (VU.fromList offs))
 
 word :: Int -> T.Text
 word k = "w" <> T.pack (show k)

@@ -41,7 +41,7 @@ applyBoxedToUnboxed =
     TestCase
         ( assertEqual
             "Boxed apply unboxed when result is unboxed"
-            (Just $ DI.UnboxedColumn Nothing (VU.fromList (replicate 26 (1 :: Int))))
+            (Just $ DI.fromUnboxedVector (VU.fromList (replicate 26 (1 :: Int))))
             (DI.getColumn "test2" $ D.apply @String (const (1 :: Int)) "test2" testData)
         )
 
@@ -50,7 +50,7 @@ applyBoxedToBoxed =
     TestCase
         ( assertEqual
             "Boxed apply remains in boxed vector"
-            (Just $ DI.BoxedColumn Nothing (V.fromList (replicate 26 (1 :: Integer))))
+            (Just $ DI.fromVector (V.fromList (replicate 26 (1 :: Integer))))
             (DI.getColumn "test2" $ D.apply @String (const (1 :: Integer)) "test2" testData)
         )
 
@@ -86,8 +86,8 @@ applyIntroducesNulls =
     TestCase
         ( assertEqual
             "apply with a -> Maybe b yields a nullable column, not a boxed Maybe vector"
-            (Just "NullableUnboxed")
-            ( DI.columnVersionString
+            (Just "SomeValid(nulls=1):Prim[Word32]")
+            ( DI.columnStorageDescription
                 <$> DI.getColumn "test" (D.apply @String listToMaybe "test" nullableApplyData)
             )
         )
@@ -218,8 +218,7 @@ applyWhereWAI =
         ( assertEqual
             "applyWhere works as intended"
             ( Just $
-                DI.UnboxedColumn
-                    Nothing
+                DI.fromUnboxedVector
                     (VU.fromList (zipWith ($) (cycle [id, (+ 1)]) [(1 :: Int) .. 26]))
             )
             ( D.getColumn "test5" $
@@ -239,7 +238,7 @@ imputeHappyPath =
     TestCase
         ( assertEqual
             "impute fills Nothing with the given value"
-            (Just $ DI.UnboxedColumn Nothing (VU.fromList [1 :: Int, 0, 3]))
+            (Just $ DI.fromUnboxedVector (VU.fromList [1 :: Int, 0, 3]))
             (DI.getColumn "opt" $ impute (F.maybeInt "opt") 0 imputeData)
         )
 

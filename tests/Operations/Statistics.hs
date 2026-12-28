@@ -303,6 +303,69 @@ correlationMissingColumn =
             (print $ D.correlation "x" "missingcol" correlationDf)
         )
 
+sumUnboxedAndNullable :: Test
+sumUnboxedAndNullable =
+    TestCase $ do
+        let df =
+                D.fromColumns
+                    [ "i" =: ([10, 20, 30, 40] :: [Int])
+                    , "d" =: ([1.5, 2.5, 3.0, 4.0] :: [Double])
+                    , "mi" =: ([Just 10, Nothing, Just 30, Nothing] :: [Maybe Int])
+                    , "md" =: ([Just 1.5, Nothing, Just 3.5, Nothing] :: [Maybe Double])
+                    , "allNull" =: ([Nothing, Nothing, Nothing, Nothing] :: [Maybe Double])
+                    ]
+        assertEqual "sum clean Int" (100 :: Int) (D.sum (D.col @Int "i") df)
+        assertEqual "sum clean Double" (11.0 :: Double) (D.sum (D.col @Double "d") df)
+        assertEqual "sum masked Nullable Int" (40 :: Int) (D.sum (D.col @Int "mi") df)
+        assertEqual
+            "sum masked Nullable Double"
+            (5.0 :: Double)
+            (D.sum (D.col @Double "md") df)
+        assertEqual
+            "sum allNull Double"
+            (0.0 :: Double)
+            (D.sum (D.col @Double "allNull") df)
+        assertEqual
+            "meanMaybe Nullable Int"
+            (Just 20.0)
+            (D.meanMaybe (D.col @(Maybe Int) "mi") df)
+        assertEqual
+            "meanMaybe Nullable Double"
+            (Just 2.5)
+            (D.meanMaybe (D.col @(Maybe Double) "md") df)
+        assertEqual
+            "meanMaybe allNull"
+            Nothing
+            (D.meanMaybe (D.col @(Maybe Double) "allNull") df)
+        -- Broadcast and Dictionary physical storage folds without
+        let bcast =
+                DI.mkBroadcastColumn @Double
+                    100
+                    (DI.columnPhysicalArray (DI.fromList [2.5 :: Double]))
+            dictCol =
+                DI.Column
+                    (DI.LPrimitive DI.PInt)
+                    ( DI.mkDictionaryArray
+                        DI.AllValid
+                        (DI.mkIndexVec 3 (VU.fromList [0, 1, 0, 2, 1]))
+                        (DI.DictionaryProperties True False)
+                        (DI.columnPhysicalArray (DI.fromList ([10, 20, 30] :: [Int])))
+                    )
+            dfPhys = D.fromColumns [("b", bcast), ("dc", dictCol)]
+        assertEqual
+            "sum BroadcastStorage O(1)"
+            (250.0 :: Double)
+            (D.sum (D.col @Double "b") dfPhys)
+        assertEqual "sum DictionaryStorage" (90 :: Int) (D.sum (D.col @Int "dc") dfPhys)
+        assertEqual
+            "foldl1Column BroadcastStorage"
+            (250.0 :: Double)
+            (either (error . show) id (DI.foldl1Column @Double (+) bcast))
+        assertEqual
+            "foldl1Column DictionaryStorage"
+            (90 :: Int)
+            (either (error . show) id (DI.foldl1Column @Int (+) dictCol))
+
 tests :: [Test]
 tests =
     [ TestLabel "medianOfOddLengthDataSet" medianOfOddLengthDataSet
@@ -333,4 +396,5 @@ tests =
     , TestLabel "correlationPerfectNegative" correlationPerfectNegative
     , TestLabel "correlationSelfIdentity" correlationSelfIdentity
     , TestLabel "correlationMissingColumn" correlationMissingColumn
+    , TestLabel "sumUnboxedAndNullable" sumUnboxedAndNullable
     ]

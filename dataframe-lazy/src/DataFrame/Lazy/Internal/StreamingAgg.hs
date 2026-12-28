@@ -56,17 +56,6 @@ import Type.Reflection (TypeRep, typeRep)
 
 import DataFrame.Internal.Algorithms.Hash (fnvOffset, mixBytes, mixInt)
 import qualified DataFrame.Internal.Column as C
-import DataFrame.Internal.Data.PackedText (
-    PackedOffsets,
-    PackedSel,
-    PackedTextData (..),
-    mkPackedContiguous,
-    offAt,
-    offCount,
-    packedLength,
-    selAt,
-    selLength,
- )
 import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Internal.Expression as E
 import qualified DataFrame.Lazy.IO.Binary as Bin
@@ -350,7 +339,7 @@ runWorker maxGroups pullBatch plan = do
     collectWorkerOutputs plan stateRef fallbackRef
   where
     stepBatch stateRef fallbackRef df = do
-        let keyCol = materializeIfMerged (D.unsafeGetColumn (sapKeyCol plan) df)
+        let keyCol = D.unsafeGetColumn (sapKeyCol plan) df
         if isSupportedMorsel keyCol (sapFibers plan) df
             then do
                 ws <- getOrInitState stateRef keyCol
@@ -385,36 +374,29 @@ collectWorkerOutputs plan stateRef fallbackRef = do
             inMem <- if n > 0 then (: fbs) <$> freezeWorkerState ws else pure fbs
             (,spills) <$> foldPartialColimit plan inMem
 
-materializeIfMerged :: C.Column -> C.Column
-materializeIfMerged c@(C.MergedColumn _ _) = C.materializeMerged c
-materializeIfMerged c = c
-{-# INLINE materializeIfMerged #-}
-
 isIntCol :: C.Column -> Bool
-isIntCol (C.UnboxedColumn Nothing (_ :: VU.Vector a)) =
-    Maybe.isJust (testEquality (typeRep @a) (typeRep @Int))
+isIntCol (C.Column (C.LPrimitive C.PInt) pa) = C.arrayValidity pa == C.AllValid
+isIntCol (C.Column (C.LNullable (C.LPrimitive C.PInt)) pa) = C.arrayValidity pa == C.AllValid
 isIntCol _ = False
 
 isDoubleCol :: C.Column -> Bool
-isDoubleCol (C.UnboxedColumn Nothing (_ :: VU.Vector a)) =
-    Maybe.isJust (testEquality (typeRep @a) (typeRep @Double))
+isDoubleCol (C.Column (C.LPrimitive C.PDouble) pa) = C.arrayValidity pa == C.AllValid
+isDoubleCol (C.Column (C.LNullable (C.LPrimitive C.PDouble)) pa) = C.arrayValidity pa == C.AllValid
 isDoubleCol _ = False
 
 isSupportedMorsel :: C.Column -> [FiberSpec] -> D.DataFrame -> Bool
 isSupportedMorsel keyCol fibers df =
     supportedKey keyCol && all supportedFiber fibers
   where
-    supportedKey (C.PackedText Nothing _) = True
-    supportedKey (C.BoxedColumn Nothing (_ :: V.Vector a)) =
-        Maybe.isJust (testEquality (typeRep @a) (typeRep @T.Text))
+    supportedKey (C.Column C.LText pa) = C.arrayValidity pa == C.AllValid
+    supportedKey (C.Column (C.LNullable C.LText) pa) = C.arrayValidity pa == C.AllValid
     supportedKey c = isIntCol c
 
-    lookupClean name = materializeIfMerged <$> D.getColumn name df
-    supportedFiber (FiberDouble _ _ (DoubleCol s)) = maybe False isDoubleCol (lookupClean s)
-    supportedFiber (FiberDouble _ _ (WidenedIntCol s)) = maybe False isIntCol (lookupClean s)
-    supportedFiber (FiberInt _ _ (IntCol s)) = maybe False isIntCol (lookupClean s)
+    supportedFiber (FiberDouble _ _ (DoubleCol s)) = maybe False isDoubleCol (D.getColumn s df)
+    supportedFiber (FiberDouble _ _ (WidenedIntCol s)) = maybe False isIntCol (D.getColumn s df)
+    supportedFiber (FiberInt _ _ (IntCol s)) = maybe False isIntCol (D.getColumn s df)
     supportedFiber (FiberInt _ _ (UnitCol s)) =
-        maybe False (Maybe.isNothing . C.columnBitmap) (lookupClean s)
+        maybe False (\c -> C.columnValidity c == C.AllValid) (D.getColumn s df)
 
 -- * Morsel Ingestion & Dictionary Pullback
 
@@ -423,46 +405,59 @@ ingestMorsel ws keyCol df = do
     let !nRows = Core.nRows df
         !steps = resolveBlockSteps df (wsCarriers ws)
     case (wsDomain ws, keyCol) of
-        (TextDomain{}, C.PackedText Nothing p) ->
-            case ptSel p of
-                Just sel
-                    | ptCanonicalSel p && offCount (ptOffsets p) - 1 <= wsMaxGroups ws ->
-                        ingestPackedDict ws p sel nRows steps
-                _ -> ingestPackedDirect ws p nRows steps
-        (TextDomain{}, C.BoxedColumn Nothing (v :: V.Vector a))
-            | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) ->
-                ingestBoxedText ws v nRows steps
-        (IntDomain{}, C.UnboxedColumn Nothing (v :: VU.Vector a))
-            | Just Refl <- testEquality (typeRep @a) (typeRep @Int) ->
+        (TextDomain{}, C.Column lt pa)
+            | isCleanTextLt lt ->
+                case C.arrayStorage pa of
+                    C.DictionaryStorage ixs props vals
+                        | C.PackedBytesStorage pb <- C.arrayStorage vals ->
+                            if C.dictionaryIsUnique props
+                                && C.byteOffsetsCount (C.packedOffsets pb) - 1 <= wsMaxGroups ws
+                                then ingestPackedDict ws pb ixs nRows steps
+                                else ingestPackedDirect ws pb (Just ixs) (C.arrayLength pa) nRows steps
+                    C.PackedBytesStorage pb ->
+                        ingestPackedDirect ws pb Nothing (C.arrayLength pa) nRows steps
+                    _ ->
+                        ingestBoxedText
+                            ws
+                            (C.toVectorLogical C.LText pa{C.arrayValidity = C.AllValid})
+                            nRows
+                            steps
+        (IntDomain{}, c)
+            | Just (C.AllValid, v) <- C.viewIntColumn c ->
                 ingestIntKeys ws v nRows steps
         _ -> error "StreamingAgg: mismatched key column representation"
+  where
+    isCleanTextLt :: C.LogicalType a -> Bool
+    isCleanTextLt C.LText = True
+    isCleanTextLt (C.LNullable C.LText) = True
+    isCleanTextLt _ = False
 
--- | Factor dictionary entries once and pull back group IDs along @PackedSel@.
+-- | Factor dictionary entries once and pull back group IDs along
 ingestPackedDict ::
     WorkerState ->
-    PackedTextData ->
-    PackedSel ->
+    C.PackedBytes ->
+    C.IndexVector ->
     Int ->
     [BlockStep] ->
     IO ()
-ingestPackedDict ws p sel nRows steps = do
-    let !card = offCount (ptOffsets p) - 1
+ingestPackedDict ws pb sel nRows steps = do
+    let !card = C.byteOffsetsCount (C.packedOffsets pb) - 1
     curGroups <- readIORef (wsCount ws)
     if curGroups + card > wsMaxGroups ws
-        then ingestPackedDirect ws p nRows steps
+        then ingestPackedDirect ws pb (Just sel) (C.indexVecLength sel) nRows steps
         else do
-            remap <- factorDictionary ws (ptBytes p) (ptOffsets p) card
-            pullbackAlongSel (wsGBuf ws) remap sel (min nRows (selLength sel)) steps
+            remap <- factorDictionary ws (C.packedBytes pb) (C.packedOffsets pb) card
+            pullbackAlongSel (wsGBuf ws) remap sel (min nRows (C.indexVecLength sel)) steps
 
 factorDictionary ::
-    WorkerState -> TA.Array -> PackedOffsets -> Int -> IO (VUM.IOVector Int)
+    WorkerState -> TA.Array -> C.ByteOffsets -> Int -> IO (VUM.IOVector Int)
 factorDictionary ws arr offs card = do
     remap <- VUM.unsafeNew card
     let go !c
             | c >= card = pure ()
             | otherwise = do
-                let !o = offAt offs c
-                    !l = offAt offs (c + 1) - o
+                let !o = C.byteOffsetAt offs c
+                    !l = C.byteOffsetAt offs (c + 1) - o
                 mGid <- tryQuotientText ws arr o l (mixBytes fnvOffset arr o l)
                 case mGid of
                     Just gid -> VUM.unsafeWrite remap c gid >> go (c + 1)
@@ -473,7 +468,7 @@ factorDictionary ws arr offs card = do
 pullbackAlongSel ::
     VUM.IOVector Int ->
     VUM.IOVector Int ->
-    PackedSel ->
+    C.IndexVector ->
     Int ->
     [BlockStep] ->
     IO ()
@@ -487,7 +482,7 @@ pullbackAlongSel gBuf remap sel lim steps = runBlocks 0
                 fill !j
                     | j >= len = pure ()
                     | otherwise = do
-                        gid <- VUM.unsafeRead remap (selAt sel (bLo + j))
+                        gid <- VUM.unsafeRead remap (C.indexVecAt sel (bLo + j))
                         VUM.unsafeWrite gBuf j gid
                         fill (j + 1)
             fill 0
@@ -516,28 +511,34 @@ runSpillableBlocks ws lim steps fillBlock = go 0
                 else go bHi
 
 ingestPackedDirect ::
-    WorkerState -> PackedTextData -> Int -> [BlockStep] -> IO ()
-ingestPackedDirect ws p nRows steps =
+    WorkerState ->
+    C.PackedBytes ->
+    Maybe C.IndexVector ->
+    Int ->
+    Int ->
+    [BlockStep] ->
+    IO ()
+ingestPackedDirect ws pb mSel colLen nRows steps =
     case wsDomain ws of
         TextDomain bytesRef _ _ offsRef ->
-            runSpillableBlocks ws (min nRows (packedLength p)) steps $
-                fillPackedTextBlock ws bytesRef offsRef p
+            runSpillableBlocks ws (min nRows colLen) steps $
+                fillPackedTextBlock ws bytesRef offsRef pb mSel
         IntDomain _ -> error "StreamingAgg: expected TextDomain"
 
 fillPackedTextBlock ::
     WorkerState ->
     IORef (TA.MArray RealWorld) ->
     IORef (VUM.IOVector Int) ->
-    PackedTextData ->
+    C.PackedBytes ->
+    Maybe C.IndexVector ->
     Int ->
     Int ->
     IO Int
-fillPackedTextBlock ws bytesRef offsRef p !bLo !len = do
+fillPackedTextBlock ws bytesRef offsRef pb mSel !bLo !len = do
     let !hq = wsQuotient ws
         !gBuf = wsGBuf ws
-        !arr = ptBytes p
-        !offs = ptOffsets p
-        !mSel = ptSel p
+        !arr = C.packedBytes pb
+        !offs = C.packedOffsets pb
     hVec0 <- readIORef (hqHash hq)
     gVec0 <- readIORef (hqGroup hq)
     !mask0 <- readIORef (hqMask hq)
@@ -547,9 +548,9 @@ fillPackedTextBlock ws bytesRef offsRef p !bLo !len = do
     let go !j !hVec !gVec !mask !shift !kArr !kOffs
             | j >= len = pure len
             | otherwise = do
-                let !row = maybe (bLo + j) (`selAt` (bLo + j)) mSel
-                    !o = offAt offs row
-                    !l = offAt offs (row + 1) - o
+                let !row = maybe (bLo + j) (`C.indexVecAt` (bLo + j)) mSel
+                    !o = C.byteOffsetAt offs row
+                    !l = C.byteOffsetAt offs (row + 1) - o
                     !h = mixBytes fnvOffset arr o l
                     probe !slot = do
                         !g32 <- VUM.unsafeRead gVec slot
@@ -882,15 +883,13 @@ resolveBlockSteps df carriers =
     resolveOne (CarrierInt _ _ (UnitCol _) r) = StepUnit r
 
 getDblVec :: T.Text -> D.DataFrame -> VU.Vector Double
-getDblVec name df = case materializeIfMerged (D.unsafeGetColumn name df) of
-    C.UnboxedColumn Nothing (v :: VU.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Double) -> v
+getDblVec name df = case C.viewDoubleColumn (D.unsafeGetColumn name df) of
+    Just (C.AllValid, v) -> v
     _ -> error ("StreamingAgg: expected Double column " ++ T.unpack name)
 
 getIntVec :: T.Text -> D.DataFrame -> VU.Vector Int
-getIntVec name df = case materializeIfMerged (D.unsafeGetColumn name df) of
-    C.UnboxedColumn Nothing (v :: VU.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int) -> v
+getIntVec name df = case C.viewIntColumn (D.unsafeGetColumn name df) of
+    Just (C.AllValid, v) -> v
     _ -> error ("StreamingAgg: expected Int column " ++ T.unpack name)
 
 runBlockSteps :: VUM.IOVector Int -> Int -> Int -> [BlockStep] -> IO ()
@@ -997,7 +996,7 @@ freezeKeyDomain !n = \case
             when (used > 0) $ TA.copyM dst 0 mArr 0 used
             TA.unsafeFreeze dst
         frozenOffs <- VU.freeze (VUM.slice 0 (n + 1) offsM)
-        pure (C.PackedText Nothing (mkPackedContiguous frozenArr frozenOffs))
+        pure (C.mkTextColumn n C.AllValid (C.mkPackedBytes frozenArr frozenOffs))
     IntDomain valsRef -> do
         valsM <- readIORef valsRef
         C.fromUnboxedVector <$> VU.freeze (VUM.slice 0 n valsM)

@@ -24,7 +24,6 @@ import qualified Data.Vector as V
 import qualified Data.Vector.Primitive as VP
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Base as VUB
-import qualified DataFrame.Internal.Column as DI
 
 import Control.Exception (
     SomeException,
@@ -67,14 +66,30 @@ import Foreign (
 import Foreign.C.String (CString)
 import Foreign.C.Types (CInt (..))
 import Type.Reflection (typeRep)
+import Unsafe.Coerce (unsafeCoerce)
 
 import DataFrame.IO.Arrow.Internal
-import DataFrame.Internal.Column (Column (..))
-import DataFrame.Internal.Data.PackedText (
-    PackedOffsets (..),
-    offAt,
-    offCount,
-    packedRowOffsets,
+import DataFrame.Internal.Column (
+    ArrowLogicalFormat (..),
+    BitSlice (..),
+    ByteOffsets (..),
+    Column (..),
+    LogicalCodec (..),
+    LogicalType (..),
+    PackedBytes (..),
+    PhysicalArray (..),
+    PhysicalStorage (..),
+    PrimitiveBuffer (..),
+    PrimitiveTag (..),
+    ValidityMask (..),
+    byteOffsetAt,
+    compactPhysical,
+    consumesValidity,
+    indexBoxedAny,
+    indexVecAt,
+    packedBytesSlice,
+    realignBitsToZero,
+    validityIsValidAt,
  )
 import DataFrame.Internal.DataFrame (DataFrame (..), empty)
 
@@ -140,65 +155,119 @@ writeLeafArrayFields scope nRows nullCnt bufPtrs p = do
     p `at` _arrayChildren $ (nullPtr :: Ptr ())
     p `at` _arrayDictionary $ (nullPtr :: Ptr ())
 
-scopeBitmapPtr :: AllocScope -> Int -> DI.Bitmap -> IO (Ptr (), Int64)
-scopeBitmapPtr scope n bm@(VUB.V_Word8 (VP.Vector vOff vLen ba)) = do
-    let numBytes = max 1 ((n + 7) `shiftR` 3)
-        validCount = DI.popCountUpTo n bm
-        nullCount = n - validCount
-        copyLen = min numBytes vLen
+scopeValidityMask :: AllocScope -> Int -> ValidityMask -> IO (Ptr (), Int64)
+scopeValidityMask _ _ AllValid = pure (nullPtr, 0)
+scopeValidityMask scope n AllNull
+    | n <= 0 = pure (nullPtr, 0)
+    | otherwise = do
+        let !numBytes = max 1 ((n + 7) `shiftR` 3)
+        bitmapPtr <- scopeMallocBytes scope numBytes :: IO (Ptr Word8)
+        fillBytes bitmapPtr 0 numBytes
+        pure (castPtr bitmapPtr, fromIntegral n)
+scopeValidityMask scope n (SomeValid bs nullCnt) = do
+    let !aligned = realignBitsToZero bs
+        VUB.V_Word8 (VP.Vector vOff vLen ba) = bitBytes aligned
+        !numBytes = max 1 ((n + 7) `shiftR` 3)
+        !copyLen = min numBytes vLen
     bitmapPtr <- scopeMallocBytes scope numBytes :: IO (Ptr Word8)
     when (copyLen > 0) $
         stToIO (A.copyToPointer ba vOff bitmapPtr copyLen)
     when (copyLen < numBytes) $
         fillBytes (bitmapPtr `plusPtr` copyLen) 0 (numBytes - copyLen)
-    pure (castPtr bitmapPtr, fromIntegral nullCount)
+    pure (castPtr bitmapPtr, fromIntegral nullCnt)
 
-scopeOptionalBitmap ::
-    AllocScope -> Int -> Maybe DI.Bitmap -> IO (Ptr (), Int64)
-scopeOptionalBitmap _ _ Nothing = pure (nullPtr, 0)
-scopeOptionalBitmap scope n (Just bm) = scopeBitmapPtr scope n bm
-
-scopeDoubleVecPtr :: AllocScope -> VU.Vector Double -> IO (Ptr Double)
-scopeDoubleVecPtr scope (VUB.V_Double (VP.Vector vOff n ba)) = do
-    let byteLen = n * 8
-    dataPtr <- scopeMallocBytes scope (max 8 byteLen) :: IO (Ptr Double)
-    when (byteLen > 0) $
-        stToIO (A.copyToPointer ba (vOff * 8) (castPtr dataPtr) byteLen)
+scopeBitSlicePtr :: AllocScope -> Int -> BitSlice -> IO (Ptr Word8)
+scopeBitSlicePtr scope n bs = do
+    let !aligned = realignBitsToZero bs
+        VUB.V_Word8 (VP.Vector vOff vLen ba) = bitBytes aligned
+        !numBytes = max 1 ((n + 7) `shiftR` 3)
+        !copyLen = min numBytes vLen
+    dataPtr <- scopeMallocBytes scope numBytes :: IO (Ptr Word8)
+    when (copyLen > 0) $
+        stToIO (A.copyToPointer ba vOff dataPtr copyLen)
+    when (copyLen < numBytes) $
+        fillBytes (dataPtr `plusPtr` copyLen) 0 (numBytes - copyLen)
     pure dataPtr
 
-scopeIntVecToInt64Ptr :: AllocScope -> VU.Vector Int -> IO (Ptr Int64)
-scopeIntVecToInt64Ptr scope vec@(VUB.V_Int (VP.Vector vOff n ba))
-    | is64BitInt = do
-        let byteLen = n * 8
-        dataPtr <- scopeMallocBytes scope (max 8 byteLen) :: IO (Ptr Int64)
-        when (byteLen > 0) $
-            stToIO (A.copyToPointer ba (vOff * 8) (castPtr dataPtr) byteLen)
-        pure dataPtr
-    | otherwise = do
-        dataPtr <- scopeMallocArray scope (max 1 n) :: IO (Ptr Int64)
-        VU.imapM_ (\i v -> pokeElemOff dataPtr i (fromIntegral v)) vec
-        pure dataPtr
+scopeCopyByteArray :: AllocScope -> Int -> Int -> A.Array -> Int -> IO (Ptr ())
+scopeCopyByteArray scope !elemSize !n !ba !vOff = do
+    let !byteLen = n * elemSize
+    dataPtr <- scopeMallocBytes scope (max elemSize byteLen) :: IO (Ptr Word8)
+    when (byteLen > 0) $
+        stToIO (A.copyToPointer ba (vOff * elemSize) dataPtr byteLen)
+    pure (castPtr dataPtr)
+
+scopeZeroBytes :: AllocScope -> Int -> Int -> IO (Ptr ())
+scopeZeroBytes scope !elemSize !n = do
+    let !allocLen = max elemSize (n * elemSize)
+    dataPtr <- scopeMallocBytes scope allocLen :: IO (Ptr Word8)
+    fillBytes dataPtr 0 allocLen
+    pure (castPtr dataPtr)
+
+packedTotalBytes :: PhysicalArray -> Int
+packedTotalBytes pa = case arrayStorage pa of
+    PackedBytesStorage (PackedBytes _ offs) ->
+        let !n = arrayLength pa
+         in if n <= 0 then 0 else byteOffsetAt offs n - byteOffsetAt offs 0
+    DictionaryStorage ixs _ vals ->
+        case arrayStorage vals of
+            PackedBytesStorage pb ->
+                let !n = arrayLength pa
+                    !vm = arrayValidity pa
+                    go !i !acc
+                        | i >= n = acc
+                        | validityIsValidAt vm i =
+                            let (_, _, l) = packedBytesSlice pb (indexVecAt ixs i)
+                             in go (i + 1) (acc + l)
+                        | otherwise = go (i + 1) acc
+                 in go 0 0
+            _ -> packedTotalBytes (compactPhysical pa)
+    BroadcastStorage val1 ->
+        arrayLength pa * packedTotalBytes val1
+    EmptyStorage -> 0
+    _ -> 0
 
 columnFormat :: T.Text -> Column -> IO String
-columnFormat colName col = case col of
-    UnboxedColumn _ (_ :: VU.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Bool) -> pure "b"
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int8) -> pure "c"
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int16) -> pure "s"
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int32) -> pure "i"
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int64) -> pure "l"
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int) -> pure "l"
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word8) -> pure "C"
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word16) -> pure "S"
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word32) -> pure "I"
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word64) -> pure "L"
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word) -> pure "L"
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Float) -> pure "f"
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Double) -> pure "g"
-    BoxedColumn _ (vec :: V.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) -> pure "u"
+columnFormat colName (Column lt pa) = case lt of
+    LNullable inner
+        | consumesValidity inner -> throwIO (UnsupportedArrowColumn colName)
+        | otherwise -> formatNonNull colName inner pa
+    _ -> formatNonNull colName lt pa
+
+formatNonNull :: T.Text -> LogicalType a -> PhysicalArray -> IO String
+formatNonNull colName lt pa = case lt of
+    LPrimitive tag -> case tag of
+        PBool -> pure "b"
+        PInt8 -> pure "c"
+        PInt16 -> pure "s"
+        PInt32 -> pure "i"
+        PInt64 -> pure "l"
+        PInt -> pure "l"
+        PWord8 -> pure "C"
+        PWord16 -> pure "S"
+        PWord32 -> pure "I"
+        PWord64 -> pure "L"
+        PWord -> pure "L"
+        PFloat -> pure "f"
+        PDouble -> pure "g"
+    LText ->
+        let !total = packedTotalBytes pa
+         in pure (if total <= int32Max then "u" else "U")
+    LBytes ->
+        let !total = packedTotalBytes pa
+         in pure (if total <= int32Max then "z" else "Z")
+    LEncoded codec _ -> case codecArrowFormat codec of
+        Just ArrowDate32 -> pure "tdD"
+        Just ArrowTime64Nano -> pure "ttn"
+        Just ArrowTimestampMicrosUTC -> pure "tsu:UTC"
+        Just ArrowDurationNano -> pure "tDn"
+        Nothing -> throwIO (UnsupportedArrowColumn colName)
+    (LBoxed :: LogicalType a)
+        | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) ->
+            let !total = boxedTotalBytes (BS.length . TE.encodeUtf8) (compactPhysical pa)
+             in pure (if total <= int32Max then "u" else "U")
         | Just Refl <- testEquality (typeRep @a) (typeRep @BS.ByteString) ->
-            let total = V.foldl' (\acc bs -> acc + BS.length bs) 0 vec
+            let !total = boxedTotalBytes BS.length (compactPhysical pa)
              in pure (if total <= int32Max then "z" else "Z")
         | Just Refl <- testEquality (typeRep @a) (typeRep @Bool) -> pure "b"
         | Just Refl <- testEquality (typeRep @a) (typeRep @Int8) -> pure "c"
@@ -217,14 +286,18 @@ columnFormat colName col = case col of
         | Just Refl <- testEquality (typeRep @a) (typeRep @TimeOfDay) -> pure "ttn"
         | Just Refl <- testEquality (typeRep @a) (typeRep @UTCTime) -> pure "tsu:UTC"
         | Just Refl <- testEquality (typeRep @a) (typeRep @DiffTime) -> pure "tDn"
-    PackedText _ p -> case packedRowOffsets p of
-        Just (_, offs) ->
-            let n = offCount offs - 1
-                total = if n <= 0 then 0 else offAt offs n - offAt offs 0
-             in pure (if total <= int32Max then "u" else "U")
-        Nothing -> pure "u"
-    MergedColumn _ _ -> columnFormat colName (DI.materializeMerged col)
     _ -> throwIO (UnsupportedArrowColumn colName)
+
+boxedTotalBytes :: forall a. (a -> Int) -> PhysicalArray -> Int
+boxedTotalBytes measure (PhysicalArray n vm st) = case st of
+    BoxedStorage arr ->
+        let go !i !acc
+                | i >= n = acc
+                | validityIsValidAt vm i =
+                    go (i + 1) (acc + measure (unsafeCoerce (indexBoxedAny arr i) :: a))
+                | otherwise = go (i + 1) acc
+         in go 0 0
+    _ -> 0
 
 populateColumnSchemaInPlace ::
     T.Text -> Column -> Ptr ArrowSchema -> IO () -> IO ()
@@ -288,38 +361,45 @@ buildStorableBoxed ::
     forall a b.
     (Storable b) =>
     AllocScope ->
-    Maybe DI.Bitmap ->
-    V.Vector a ->
+    Int ->
+    ValidityMask ->
+    PhysicalStorage ->
     b ->
     (a -> b) ->
     Ptr ArrowArray ->
     IO ()
-buildStorableBoxed scope mbm vec defVal conv aPtr = do
-    let !n = V.length vec
-    (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-    dataPtr <- scopeStorableVecPtr scope n $ \i ->
-        case mbm of
-            Nothing -> conv (vec V.! i)
-            Just bm -> if DI.bitmapTestBit bm i then conv (vec V.! i) else defVal
+buildStorableBoxed scope n vm st defVal conv aPtr = do
+    (bmVoid, nullCnt) <- scopeValidityMask scope n vm
+    dataPtr <- case st of
+        BoxedStorage arr ->
+            scopeStorableVecPtr scope n $ \i ->
+                if validityIsValidAt vm i
+                    then conv (unsafeCoerce (indexBoxedAny arr i) :: a)
+                    else defVal
+        _ -> scopeStorableVecPtr scope n (const defVal)
     writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
 
-buildBoxedBinary ::
+buildBoxedBytes ::
+    forall a.
     AllocScope ->
-    Maybe DI.Bitmap ->
-    V.Vector BS.ByteString ->
+    Int ->
+    ValidityMask ->
+    PhysicalStorage ->
+    (a -> BS.ByteString) ->
     Ptr ArrowArray ->
     IO ()
-buildBoxedBinary scope mbm vec aPtr = do
-    let !n = V.length vec
-        bss = case mbm of
-            Nothing -> V.toList vec
-            Just bm ->
-                [ if DI.bitmapTestBit bm i then vec V.! i else BS.empty
+buildBoxedBytes scope n vm st toBS aPtr = do
+    let bss = case st of
+            BoxedStorage arr ->
+                [ if validityIsValidAt vm i
+                    then toBS (unsafeCoerce (indexBoxedAny arr i) :: a)
+                    else BS.empty
                 | i <- [0 .. n - 1]
                 ]
+            _ -> replicate n BS.empty
         cumOff = scanl (+) 0 (map BS.length bss)
         total = last cumOff
-    (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
+    (bmVoid, nullCnt) <- scopeValidityMask scope n vm
     charsPtr <- scopeMallocBytes scope (max 1 total) :: IO (Ptr Word8)
     foldM_
         ( \pos bs -> do
@@ -357,142 +437,205 @@ buildBoxedBinary scope mbm vec aPtr = do
 
 buildColumnArray ::
     AllocScope -> T.Text -> Column -> Ptr ArrowArray -> IO ()
-buildColumnArray scope colName col aPtr = case col of
-    UnboxedColumn mbm (vec :: VU.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Bool) -> do
-            let n = VU.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <- scopeBitPackedBoolPtr scope n (VU.unsafeIndex vec)
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int8) -> do
-            let n = VU.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <- scopeStorableVecPtr scope n (VU.unsafeIndex vec)
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int16) -> do
-            let n = VU.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <- scopeStorableVecPtr scope n (VU.unsafeIndex vec)
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int32) -> do
-            let n = VU.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <- scopeStorableVecPtr scope n (VU.unsafeIndex vec)
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int64) -> do
-            let n = VU.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <- scopeStorableVecPtr scope n (VU.unsafeIndex vec)
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int) -> do
-            let n = VU.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <- scopeIntVecToInt64Ptr scope vec
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word8) -> do
-            let n = VU.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <- scopeStorableVecPtr scope n (VU.unsafeIndex vec)
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word16) -> do
-            let n = VU.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <- scopeStorableVecPtr scope n (VU.unsafeIndex vec)
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word32) -> do
-            let n = VU.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <- scopeStorableVecPtr scope n (VU.unsafeIndex vec)
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word64) -> do
-            let n = VU.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <- scopeStorableVecPtr scope n (VU.unsafeIndex vec)
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word) -> do
-            let n = VU.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <-
-                scopeStorableVecPtr
+buildColumnArray scope colName (Column lt pa) aPtr = case lt of
+    LNullable inner
+        | consumesValidity inner -> throwIO (UnsupportedArrowColumn colName)
+        | otherwise ->
+            let !flat = compactPhysical pa
+             in buildNonNull
                     scope
-                    n
-                    (fromIntegral . VU.unsafeIndex vec :: Int -> Word64)
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Float) -> do
-            let n = VU.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <- scopeStorableVecPtr scope n (VU.unsafeIndex vec)
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Double) -> do
-            let n = VU.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <- scopeDoubleVecPtr scope vec
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-    BoxedColumn mbm (vec :: V.Vector a)
-        | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) ->
-            buildBoxedText scope mbm vec aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @BS.ByteString) ->
-            buildBoxedBinary scope mbm vec aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Bool) -> do
-            let n = V.length vec
-            (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-            dataPtr <- scopeBitPackedBoolPtr scope n $ \i ->
-                case mbm of
-                    Nothing -> vec V.! i
-                    Just bm -> DI.bitmapTestBit bm i && vec V.! i
-            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int8) ->
-            buildStorableBoxed scope mbm vec (0 :: Int8) id aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int16) ->
-            buildStorableBoxed scope mbm vec (0 :: Int16) id aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int32) ->
-            buildStorableBoxed scope mbm vec (0 :: Int32) id aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int64) ->
-            buildStorableBoxed scope mbm vec (0 :: Int64) id aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Int) ->
-            buildStorableBoxed scope mbm vec (0 :: Int64) fromIntegral aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word8) ->
-            buildStorableBoxed scope mbm vec (0 :: Word8) id aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word16) ->
-            buildStorableBoxed scope mbm vec (0 :: Word16) id aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word32) ->
-            buildStorableBoxed scope mbm vec (0 :: Word32) id aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word64) ->
-            buildStorableBoxed scope mbm vec (0 :: Word64) id aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Word) ->
-            buildStorableBoxed scope mbm vec (0 :: Word64) fromIntegral aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Float) ->
-            buildStorableBoxed scope mbm vec (0 :: Float) id aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Double) ->
-            buildStorableBoxed scope mbm vec (0 :: Double) id aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @Day) ->
-            buildStorableBoxed scope mbm vec (0 :: Int32) dayToEpochDays aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @TimeOfDay) ->
-            buildStorableBoxed scope mbm vec (0 :: Int64) timeOfDayToNanos aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @UTCTime) ->
-            buildStorableBoxed scope mbm vec (0 :: Int64) utcTimeToEpochMicros aPtr
-        | Just Refl <- testEquality (typeRep @a) (typeRep @DiffTime) ->
-            buildStorableBoxed scope mbm vec (0 :: Int64) diffTimeToNanos aPtr
-    PackedText mbm p -> case packedRowOffsets p of
-        Just (arr, offs) -> buildPackedText scope mbm arr offs aPtr
-        Nothing ->
-            buildColumnArray scope colName (DI.materializePacked col) aPtr
-    MergedColumn _ _ ->
-        buildColumnArray scope colName (DI.materializeMerged col) aPtr
-    _ -> throwIO (UnsupportedArrowColumn colName)
+                    colName
+                    inner
+                    (arrayLength flat)
+                    (arrayValidity flat)
+                    (arrayStorage flat)
+                    aPtr
+    _ ->
+        let !flat = compactPhysical pa
+         in buildNonNull
+                scope
+                colName
+                lt
+                (arrayLength flat)
+                (arrayValidity flat)
+                (arrayStorage flat)
+                aPtr
 
-buildPackedText ::
+buildNonNull ::
     AllocScope ->
-    Maybe DI.Bitmap ->
-    A.Array ->
-    PackedOffsets ->
+    T.Text ->
+    LogicalType a ->
+    Int ->
+    ValidityMask ->
+    PhysicalStorage ->
     Ptr ArrowArray ->
     IO ()
-buildPackedText scope mbm arr offs aPtr = do
-    let !n = offCount offs - 1
-        !base = if n <= 0 then 0 else offAt offs 0
-        !total = if n <= 0 then 0 else offAt offs n - base
-    (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
+buildNonNull scope colName lt !n vm st aPtr = case lt of
+    LPrimitive tag -> do
+        (bmVoid, nullCnt) <- scopeValidityMask scope n vm
+        dataPtr <- case (tag, st) of
+            (PBool, PrimitiveStorage (PrimBit bs)) ->
+                castPtr <$> scopeBitSlicePtr scope n bs
+            (PBool, EmptyStorage) ->
+                scopeZeroBytes scope 1 (max 1 ((n + 7) `shiftR` 3))
+            (PInt8, PrimitiveStorage (PrimI8 (VUB.V_Int8 (VP.Vector vOff _ ba)))) ->
+                scopeCopyByteArray scope 1 n ba vOff
+            (PInt8, EmptyStorage) -> scopeZeroBytes scope 1 n
+            (PInt16, PrimitiveStorage (PrimI16 (VUB.V_Int16 (VP.Vector vOff _ ba)))) ->
+                scopeCopyByteArray scope 2 n ba vOff
+            (PInt16, EmptyStorage) -> scopeZeroBytes scope 2 n
+            (PInt32, PrimitiveStorage (PrimI32 (VUB.V_Int32 (VP.Vector vOff _ ba)))) ->
+                scopeCopyByteArray scope 4 n ba vOff
+            (PInt32, EmptyStorage) -> scopeZeroBytes scope 4 n
+            (PInt64, PrimitiveStorage (PrimI64 (VUB.V_Int64 (VP.Vector vOff _ ba)))) ->
+                scopeCopyByteArray scope 8 n ba vOff
+            (PInt64, EmptyStorage) -> scopeZeroBytes scope 8 n
+            (PInt, PrimitiveStorage (PrimI64 (VUB.V_Int64 (VP.Vector vOff _ ba)))) ->
+                scopeCopyByteArray scope 8 n ba vOff
+            (PInt, EmptyStorage) -> scopeZeroBytes scope 8 n
+            (PWord8, PrimitiveStorage (PrimU8 (VUB.V_Word8 (VP.Vector vOff _ ba)))) ->
+                scopeCopyByteArray scope 1 n ba vOff
+            (PWord8, EmptyStorage) -> scopeZeroBytes scope 1 n
+            (PWord16, PrimitiveStorage (PrimU16 (VUB.V_Word16 (VP.Vector vOff _ ba)))) ->
+                scopeCopyByteArray scope 2 n ba vOff
+            (PWord16, EmptyStorage) -> scopeZeroBytes scope 2 n
+            (PWord32, PrimitiveStorage (PrimU32 (VUB.V_Word32 (VP.Vector vOff _ ba)))) ->
+                scopeCopyByteArray scope 4 n ba vOff
+            (PWord32, EmptyStorage) -> scopeZeroBytes scope 4 n
+            (PWord64, PrimitiveStorage (PrimU64 (VUB.V_Word64 (VP.Vector vOff _ ba)))) ->
+                scopeCopyByteArray scope 8 n ba vOff
+            (PWord64, EmptyStorage) -> scopeZeroBytes scope 8 n
+            (PWord, PrimitiveStorage (PrimU64 (VUB.V_Word64 (VP.Vector vOff _ ba)))) ->
+                scopeCopyByteArray scope 8 n ba vOff
+            (PWord, EmptyStorage) -> scopeZeroBytes scope 8 n
+            (PFloat, PrimitiveStorage (PrimF32 (VUB.V_Float (VP.Vector vOff _ ba)))) ->
+                scopeCopyByteArray scope 4 n ba vOff
+            (PFloat, EmptyStorage) -> scopeZeroBytes scope 4 n
+            (PDouble, PrimitiveStorage (PrimF64 (VUB.V_Double (VP.Vector vOff _ ba)))) ->
+                scopeCopyByteArray scope 8 n ba vOff
+            (PDouble, EmptyStorage) -> scopeZeroBytes scope 8 n
+            _ -> throwIO (UnsupportedArrowColumn colName)
+        writeLeafArrayFields scope n nullCnt [bmVoid, dataPtr] aPtr
+    LText -> buildPackedOrEmpty scope n vm st aPtr
+    LBytes -> buildPackedOrEmpty scope n vm st aPtr
+    LEncoded codec _ -> case codecArrowFormat codec of
+        Just ArrowDate32 -> do
+            (bmVoid, nullCnt) <- scopeValidityMask scope n vm
+            dataPtr <- case st of
+                PrimitiveStorage (PrimI32 (VUB.V_Int32 (VP.Vector vOff _ ba))) ->
+                    scopeCopyByteArray scope 4 n ba vOff
+                EmptyStorage -> scopeZeroBytes scope 4 n
+                _ -> throwIO (UnsupportedArrowColumn colName)
+            writeLeafArrayFields scope n nullCnt [bmVoid, dataPtr] aPtr
+        Just ArrowTimestampMicrosUTC -> do
+            (bmVoid, nullCnt) <- scopeValidityMask scope n vm
+            dataPtr <- case st of
+                PrimitiveStorage (PrimI64 (VUB.V_Int64 (VP.Vector vOff _ ba))) ->
+                    scopeCopyByteArray scope 8 n ba vOff
+                EmptyStorage -> scopeZeroBytes scope 8 n
+                _ -> throwIO (UnsupportedArrowColumn colName)
+            writeLeafArrayFields scope n nullCnt [bmVoid, dataPtr] aPtr
+        Just ArrowTime64Nano -> do
+            (bmVoid, nullCnt) <- scopeValidityMask scope n vm
+            dataPtr <- case st of
+                PrimitiveStorage (PrimI64 v) ->
+                    castPtr <$> scopeStorableVecPtr scope n (\i -> VU.unsafeIndex v i `div` 1_000)
+                EmptyStorage -> scopeZeroBytes scope 8 n
+                _ -> throwIO (UnsupportedArrowColumn colName)
+            writeLeafArrayFields scope n nullCnt [bmVoid, dataPtr] aPtr
+        Just ArrowDurationNano -> do
+            (bmVoid, nullCnt) <- scopeValidityMask scope n vm
+            dataPtr <- case st of
+                PrimitiveStorage (PrimI64 (VUB.V_Int64 (VP.Vector vOff _ ba))) ->
+                    scopeCopyByteArray scope 8 n ba vOff
+                EmptyStorage -> scopeZeroBytes scope 8 n
+                _ -> throwIO (UnsupportedArrowColumn colName)
+            writeLeafArrayFields scope n nullCnt [bmVoid, dataPtr] aPtr
+        Nothing -> throwIO (UnsupportedArrowColumn colName)
+    (LBoxed :: LogicalType a)
+        | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) ->
+            buildBoxedBytes scope n vm st TE.encodeUtf8 aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @BS.ByteString) ->
+            buildBoxedBytes scope n vm st id aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Bool) -> do
+            (bmVoid, nullCnt) <- scopeValidityMask scope n vm
+            dataPtr <- case st of
+                BoxedStorage arr ->
+                    scopeBitPackedBoolPtr scope n $ \i ->
+                        validityIsValidAt vm i && (unsafeCoerce (indexBoxedAny arr i) :: Bool)
+                _ ->
+                    castPtr <$> scopeZeroBytes scope 1 (max 1 ((n + 7) `shiftR` 3))
+            writeLeafArrayFields scope n nullCnt [bmVoid, castPtr dataPtr] aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Int8) ->
+            buildStorableBoxed @Int8 scope n vm st (0 :: Int8) id aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Int16) ->
+            buildStorableBoxed @Int16 scope n vm st (0 :: Int16) id aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Int32) ->
+            buildStorableBoxed @Int32 scope n vm st (0 :: Int32) id aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Int64) ->
+            buildStorableBoxed @Int64 scope n vm st (0 :: Int64) id aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Int) ->
+            buildStorableBoxed @Int scope n vm st (0 :: Int64) fromIntegral aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Word8) ->
+            buildStorableBoxed @Word8 scope n vm st (0 :: Word8) id aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Word16) ->
+            buildStorableBoxed @Word16 scope n vm st (0 :: Word16) id aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Word32) ->
+            buildStorableBoxed @Word32 scope n vm st (0 :: Word32) id aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Word64) ->
+            buildStorableBoxed @Word64 scope n vm st (0 :: Word64) id aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Word) ->
+            buildStorableBoxed @Word scope n vm st (0 :: Word64) fromIntegral aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Float) ->
+            buildStorableBoxed @Float scope n vm st (0 :: Float) id aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Double) ->
+            buildStorableBoxed @Double scope n vm st (0 :: Double) id aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @Day) ->
+            buildStorableBoxed @Day scope n vm st (0 :: Int32) dayToEpochDays aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @TimeOfDay) ->
+            buildStorableBoxed @TimeOfDay scope n vm st (0 :: Int64) timeOfDayToNanos aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @UTCTime) ->
+            buildStorableBoxed @UTCTime scope n vm st (0 :: Int64) utcTimeToEpochMicros aPtr
+        | Just Refl <- testEquality (typeRep @a) (typeRep @DiffTime) ->
+            buildStorableBoxed @DiffTime scope n vm st (0 :: Int64) diffTimeToNanos aPtr
+    _ -> throwIO (UnsupportedArrowColumn colName)
+
+buildPackedOrEmpty ::
+    AllocScope ->
+    Int ->
+    ValidityMask ->
+    PhysicalStorage ->
+    Ptr ArrowArray ->
+    IO ()
+buildPackedOrEmpty scope !n vm st aPtr = case st of
+    PackedBytesStorage (PackedBytes arr offs) ->
+        buildPackedBytes scope n vm arr offs aPtr
+    EmptyStorage -> do
+        (bmVoid, nullCnt) <- scopeValidityMask scope n vm
+        offPtr <- scopeMallocArray scope (n + 1) :: IO (Ptr Int32)
+        fillBytes offPtr 0 ((n + 1) * 4)
+        charsPtr <- scopeMallocBytes scope 1 :: IO (Ptr Word8)
+        fillBytes charsPtr 0 1
+        writeLeafArrayFields
+            scope
+            n
+            nullCnt
+            [bmVoid, castPtr offPtr, castPtr charsPtr]
+            aPtr
+    _ -> throwIO (UnsupportedArrowColumn (T.pack "<packed>"))
+
+buildPackedBytes ::
+    AllocScope ->
+    Int ->
+    ValidityMask ->
+    A.Array ->
+    ByteOffsets ->
+    Ptr ArrowArray ->
+    IO ()
+buildPackedBytes scope !n vm arr offs aPtr = do
+    let !base = if n <= 0 then 0 else byteOffsetAt offs 0
+        !total = if n <= 0 then 0 else byteOffsetAt offs n - base
+    (bmVoid, nullCnt) <- scopeValidityMask scope n vm
     charsPtr <- scopeMallocBytes scope (max 1 total) :: IO (Ptr Word8)
     when (total > 0) $
         stToIO (A.copyToPointer arr base charsPtr total)
@@ -500,21 +643,21 @@ buildPackedText scope mbm arr offs aPtr = do
         then do
             offPtr <- scopeMallocArray scope (n + 1) :: IO (Ptr Int32)
             case offs of
-                Offs32 (VUB.V_Int32 (VP.Vector vOff vLen offBa))
+                Offsets32 (VUB.V_Int32 (VP.Vector vOff _ offBa))
                     | base == 0 ->
                         stToIO
                             ( A.copyToPointer
                                 offBa
                                 (vOff * 4)
                                 (castPtr offPtr)
-                                (vLen * 4)
+                                ((n + 1) * 4)
                             )
                 _ ->
                     forM_ [0 .. n] $ \i ->
                         pokeElemOff
                             offPtr
                             i
-                            (fromIntegral (offAt offs i - base) :: Int32)
+                            (fromIntegral (byteOffsetAt offs i - base) :: Int32)
             writeLeafArrayFields
                 scope
                 n
@@ -527,53 +670,13 @@ buildPackedText scope mbm arr offs aPtr = do
                 pokeElemOff
                     offPtr
                     i
-                    (fromIntegral (offAt offs i - base) :: Int64)
+                    (fromIntegral (byteOffsetAt offs i - base) :: Int64)
             writeLeafArrayFields
                 scope
                 n
                 nullCnt
                 [bmVoid, castPtr offPtr, castPtr charsPtr]
                 aPtr
-
-buildBoxedText ::
-    AllocScope ->
-    Maybe DI.Bitmap ->
-    V.Vector T.Text ->
-    Ptr ArrowArray ->
-    IO ()
-buildBoxedText scope mbm vec aPtr = do
-    let !n = V.length vec
-        bss = case mbm of
-            Nothing -> map TE.encodeUtf8 (V.toList vec)
-            Just bm ->
-                [ if DI.bitmapTestBit bm i
-                    then TE.encodeUtf8 (vec V.! i)
-                    else BS.empty
-                | i <- [0 .. n - 1]
-                ]
-        cumOff = scanl (+) 0 (map BS.length bss)
-        total = last cumOff
-    (bmVoid, nullCnt) <- scopeOptionalBitmap scope n mbm
-    offPtr <- scopeMallocArray scope (n + 1) :: IO (Ptr Int32)
-    zipWithM_
-        (\i o -> pokeElemOff offPtr i (fromIntegral o :: Int32))
-        [0 ..]
-        cumOff
-    charsPtr <- scopeMallocBytes scope (max 1 total) :: IO (Ptr Word8)
-    foldM_
-        ( \pos bs -> do
-            BS.useAsCStringLen bs $ \(src, len) ->
-                copyBytes (charsPtr `plusPtr` pos) (castPtr src) len
-            pure (pos + BS.length bs)
-        )
-        0
-        bss
-    writeLeafArrayFields
-        scope
-        n
-        nullCnt
-        [bmVoid, castPtr offPtr, castPtr charsPtr]
-        aPtr
 
 -- | Export a single named 'Column' as heap-allocated Arrow C structs.
 columnToArrow :: T.Text -> Column -> IO (Ptr ArrowSchema, Ptr ArrowArray)

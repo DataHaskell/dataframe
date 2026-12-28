@@ -24,7 +24,7 @@ import DataFrame.DecisionTree.ColumnKind (
     AsDouble (..),
     ColumnKind (..),
     columnKind,
-    withColumnVector,
+    withColumnAccessor,
  )
 import DataFrame.DecisionTree.Types (
     ColumnOrdering,
@@ -305,19 +305,34 @@ cartFeaturesByColumnWith ords target df =
 -- | A column's split features, chosen by 'columnKind', never by storage.
 featuresOfColumn :: ColumnOrdering -> DataFrame -> T.Text -> [CartFeature]
 featuresOfColumn ords df c = case unsafeGetColumn c df of
-    -- Read unboxed numbers and categories directly without boxing.
-    UnboxedColumn bm (v :: VU.Vector b) -> case columnKind @b ords of
-        Ordered num -> [orderedFeature num c bm (VU.length v) (v VU.!)]
-        Discrete -> levelFeatures c bm (VU.length v) (v VU.!)
-        Unsplittable -> []
-    col -> withColumnVector col $ \bm (v :: V.Vector b) ->
+    -- Read unboxed Doubles directly without boxing.
+    col@(Column (LPrimitive PDouble) pa)
+        | arrayValidity pa == AllValid ->
+            case arrayStorage (materializeWrappers pa) of
+                PrimitiveStorage (PrimF64 v) ->
+                    [orderedFeature (AsDouble id Col Col) c Nothing (VU.length v) (v VU.!)]
+                _ -> fallback col
+    col@(Column (LNullable (LPrimitive PDouble)) pa) ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimF64 v) ->
+                [ orderedFeature
+                    (AsDouble id Col Col)
+                    c
+                    (Just (arrayValidity pa))
+                    (VU.length v)
+                    (v VU.!)
+                ]
+            _ -> fallback col
+    col -> fallback col
+  where
+    fallback col = withColumnAccessor col $ \mvm n (atRow :: Int -> b) ->
         case columnKind @b ords of
-            Ordered num -> [orderedFeature num c bm (V.length v) (v V.!)]
-            Discrete -> levelFeatures c bm (V.length v) (v V.!)
+            Ordered num -> [orderedFeature num c mvm n atRow]
+            Discrete -> levelFeatures c mvm n atRow
             Unsplittable -> []
 
-nullFlags :: Int -> Bitmap -> VU.Vector Bool
-nullFlags n bm = VU.generate n (not . bitmapTestBit bm)
+nullFlags :: Int -> ValidityMask -> VU.Vector Bool
+nullFlags n vm = VU.generate n (not . validityIsValidAt vm)
 
 -- | Nothing if no row is null, so null-free columns split the plain way.
 trainingNulls :: VU.Vector Bool -> Maybe (VU.Vector Bool)
@@ -327,7 +342,7 @@ trainingNulls nulls
 
 -- | Threshold feature @x <= t@; reads row @i@ only when non-null.
 orderedFeature ::
-    AsDouble b -> T.Text -> Maybe Bitmap -> Int -> (Int -> b) -> CartFeature
+    AsDouble b -> T.Text -> Maybe ValidityMask -> Int -> (Int -> b) -> CartFeature
 orderedFeature num c Nothing n at =
     CartFeature
         (VU.generate n (valueAsDouble num . at))
@@ -345,7 +360,7 @@ orderedFeature num c (Just bm) n at =
 levelFeatures ::
     forall b.
     (Columnable b, Ord b) =>
-    T.Text -> Maybe Bitmap -> Int -> (Int -> b) -> [CartFeature]
+    T.Text -> Maybe ValidityMask -> Int -> (Int -> b) -> [CartFeature]
 levelFeatures c bm n at =
     [levelFeature c nulls trainNulls n at lvl | lvl <- chosen]
   where
@@ -395,7 +410,10 @@ levelFeature c (Just nulls) trainNulls n at lvl =
 -- | Target column as string labels (matches pandas @y.astype(str)@).
 cartTargetLabels :: T.Text -> DataFrame -> V.Vector T.Text
 cartTargetLabels target df =
-    withColumnVector (unsafeGetColumn target df) $ \_ (v :: V.Vector b) ->
-        case testEquality (typeRep @b) (typeRep @T.Text) of
-            Just Refl -> v
-            Nothing -> V.map (T.pack . show) v
+    withColumnAccessor (unsafeGetColumn target df) $ \mvm n (atRow :: Int -> b) ->
+        let showRow i = case mvm of
+                Just vm | not (validityIsValidAt vm i) -> "null"
+                _ -> case testEquality (typeRep @b) (typeRep @T.Text) of
+                    Just Refl -> atRow i
+                    Nothing -> T.pack (show (atRow i))
+         in V.generate n showRow

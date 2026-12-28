@@ -1,6 +1,7 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE MagicHash #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE Strict #-}
@@ -70,8 +71,21 @@ import DataFrame.IO.CSV.Internal.Options (
     defaultReadOptions,
  )
 import DataFrame.IO.CSV.Internal.Slice
-import DataFrame.Internal.Column (Column (..), Columnable, fromVector)
-import DataFrame.Internal.Column.Bitmap (packValidity)
+import DataFrame.Internal.Column (
+    BitSlice (..),
+    Column (..),
+    Columnable,
+    LogicalType (..),
+    PhysicalArray (..),
+    ValidityMask (..),
+    fromUnboxedVector,
+    fromVector,
+    mkPackedBytes32,
+    mkPhysicalArray,
+    mkTextColumn,
+    mkValidityMask,
+ )
+import DataFrame.Internal.Column.Bits (packValidityMask)
 import DataFrame.Internal.Column.Builder (
     ColumnBuilder (..),
     TextChunk (..),
@@ -83,7 +97,6 @@ import DataFrame.Internal.Column.Builder (
     newNumBuilder,
     newTextBuilder,
  )
-import DataFrame.Internal.Data.PackedText (mkPackedContiguous32)
 import DataFrame.Internal.Parsing.Fast (
     isMissingFieldIn,
     isMissingFieldSlice,
@@ -257,8 +270,13 @@ finishNumericTail env nspec col nullOnFail zeroVal parser out startRow = do
         !(I# start#) = startRow
         freezeNullable val = do
             vec <- VU.unsafeFreeze out
-            bm <- stToIO (packValidity nRows val)
-            pure (Right (PassFull (UnboxedColumn (Just bm) vec)))
+            vm <- stToIO (packValidityMask nRows val)
+            case fromUnboxedVector vec of
+                Column lt pa ->
+                    pure
+                        ( Right
+                            (PassFull (Column (LNullable lt) (mkPhysicalArray nRows vm (arrayStorage pa))))
+                        )
         writeNull val idx = do
             VUM.unsafeWrite out idx zeroVal
             VUM.unsafeWrite val idx (0 :: Word8)
@@ -283,7 +301,7 @@ finishNumericTail env nspec col nullOnFail zeroVal parser out startRow = do
         go i
             | isTrue# (i >=# n#) = do
                 vec <- VU.unsafeFreeze out
-                pure (Right (PassFull (UnboxedColumn Nothing vec)))
+                pure (Right (PassFull (fromUnboxedVector vec)))
             | otherwise =
                 withParseSlice ctx (rowAt env (I# i)) col $ \s e ->
                     if isNullSlice nspec bs s e
@@ -440,10 +458,10 @@ textPass env nspec col
         (frozenArr, used, mVal) <-
             copyTextTail env nspec col (VUM.unsafeWrite offs) arr0 initCap 0 0
         frozenOffs <- VU.unsafeFreeze offs
-        bm <- traverse (stToIO . packValidity nRows) mVal
-        pure (TextChunk frozenArr used frozenOffs bm)
+        vm <- maybe (pure AllValid) (stToIO . packValidityMask nRows) mVal
+        pure (TextChunk frozenArr used frozenOffs vm)
 
--- | Build a 'PackedText' column directly using 32-bit offsets when under 1 GiB.
+-- | Build a packed text column directly using 32-bit offsets when under 1 GiB.
 textPassCol :: ColumnEnv -> NullSpec -> Int -> IO Column
 textPassCol env nspec col
     | fcTrim (ceCtx env) || fcContentLen (ceCtx env) >= 1073741824 =
@@ -460,8 +478,8 @@ textPassCol env nspec col
         (frozenArr, _, mVal) <-
             copyTextTail env nspec col writeOff32 arr0 initCap startRow startPos
         frozenOffs <- VU.unsafeFreeze offs
-        bm <- traverse (stToIO . packValidity nRows) mVal
-        pure (PackedText bm (mkPackedContiguous32 frozenArr frozenOffs))
+        vm <- maybe (pure AllValid) (stToIO . packValidityMask nRows) mVal
+        pure (mkTextColumn nRows vm (mkPackedBytes32 frozenArr frozenOffs))
 
 tryBatchTextC ::
     ColumnEnv ->

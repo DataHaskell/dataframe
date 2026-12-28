@@ -19,8 +19,6 @@ import qualified Data.ByteString as BS
 import Data.Int (Int16, Int32, Int64, Int8)
 import qualified Data.Text as T
 import Data.Type.Equality (
-    TestEquality (testEquality),
-    type (:~:) (Refl),
     type (:~~:) (HRefl),
  )
 import qualified Data.Vector as V
@@ -39,7 +37,9 @@ import DataFrame.IR.ExprJson (SomeExpr (..), decodeExprAny, decodeExprAt)
 import DataFrame.Internal.Column (
     Column (..),
     Columnable,
-    mergedHead,
+    LogicalType (..),
+    PrimitiveTag (..),
+    logicalTypeRep,
  )
 import DataFrame.Internal.DataFrame (DataFrame, unsafeGetColumn)
 import DataFrame.Internal.Expression (Expr (..), NamedExpr)
@@ -233,16 +233,14 @@ executePlan io (ScanParquet path schemaPairs) = onScanParquet io path schemaPair
 
 -- | Build a SortOrder from a column's runtime type.
 mkSortOrder :: Bool -> T.Text -> Column -> SortOrder
-mkSortOrder isAsc name col = dispatchType (columnTypeRep col)
+mkSortOrder isAsc name (Column lt _) = case lt of
+    LNullable inner -> dispatchNullable (SomeTypeRep (logicalTypeRep inner))
+    _ -> dispatchPlain (SomeTypeRep (logicalTypeRep lt))
   where
-    columnTypeRep :: Column -> SomeTypeRep
-    columnTypeRep (UnboxedColumn _ (_ :: VU.Vector a)) = SomeTypeRep (typeRep @a)
-    columnTypeRep (BoxedColumn _ (_ :: V.Vector a)) = SomeTypeRep (typeRep @a)
-    columnTypeRep (PackedText _ _) = SomeTypeRep (typeRep @T.Text)
-    columnTypeRep c@(MergedColumn _ _) = columnTypeRep (mergedHead c)
     mk :: (Columnable a, Ord a) => Expr a -> SortOrder
     mk = if isAsc then Asc else Desc
-    dispatchType (SomeTypeRep tr)
+    dispatchPlain :: SomeTypeRep -> SortOrder
+    dispatchPlain (SomeTypeRep tr)
         | Just HRefl <- eqTypeRep tr (typeRep @Int) = mk (Col @Int name)
         | Just HRefl <- eqTypeRep tr (typeRep @Int8) = mk (Col @Int8 name)
         | Just HRefl <- eqTypeRep tr (typeRep @Int16) = mk (Col @Int16 name)
@@ -263,6 +261,29 @@ mkSortOrder isAsc name col = dispatchType (columnTypeRep col)
         | Just HRefl <- eqTypeRep tr (typeRep @BS.ByteString) =
             mk (Col @BS.ByteString name)
         | otherwise = error $ "mkSortOrder: unsupported column type: " ++ show tr
+    dispatchNullable :: SomeTypeRep -> SortOrder
+    dispatchNullable (SomeTypeRep tr)
+        | Just HRefl <- eqTypeRep tr (typeRep @Int) = mk (Col @(Maybe Int) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Int8) = mk (Col @(Maybe Int8) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Int16) = mk (Col @(Maybe Int16) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Int32) = mk (Col @(Maybe Int32) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Int64) = mk (Col @(Maybe Int64) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Word) = mk (Col @(Maybe Word) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Word8) = mk (Col @(Maybe Word8) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Word16) = mk (Col @(Maybe Word16) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Word32) = mk (Col @(Maybe Word32) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Word64) = mk (Col @(Maybe Word64) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Integer) = mk (Col @(Maybe Integer) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Double) = mk (Col @(Maybe Double) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Float) = mk (Col @(Maybe Float) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Bool) = mk (Col @(Maybe Bool) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @Char) = mk (Col @(Maybe Char) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @T.Text) = mk (Col @(Maybe T.Text) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @String) = mk (Col @(Maybe String) name)
+        | Just HRefl <- eqTypeRep tr (typeRep @BS.ByteString) =
+            mk (Col @(Maybe BS.ByteString) name)
+        | otherwise =
+            error $ "mkSortOrder: unsupported nullable column type: " ++ show tr
 
 -- | Dispatch aggregation by fn name and runtime column type.
 buildNamedExpr :: DataFrame -> AggSpec -> IO NamedExpr
@@ -287,19 +308,15 @@ stdDevExpr e = sqrt (Functions.variance e)
 
 -- | Dispatch 'frequencies' on the column's runtime element type.
 runFrequencies :: T.Text -> DataFrame -> IO DataFrame
-runFrequencies colName df = dispatchType (columnTypeRep (unsafeGetColumn colName df))
+runFrequencies colName df = case unsafeGetColumn colName df of
+    Column (LNullable inner) _ -> dispatchNullable (SomeTypeRep (logicalTypeRep inner))
+    Column lt _ -> dispatchPlain (SomeTypeRep (logicalTypeRep lt))
   where
-    columnTypeRep :: Column -> SomeTypeRep
-    columnTypeRep (UnboxedColumn _ (_ :: VU.Vector a)) = SomeTypeRep (typeRep @a)
-    columnTypeRep (BoxedColumn _ (_ :: V.Vector a)) = SomeTypeRep (typeRep @a)
-    columnTypeRep (PackedText _ _) = SomeTypeRep (typeRep @T.Text)
-    columnTypeRep c@(MergedColumn _ _) = columnTypeRep (mergedHead c)
-
     fr :: forall a. (Columnable a, Ord a) => IO DataFrame
     fr = return $ Stats.frequencies (Col @a colName) df
 
-    dispatchType :: SomeTypeRep -> IO DataFrame
-    dispatchType (SomeTypeRep tr)
+    dispatchPlain :: SomeTypeRep -> IO DataFrame
+    dispatchPlain (SomeTypeRep tr)
         | Just HRefl <- eqTypeRep tr (typeRep @Int) = fr @Int
         | Just HRefl <- eqTypeRep tr (typeRep @Int8) = fr @Int8
         | Just HRefl <- eqTypeRep tr (typeRep @Int16) = fr @Int16
@@ -323,64 +340,56 @@ runFrequencies colName df = dispatchType (columnTypeRep (unsafeGetColumn colName
                     ++ T.unpack colName
                     ++ "'"
 
+    dispatchNullable :: SomeTypeRep -> IO DataFrame
+    dispatchNullable (SomeTypeRep tr)
+        | Just HRefl <- eqTypeRep tr (typeRep @Int) = fr @(Maybe Int)
+        | Just HRefl <- eqTypeRep tr (typeRep @Int8) = fr @(Maybe Int8)
+        | Just HRefl <- eqTypeRep tr (typeRep @Int16) = fr @(Maybe Int16)
+        | Just HRefl <- eqTypeRep tr (typeRep @Int32) = fr @(Maybe Int32)
+        | Just HRefl <- eqTypeRep tr (typeRep @Int64) = fr @(Maybe Int64)
+        | Just HRefl <- eqTypeRep tr (typeRep @Word) = fr @(Maybe Word)
+        | Just HRefl <- eqTypeRep tr (typeRep @Word8) = fr @(Maybe Word8)
+        | Just HRefl <- eqTypeRep tr (typeRep @Word16) = fr @(Maybe Word16)
+        | Just HRefl <- eqTypeRep tr (typeRep @Word32) = fr @(Maybe Word32)
+        | Just HRefl <- eqTypeRep tr (typeRep @Word64) = fr @(Maybe Word64)
+        | Just HRefl <- eqTypeRep tr (typeRep @Integer) = fr @(Maybe Integer)
+        | Just HRefl <- eqTypeRep tr (typeRep @Double) = fr @(Maybe Double)
+        | Just HRefl <- eqTypeRep tr (typeRep @Float) = fr @(Maybe Float)
+        | Just HRefl <- eqTypeRep tr (typeRep @Bool) = fr @(Maybe Bool)
+        | Just HRefl <- eqTypeRep tr (typeRep @Char) = fr @(Maybe Char)
+        | Just HRefl <- eqTypeRep tr (typeRep @T.Text) = fr @(Maybe T.Text)
+        | Just HRefl <- eqTypeRep tr (typeRep @String) = fr @(Maybe String)
+        | otherwise =
+            ioError . userError $
+                "DataFrame.IR.Frequencies: unsupported nullable column type for '"
+                    ++ T.unpack colName
+                    ++ "'"
+
 countExpr :: T.Text -> T.Text -> Column -> IO NamedExpr
-countExpr name colName (UnboxedColumn Nothing (_ :: VU.Vector a)) = return $ name .= count (Col @a colName)
-countExpr name colName (UnboxedColumn (Just _) (_ :: VU.Vector a)) = return $ name .= count (Col @(Maybe a) colName)
-countExpr name colName (BoxedColumn Nothing (_ :: V.Vector a)) = return $ name .= count (Col @a colName)
-countExpr name colName (BoxedColumn (Just _) (_ :: V.Vector a)) = return $ name .= count (Col @(Maybe a) colName)
-countExpr name colName (PackedText Nothing _) = return $ name .= count (Col @T.Text colName)
-countExpr name colName (PackedText (Just _) _) = return $ name .= count (Col @(Maybe T.Text) colName)
-countExpr name colName c@(MergedColumn _ _) = countExpr name colName (mergedHead c)
+countExpr name colName (Column (_ :: LogicalType a) _) =
+    return $ name .= count (Col @a colName)
 
 sumExpr :: T.Text -> T.Text -> Column -> IO NamedExpr
-sumExpr name colName (UnboxedColumn Nothing (_ :: VU.Vector a))
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
-        return $ name .= Functions.sum (Col @Int colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
-        return $ name .= Functions.sum (Col @Double colName)
-sumExpr name colName (UnboxedColumn (Just _) (_ :: VU.Vector a))
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
-        return $ name .= sumMaybe (Col @(Maybe Int) colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
-        return $ name .= sumMaybe (Col @(Maybe Double) colName)
-sumExpr name colName (BoxedColumn Nothing (_ :: V.Vector a))
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
-        return $ name .= Functions.sum (Col @Int colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
-        return $ name .= Functions.sum (Col @Double colName)
-sumExpr name colName (BoxedColumn (Just _) (_ :: V.Vector a))
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
-        return $ name .= sumMaybe (Col @(Maybe Int) colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
-        return $ name .= sumMaybe (Col @(Maybe Double) colName)
-sumExpr _ colName _ =
-    ioError $
-        userError $
-            "DataFrame.IR: sum: unsupported column type for '" ++ T.unpack colName ++ "'"
+sumExpr name colName (Column lt _) = case lt of
+    LPrimitive PInt -> return $ name .= Functions.sum (Col @Int colName)
+    LPrimitive PDouble -> return $ name .= Functions.sum (Col @Double colName)
+    LNullable (LPrimitive PInt) -> return $ name .= sumMaybe (Col @(Maybe Int) colName)
+    LNullable (LPrimitive PDouble) -> return $ name .= sumMaybe (Col @(Maybe Double) colName)
+    _ ->
+        ioError $
+            userError $
+                "DataFrame.IR: sum: unsupported column type for '" ++ T.unpack colName ++ "'"
 
 meanExpr :: T.Text -> T.Text -> Column -> IO NamedExpr
-meanExpr name colName (UnboxedColumn Nothing (_ :: VU.Vector a))
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
-        return $ name .= mean (Col @Int colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
-        return $ name .= mean (Col @Double colName)
-meanExpr name colName (UnboxedColumn (Just _) (_ :: VU.Vector a))
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
-        return $ name .= meanMaybe (Col @(Maybe Double) colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
-        return $ name .= meanMaybe (Col @(Maybe Int) colName)
-meanExpr name colName (BoxedColumn Nothing (_ :: V.Vector a))
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
-        return $ name .= mean (Col @Double colName)
-meanExpr name colName (BoxedColumn (Just _) (_ :: V.Vector a))
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
-        return $ name .= meanMaybe (Col @(Maybe Double) colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
-        return $ name .= meanMaybe (Col @(Maybe Int) colName)
-meanExpr _ colName _ =
-    ioError $
-        userError $
-            "DataFrame.IR: mean: unsupported column type for '" ++ T.unpack colName ++ "'"
+meanExpr name colName (Column lt _) = case lt of
+    LPrimitive PInt -> return $ name .= mean (Col @Int colName)
+    LPrimitive PDouble -> return $ name .= mean (Col @Double colName)
+    LNullable (LPrimitive PInt) -> return $ name .= meanMaybe (Col @(Maybe Int) colName)
+    LNullable (LPrimitive PDouble) -> return $ name .= meanMaybe (Col @(Maybe Double) colName)
+    _ ->
+        ioError $
+            userError $
+                "DataFrame.IR: mean: unsupported column type for '" ++ T.unpack colName ++ "'"
 
 -- | min / max — preserve column type, require Ord.
 minMaxExpr ::
@@ -389,25 +398,16 @@ minMaxExpr ::
     T.Text ->
     Column ->
     IO NamedExpr
-minMaxExpr op name colName (UnboxedColumn Nothing (_ :: VU.Vector a))
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
-        return $ name .= op (Col @Int colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
-        return $ name .= op (Col @Double colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Float) =
-        return $ name .= op (Col @Float colName)
-minMaxExpr op name colName (BoxedColumn Nothing (_ :: V.Vector a))
-    | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) =
-        return $ name .= op (Col @T.Text colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
-        return $ name .= op (Col @Int colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
-        return $ name .= op (Col @Double colName)
-minMaxExpr _ _ colName _ =
-    ioError . userError $
-        "DataFrame.IR: min/max: unsupported column type for '"
-            ++ T.unpack colName
-            ++ "'"
+minMaxExpr op name colName (Column lt _) = case lt of
+    LPrimitive PInt -> return $ name .= op (Col @Int colName)
+    LPrimitive PDouble -> return $ name .= op (Col @Double colName)
+    LPrimitive PFloat -> return $ name .= op (Col @Float colName)
+    LText -> return $ name .= op (Col @T.Text colName)
+    _ ->
+        ioError . userError $
+            "DataFrame.IR: min/max: unsupported column type for '"
+                ++ T.unpack colName
+                ++ "'"
 
 -- | median / variance / std — return Double, require Real + Unbox.
 doubleStatExpr ::
@@ -416,20 +416,12 @@ doubleStatExpr ::
     T.Text ->
     Column ->
     IO NamedExpr
-doubleStatExpr op name colName (UnboxedColumn Nothing (_ :: VU.Vector a))
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
-        return $ name .= op (Col @Int colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
-        return $ name .= op (Col @Double colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Float) =
-        return $ name .= op (Col @Float colName)
-doubleStatExpr op name colName (BoxedColumn Nothing (_ :: V.Vector a))
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int) =
-        return $ name .= op (Col @Int colName)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
-        return $ name .= op (Col @Double colName)
-doubleStatExpr _ _ colName _ =
-    ioError . userError $
-        "DataFrame.IR: median/variance/std: unsupported column type for '"
-            ++ T.unpack colName
-            ++ "'"
+doubleStatExpr op name colName (Column lt _) = case lt of
+    LPrimitive PInt -> return $ name .= op (Col @Int colName)
+    LPrimitive PDouble -> return $ name .= op (Col @Double colName)
+    LPrimitive PFloat -> return $ name .= op (Col @Float colName)
+    _ ->
+        ioError . userError $
+            "DataFrame.IR: median/variance/std: unsupported column type for '"
+                ++ T.unpack colName
+                ++ "'"

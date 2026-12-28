@@ -11,6 +11,8 @@ import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Internal.Column as DI
 import qualified DataFrame.Internal.DataFrame as D
+import qualified DataFrame.Internal.Grouping as G
+import qualified DataFrame.Internal.Grouping.Partition as GP
 
 import Assertions
 import Test.HUnit
@@ -31,8 +33,7 @@ groupBySingleRowWAI =
     TestCase
         ( assertEqual
             "Groups by single column"
-            -- We don't yet compare offsets and indices
-            (D.Grouped testData ["test1"] VU.empty VU.empty VU.empty)
+            (GP.GroupedDataFrame testData ["test1"] (VU.fromList [0]))
             (D.groupBy ["test1"] testData)
         )
 
@@ -41,8 +42,7 @@ groupByMultipleRowsWAI =
     TestCase
         ( assertEqual
             "Groups by single column"
-            -- We don't yet compare offsets and indices
-            (D.Grouped testData ["test1", "test2"] VU.empty VU.empty VU.empty)
+            (GP.GroupedDataFrame testData ["test1", "test2"] (VU.fromList [0, 1]))
             (D.groupBy ["test1", "test2"] testData)
         )
 
@@ -73,9 +73,10 @@ groupingInvariantHolds =
 checkGrouping :: D.DataFrame -> Bool
 checkGrouping df =
     let g = D.groupBy ["k1", "k2"] df
-        vis = VU.toList (D.valueIndices g)
-        os = VU.toList (D.offsets g)
-        rtg = VU.toList (D.rowToGroup g)
+        layout = G.materializeGroupLayout g
+        vis = VU.toList (GP.glGroupedRows layout)
+        os = VU.toList (GP.glGroupOffsets layout)
+        rtg = VU.toList (GP.glRowToGroup layout)
         n = fst (D.dimensions df)
         k1 = colInts "k1"
         k2 = colInts "k2"

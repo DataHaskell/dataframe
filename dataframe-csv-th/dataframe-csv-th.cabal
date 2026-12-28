@@ -1,6 +1,6 @@
 cabal-version:      2.4
 name:               dataframe-csv-th
-version:            1.5.0.0
+version:            1.6.0.0
 synopsis:           CSV-file-based Template Haskell splices for the dataframe ecosystem.
 description:
     Splices that read CSV files at compile time and emit per-column
@@ -15,6 +15,7 @@ maintainer:         mschavinda@gmail.com
 copyright:          (c) 2024-2026 Michael Chavinda
 category:           Data
 tested-with:        GHC ==9.4.8 || ==9.6.7 || ==9.8.4 || ==9.10.3 || ==9.12.2 || ==9.14.1
+extra-doc-files:    CHANGELOG.md
 
 common warnings
     ghc-options:
@@ -31,8 +32,8 @@ library
                         DataFrame.Typed.TH.CSV
     build-depends:      base >= 4 && < 5,
                         bytestring >= 0.11 && < 0.14,
-                        dataframe-csv >= 2.4 && < 2.5,
-                        dataframe-th >= 2.3 && < 2.4,
+                        dataframe-csv >= 2.5 && < 2.6,
+                        dataframe-th >= 2.5 && < 2.6,
                         template-haskell >= 2.0 && < 3
     hs-source-dirs:     src
     default-language:   Haskell2010

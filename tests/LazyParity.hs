@@ -133,8 +133,10 @@ streamingMeanParity :: Test
 streamingMeanParity =
     TestCase $
         withCsv input $ \csvPath -> do
-            case DI.fromList [(0, 0) :: (Double, Int)] of
-                DI.UnboxedColumn{} -> pure ()
+            () <- case DI.fromList [(0, 0) :: (Double, Int)] of
+                DI.Column
+                    (DI.LPair (DI.LPrimitive DI.PDouble) (DI.LPrimitive DI.PInt))
+                    (DI.PhysicalArray _ _ (DI.StructStorage _)) -> pure ()
                 _ -> assertFailure "streaming mean tuple must stay unboxed"
             let valueD = F.double "amount"
                 valueI = F.int "order_id"

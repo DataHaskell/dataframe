@@ -10,7 +10,6 @@ import Data.Function ((&))
 import Data.Int (Int32, Int64)
 import qualified Data.Text as T
 import DataFrame.Internal.Column.Base (Columnable)
-import DataFrame.Internal.Column.Types (Promote, PromoteDiv)
 import DataFrame.Internal.Expression (
     BinOpId (..),
     BinUDF (MkBinaryOp),
@@ -24,6 +23,8 @@ import DataFrame.Internal.Expression (
     Expr (Binary, Col, If, Lit, Unary),
     NamedExpr,
     OpRef (..),
+    Promote,
+    PromoteDiv,
     SomeExpr (SomeExpr),
     UnOpId,
     UnUDF (MkUnaryOp),

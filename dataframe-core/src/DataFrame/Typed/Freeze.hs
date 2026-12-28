@@ -1,6 +1,7 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -21,15 +22,12 @@ module DataFrame.Typed.Freeze (
 
 import Control.Exception (throwIO)
 import Control.Monad (foldM)
+import Data.Bits (finiteBitSize)
 import qualified Data.Text as T
-import qualified Data.Vector as V
-import qualified Data.Vector.Unboxed as VU
 import Type.Reflection (SomeTypeRep)
 
 import DataFrame.Errors (DataFrameException (InternalException))
 import qualified DataFrame.Internal.Column as C
-import DataFrame.Internal.Column.Bitmap (allValidBitmap)
-import DataFrame.Internal.Data.PackedText (packedLength)
 import DataFrame.Internal.DataFrame (columnNames)
 import qualified DataFrame.Internal.DataFrame as D
 import DataFrame.Typed.Schema (KnownSchema (..))
@@ -87,7 +85,9 @@ validateAndPromote df0 = foldM checkCol df0 (schemaEvidence @cols)
         Just col
             | expectedStr == colTypeStr -> Right df
             | not (C.hasMissing col) && expectedStr == wrapMaybe colTypeStr ->
-                Right (D.insertColumn name (promoteToNullable col) df)
+                Right (D.insertColumn name (C.ensureNullable col) df)
+            | Just promoted <- promoteIntWidth expectedStr colTypeStr col ->
+                Right (D.insertColumn name promoted df)
             | otherwise ->
                 Left $
                     "Type mismatch on column '"
@@ -103,14 +103,24 @@ validateAndPromote df0 = foldM checkCol df0 (schemaEvidence @cols)
 wrapMaybe :: String -> String
 wrapMaybe s = "Maybe " ++ if ' ' `elem` s then "(" ++ s ++ ")" else s
 
--- | Attach an all-valid bitmap so a non-null column satisfies a 'Maybe' schema.
-promoteToNullable :: C.Column -> C.Column
-promoteToNullable (C.UnboxedColumn Nothing v) =
-    C.UnboxedColumn (Just (allValidBitmap (VU.length v))) v
-promoteToNullable (C.BoxedColumn Nothing v) =
-    C.BoxedColumn (Just (allValidBitmap (V.length v))) v
-promoteToNullable (C.PackedText Nothing p) =
-    C.PackedText (Just (allValidBitmap (packedLength p))) p
-promoteToNullable c@(C.MergedColumn _ _) =
-    promoteToNullable (C.materializeMerged c)
-promoteToNullable c = c
+-- | O(1) promote a non-null column to 'Maybe' schema while preserving
+
+-- | Zero-copy 64-bit coercion between 'Int64' (Arrow\/ADBC\/DuckDB) and 'Int'
+promoteIntWidth :: String -> String -> C.Column -> Maybe C.Column
+promoteIntWidth expectedStr colTypeStr (C.Column lt pa)
+    | finiteBitSize (0 :: Int) /= 64 = Nothing
+    | colTypeStr == "Int64" && expectedStr == "Int" =
+        Just (C.Column (C.LPrimitive C.PInt) pa)
+    | colTypeStr == "Int64" && expectedStr == "Maybe Int" =
+        Just (C.Column (C.LNullable (C.LPrimitive C.PInt)) pa)
+    | colTypeStr == "Maybe Int64" && expectedStr == "Maybe Int" =
+        Just (C.Column (C.LNullable (C.LPrimitive C.PInt)) pa)
+    | colTypeStr == "Int" && expectedStr == "Int64" =
+        Just (C.Column (C.LPrimitive C.PInt64) pa)
+    | colTypeStr == "Int" && expectedStr == "Maybe Int64" =
+        Just (C.Column (C.LNullable (C.LPrimitive C.PInt64)) pa)
+    | colTypeStr == "Maybe Int" && expectedStr == "Maybe Int64" =
+        Just (C.Column (C.LNullable (C.LPrimitive C.PInt64)) pa)
+    | otherwise = Nothing
+  where
+    _ = lt

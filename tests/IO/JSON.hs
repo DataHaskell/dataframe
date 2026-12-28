@@ -6,6 +6,7 @@ module IO.JSON where
 import Data.Bifunctor (first)
 import qualified Data.ByteString.Lazy.Char8 as LBSC
 import Data.List (isInfixOf)
+import qualified Data.Text as T
 import qualified Data.Vector as V
 import DataFrame.IO.JSON (readJSON, readJSONEither)
 import qualified DataFrame.Internal.Column as DI
@@ -181,6 +182,43 @@ jsonEmptyObjects = TestCase $
                 (2, 0)
                 (D.nRows df, D.nColumns df)
 
+-- | Nested objects and arrays serialize as valid JSON (no Haskell 'fromList')
+jsonCsvAndDisplayNoInternals :: Test
+jsonCsvAndDisplayNoInternals = TestCase $ do
+    let input =
+            LBSC.unlines
+                [ "{\"id\":1,\"metadata\":{\"library\":\"Pandas\",\"problem_id\":0,\"active\":true,\"extra\":null},\"tags\":[\"a\",\"b\"]}"
+                , "{\"id\":2,\"metadata\":{\"library\":\"NumPy\",\"nested\":{\"k\":[1,false]}},\"tags\":[]}"
+                ]
+    withSystemTempDirectory "json-csv" $ \dir -> do
+        let path = dir ++ "/ds.jsonl"
+        LBSC.writeFile path input
+        df <- readJSON path
+        let csvOut = DI.toCsv df
+            tableOut = T.pack (show df)
+            mdOut = DI.toMarkdown df
+        assertBool
+            ("toCsv leaked fromList:\n" ++ T.unpack csvOut)
+            (not ("fromList" `T.isInfixOf` csvOut))
+        assertBool
+            ("asText leaked fromList:\n" ++ T.unpack tableOut)
+            (not ("fromList" `T.isInfixOf` tableOut))
+        assertBool
+            ("toMarkdown leaked fromList:\n" ++ T.unpack mdOut)
+            (not ("fromList" `T.isInfixOf` mdOut))
+        assertEqual
+            "toCsv encodes nested objects and arrays as RFC 8259 JSON"
+            ( T.unlines
+                [ "id,metadata,tags"
+                , "1.0,\"{\"\"active\"\":true,\"\"extra\"\":null,\"\"library\"\":\"\"Pandas\"\",\"\"problem_id\"\":0}\",\"[\"\"a\"\",\"\"b\"\"]\""
+                , "2.0,\"{\"\"library\"\":\"\"NumPy\"\",\"\"nested\"\":{\"\"k\"\":[1,false]}}\",[]"
+                ]
+            )
+            csvOut
+        assertBool
+            ("asText should render JSON arrays with quotes:\n" ++ T.unpack tableOut)
+            ("[\"a\",\"b\"]" `T.isInfixOf` tableOut)
+
 tests :: [Test]
 tests =
     [ TestLabel "jsonHappyPath" jsonHappyPath
@@ -189,6 +227,7 @@ tests =
     , TestLabel "jsonNested" jsonNested
     , TestLabel "jsonLargeInteger" jsonLargeInteger
     , TestLabel "jsonEmptyObjects" jsonEmptyObjects
+    , TestLabel "jsonCsvAndDisplayNoInternals" jsonCsvAndDisplayNoInternals
     , TestLabel "jsonLines" jsonLines
     , TestLabel "jsonBoolColumn" jsonBoolColumn
     , TestLabel "jsonMissingKeyBecomesOptional" jsonMissingKeyBecomesOptional

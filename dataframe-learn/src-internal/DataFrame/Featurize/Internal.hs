@@ -24,7 +24,6 @@ module DataFrame.Featurize.Internal (
 ) where
 
 import Control.Exception (throw)
-import Data.Maybe (isJust)
 import qualified Data.Text as T
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
@@ -40,7 +39,7 @@ import DataFrame.Expression.Operators (
     (.>=.),
  )
 import qualified DataFrame.Functions as F
-import DataFrame.Internal.Column (Columnable, columnBitmap, columnTypeString)
+import DataFrame.Internal.Column (Columnable, columnTypeString, hasMissing)
 import qualified DataFrame.Internal.Column as D
 import DataFrame.Internal.DataFrame (DataFrame, columnNames, getColumn)
 import DataFrame.Internal.Expression (Expr (..))
@@ -76,7 +75,7 @@ requireDoubleColumn name df = case getColumn name df of
                 )
             )
     Just c ->
-        if isJust (columnBitmap c)
+        if hasMissing c
             then throw (nullableInputError name (columnTypeString c))
             else
                 if D.hasElemType @Double c

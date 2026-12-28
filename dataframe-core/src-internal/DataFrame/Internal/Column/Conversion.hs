@@ -1,21 +1,29 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE BangPatterns #-}
-{-# LANGUAGE ConstraintKinds #-}
-{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE ExplicitNamespaces #-}
 {-# LANGUAGE FlexibleContexts #-}
-{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE GADTs #-}
-{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE PolyKinds #-}
-{-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
-{-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE UndecidableInstances #-}
 
--- | Conversions between 'Column' and vectors or lists, plus typed extraction.
-module DataFrame.Internal.Column.Conversion where
+-- | Conversions between two-layer 'Column' and Haskell vectors or lists.
+module DataFrame.Internal.Column.Conversion (
+    fromVector,
+    fromUnboxedVector,
+    fromUnboxedWithValidity,
+    fromList,
+    mkRandom,
+    toList,
+    toVector,
+    toDoubleVector,
+    toFloatVector,
+    toIntVector,
+    toUnboxedVector,
+    columnToTextVec,
+    throwTypeMismatch,
+) where
 
 import qualified Data.Text as T
 import qualified Data.Vector as VB
@@ -24,11 +32,14 @@ import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
 import Control.Exception (throw)
-import Control.Monad.ST (ST)
 import Data.Int (Int16, Int32, Int64, Int8)
 import Data.Kind (Type)
-import Data.Type.Equality (TestEquality (..))
+import Data.Maybe (fromMaybe)
+import Data.Type.Equality (TestEquality (..), type (:~:) (Refl))
 import Data.Word (Word16, Word32, Word64, Word8)
+import System.Random (RandomGen, UniformRange, uniformR)
+import Type.Reflection (TypeRep, Typeable, typeRep)
+
 import DataFrame.Errors (
     DataFrameException (ExpectedNonNullableException, TypeMismatchException),
     TypeErrorContext (
@@ -40,44 +51,85 @@ import DataFrame.Errors (
     ),
  )
 import DataFrame.Internal.Column.Base
-import DataFrame.Internal.Column.Bitmap
-import DataFrame.Internal.Column.Properties
-import DataFrame.Internal.Column.Types
-import DataFrame.Internal.Data.PackedText (packedIndexText, packedLength)
-import System.Random (RandomGen, UniformRange, uniformR)
-import Type.Reflection (TypeRep, Typeable, typeRep, type (:~:) (Refl))
+import DataFrame.Internal.Column.Bits (
+    ValidityMask (..),
+    packBoolsToBitSlice,
+    unpackBitSliceToBools,
+    validityIsValidAt,
+ )
+import DataFrame.Internal.Column.Logical (
+    LogicalType (..),
+    PrimitiveTag (..),
+    consumesValidity,
+    fromVectorLogical,
+    indexLogical,
+    logicalType,
+    logicalTypeRep,
+    toVectorLogical,
+ )
+import DataFrame.Internal.Column.Physical (
+    PhysicalArray (..),
+    PhysicalStorage (..),
+    PrimitiveBuffer (..),
+    expandBroadcast,
+    intVecToPrimI64,
+    materializeWrappers,
+    mkPhysicalArray,
+    primI64ToIntVec,
+    primU64ToWordVec,
+    wordVecToPrimU64,
+ )
+import DataFrame.Internal.Column.Properties (columnTypeString)
 
--- | O(n) Convert a vector to a column, picking the best representation.
-fromVector ::
-    forall a.
-    (Columnable a, ColumnifyRep (KindOf a) a) =>
-    VB.Vector a -> Column
-fromVector = toColumnRep @(KindOf a)
+-- | O(n) Convert a boxed vector to a 'Column' using 'Columnable'.
+fromVector :: forall a. (Columnable a) => VB.Vector a -> Column
+fromVector v =
+    let lt = logicalType @a
+     in Column lt (fromVectorLogical lt v)
+{-# INLINEABLE fromVector #-}
 
--- | O(n) Convert an unboxed vector to a column.
+-- | O(n) Convert an unboxed vector directly into a 'Column' (zero-copy for
 fromUnboxedVector ::
     forall a. (Columnable a, VU.Unbox a) => VU.Vector a -> Column
-fromUnboxedVector = UnboxedColumn Nothing
+fromUnboxedVector v =
+    let lt = logicalType @a
+        !n = VU.length v
+     in case lt of
+            LPrimitive tag ->
+                Column lt (mkPhysicalArray n AllValid (PrimitiveStorage (unboxedToPrim tag v)))
+            _ -> Column lt (fromVectorLogical lt (VG.convert v))
+{-# INLINEABLE fromUnboxedVector #-}
 
--- | O(n) Convert a list to a column, picking the best representation.
-fromList ::
-    forall a.
-    (Columnable a, ColumnifyRep (KindOf a) a) =>
-    [a] -> Column
-fromList = toColumnRep @(KindOf a) . VB.fromList
+unboxedToPrim :: PrimitiveTag a -> VU.Vector a -> PrimitiveBuffer
+unboxedToPrim PInt v = intVecToPrimI64 v
+unboxedToPrim PInt8 v = PrimI8 v
+unboxedToPrim PInt16 v = PrimI16 v
+unboxedToPrim PInt32 v = PrimI32 v
+unboxedToPrim PInt64 v = PrimI64 v
+unboxedToPrim PWord v = wordVecToPrimU64 v
+unboxedToPrim PWord8 v = PrimU8 v
+unboxedToPrim PWord16 v = PrimU16 v
+unboxedToPrim PWord32 v = PrimU32 v
+unboxedToPrim PWord64 v = PrimU64 v
+unboxedToPrim PFloat v = PrimF32 v
+unboxedToPrim PDouble v = PrimF64 v
+unboxedToPrim PBool v = PrimBit (packBoolsToBitSlice v)
+{-# INLINE unboxedToPrim #-}
+
+-- | O(n) Convert a list to a 'Column'.
+fromList :: forall a. (Columnable a) => [a] -> Column
+fromList = fromVector . VB.fromList
+{-# INLINEABLE fromList #-}
 
 -- | O(n) Create a column of random elements within a range.
 mkRandom ::
-    (RandomGen g, Columnable a, ColumnifyRep (KindOf a) a, UniformRange a) =>
-    g -> Int -> a -> a -> Column
+    (RandomGen g, Columnable a, UniformRange a) => g -> Int -> a -> a -> Column
 mkRandom pureGen k lo hi = fromList $ go pureGen k
   where
     go _g 0 = []
     go g n =
-        let
-            (!v, !g') = uniformR (lo, hi) g
-         in
-            v : go g' (n - 1)
+        let (!v, !g') = uniformR (lo, hi) g
+         in v : go g' (n - 1)
 
 -- | O(n) Convert a column to a list; throws if the type is wrong.
 toList :: forall a. (Columnable a) => Column -> [a]
@@ -85,329 +137,301 @@ toList xs = case toVector @a xs of
     Left err -> throw err
     Right val -> VB.toList val
 
--- | Type-safe conversion of a column to a vector of element type @a@.
+-- | Type-safe conversion of a column to a vector of element type @a@. Allows
 toVector ::
     forall a v.
     (VG.Vector v a, Columnable a) => Column -> Either DataFrameException (v a)
-toVector col = case col of
-    PackedText _ _ -> toVector (materializePacked col)
-    MergedColumn _ _ -> toVector (materializeMerged col)
-    BoxedColumn bm (inner :: VB.Vector c) ->
-        -- Check if user wants Maybe c (nullable) or c directly
-        case testEquality (typeRep @a) (typeRep @c) of
-            Just Refl
-                | hasNulls (VB.length inner) bm -> Left (nullsMismatch @c)
-                | otherwise -> Right $ VG.convert inner
-            Nothing ->
-                -- Try: a = Maybe c
-                case testEquality (typeRep @a) (typeRep @(Maybe c)) of
-                    Just Refl ->
-                        -- Use VB.generate to avoid fusion forcing null slots
-                        let !n = VB.length inner
-                            maybeVec = case bm of
-                                Nothing -> VB.generate n (Just . VB.unsafeIndex inner)
-                                Just bitmap -> VB.generate n $ \i ->
-                                    if bitmapTestBit bitmap i then Just (VB.unsafeIndex inner i) else Nothing
-                         in Right $ VG.convert maybeVec
-                    Nothing ->
-                        Left $
-                            TypeMismatchException
-                                ( MkTypeErrorContext
-                                    { userType = Right (typeRep @a)
-                                    , expectedType = Right (typeRep @c)
-                                    , callingFunctionName = Just "toVector"
-                                    , errorColumnName = Nothing
-                                    }
-                                )
-    UnboxedColumn bm (inner :: VU.Vector c) ->
-        case testEquality (typeRep @a) (typeRep @c) of
-            Just Refl
-                | hasNulls (VU.length inner) bm -> Left (nullsMismatch @c)
-                | otherwise -> Right $ VG.convert inner
-            Nothing ->
-                case testEquality (typeRep @a) (typeRep @(Maybe c)) of
-                    Just Refl ->
-                        let maybeVec = case bm of
-                                Nothing -> VB.generate (VU.length inner) (Just . VU.unsafeIndex inner)
-                                Just bitmap -> VB.generate (VU.length inner) $ \i ->
-                                    if bitmapTestBit bitmap i then Just (VU.unsafeIndex inner i) else Nothing
-                         in Right $ VG.convert maybeVec
-                    Nothing ->
-                        Left $
-                            TypeMismatchException
-                                ( MkTypeErrorContext
-                                    { userType = Right (typeRep @a)
-                                    , expectedType = Right (typeRep @c)
-                                    , callingFunctionName = Just "toVector"
-                                    , errorColumnName = Nothing
-                                    }
-                                )
+toVector col@(Column (lt :: LogicalType b) pa) =
+    case testEquality (typeRep @a) (logicalTypeRep lt) of
+        Just Refl -> Right (VG.convert (toVectorLogical lt pa))
+        Nothing -> case lt of
+            -- Narrowing Maybe c -> c when AllValid
+            LNullable (inner :: LogicalType c) ->
+                case testEquality (typeRep @a) (logicalTypeRep inner) of
+                    Just Refl -> case arrayValidity pa of
+                        AllValid -> Right (VG.convert (toVectorLogical inner (unwrapInner inner pa)))
+                        _ -> Left ExpectedNonNullableException
+                    Nothing -> typeErr
+            -- Widening b -> Maybe b
+            _ -> case testEquality (typeRep @a) (typeRep @(Maybe b)) of
+                Just Refl ->
+                    Right (VG.convert (VB.map Just (toVectorLogical lt pa)))
+                Nothing -> typeErr
+  where
+    unwrapInner inner p = case arrayStorage p of
+        StructStorage cs | consumesValidity inner && VB.length cs == 1 -> cs VB.! 0
+        _ -> p{arrayValidity = AllValid}
+    typeErr =
+        Left $
+            TypeMismatchException
+                MkTypeErrorContext
+                    { userType = Right (typeRep @a)
+                    , expectedType = Left (columnTypeString col) :: Either String (TypeRep ())
+                    , callingFunctionName = Just "toVector"
+                    , errorColumnName = Nothing
+                    }
 {-# INLINEABLE toVector #-}
 
-hasNulls :: Int -> Maybe Bitmap -> Bool
-hasNulls n = maybe False (bitmapHasNulls n)
-
--- | The column has nulls, so it must be read as @Maybe c@.
-nullsMismatch :: forall c. (Columnable c) => DataFrameException
-nullsMismatch =
-    TypeMismatchException
-        ( MkTypeErrorContext
-            { userType = Right (typeRep @c)
-            , expectedType = Right (typeRep @(Maybe c))
-            , callingFunctionName = Just "toVector"
-            , errorColumnName = Nothing
-            }
-        )
-
--- Some common types we will use for numerical computing.
-
--- | Convert a column to an unboxed 'Double' vector, coercing numeric types.
+-- | Convert a non-null numeric column to an unboxed 'Double' vector.
 toDoubleVector :: Column -> Either DataFrameException (VU.Vector Double)
-toDoubleVector column =
-    case column of
-        PackedText _ _ -> toDoubleVector (materializePacked column)
-        MergedColumn _ _ -> toDoubleVector (materializeMerged column)
-        UnboxedColumn (Just _) _ -> Left ExpectedNonNullableException
-        UnboxedColumn Nothing (f :: VU.Vector a) -> case testEquality (typeRep @a) (typeRep @Double) of
-            Just Refl -> Right f
-            Nothing -> case sFloating @a of
-                STrue -> Right (VU.map realToFrac f)
-                SFalse -> case sIntegral @a of
-                    STrue -> Right (VU.map fromIntegral f)
-                    SFalse ->
-                        Left $
-                            TypeMismatchException
-                                ( MkTypeErrorContext
-                                    { userType = Right (typeRep @Double)
-                                    , expectedType = Right (typeRep @a)
-                                    , callingFunctionName = Just "toDoubleVector"
-                                    , errorColumnName = Nothing
-                                    }
-                                )
-        BoxedColumn (Just _) (f :: VB.Vector a) -> case testEquality (typeRep @a) (typeRep @Integer) of
-            Just Refl -> Left ExpectedNonNullableException
-            Nothing ->
-                Left $
-                    TypeMismatchException
-                        ( MkTypeErrorContext
-                            { userType = Right (typeRep @Double)
-                            , expectedType = Left (columnTypeString column) :: Either String (TypeRep ())
-                            , callingFunctionName = Just "toDoubleVector"
-                            , errorColumnName = Nothing
-                            }
-                        )
-        BoxedColumn Nothing (f :: VB.Vector a) -> case testEquality (typeRep @a) (typeRep @Integer) of
-            Just Refl -> Right (VB.convert $ VB.map fromIntegral f)
-            Nothing ->
-                Left $
-                    TypeMismatchException
-                        ( MkTypeErrorContext
-                            { userType = Right (typeRep @Double)
-                            , expectedType = Left (columnTypeString column) :: Either String (TypeRep ())
-                            , callingFunctionName = Just "toDoubleVector"
-                            , errorColumnName = Nothing
-                            }
-                        )
+toDoubleVector col@(Column lt pa) = case lt of
+    LNullable inner
+        | arrayValidity pa /= AllValid -> Left ExpectedNonNullableException
+        | otherwise -> toDoubleVector (Column inner pa{arrayValidity = AllValid})
+    LPrimitive PDouble ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimF64 v) -> Right v
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PFloat ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimF32 v) -> Right (VU.map realToFrac v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PInt -> primIntToDbl pa
+    LPrimitive PInt64 -> primIntToDbl pa
+    LPrimitive PInt32 ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimI32 v) -> Right (VU.map fromIntegral v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PInt16 ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimI16 v) -> Right (VU.map fromIntegral v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PInt8 ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimI8 v) -> Right (VU.map fromIntegral v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PWord -> primWordToDbl pa
+    LPrimitive PWord64 -> primWordToDbl pa
+    LPrimitive PWord32 ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimU32 v) -> Right (VU.map fromIntegral v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PWord16 ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimU16 v) -> Right (VU.map fromIntegral v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PWord8 ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimU8 v) -> Right (VU.map fromIntegral v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LBoxed ->
+        case testEquality (logicalTypeRep lt) (typeRep @Integer) of
+            Just Refl -> Right (VB.convert (VB.map fromIntegral (toVectorLogical lt pa)))
+            Nothing -> mismatch
+    _ -> mismatch
+  where
+    primIntToDbl p = case arrayStorage (materializeWrappers p) of
+        PrimitiveStorage (PrimI64 v) -> Right (VU.map fromIntegral v)
+        EmptyStorage -> Right VU.empty
+        _ -> mismatch
+    primWordToDbl p = case arrayStorage (materializeWrappers p) of
+        PrimitiveStorage (PrimU64 v) -> Right (VU.map fromIntegral v)
+        EmptyStorage -> Right VU.empty
+        _ -> mismatch
+    mismatch =
+        Left $
+            TypeMismatchException
+                MkTypeErrorContext
+                    { userType = Right (typeRep @Double)
+                    , expectedType = Left (columnTypeString col) :: Either String (TypeRep ())
+                    , callingFunctionName = Just "toDoubleVector"
+                    , errorColumnName = Nothing
+                    }
 
--- | Convert a column to an unboxed 'Float' vector, coercing numeric types.
+-- | Convert a numeric column to an unboxed 'Float' vector (nulls become NaN).
 toFloatVector :: Column -> Either DataFrameException (VU.Vector Float)
-toFloatVector column =
-    case column of
-        PackedText _ _ -> toFloatVector (materializePacked column)
-        MergedColumn _ _ -> toFloatVector (materializeMerged column)
-        UnboxedColumn bm (f :: VU.Vector a) -> case testEquality (typeRep @a) (typeRep @Float) of
-            Just Refl -> case bm of
-                Nothing -> Right f
-                Just bitmap -> Right $ VU.imap (\i x -> if bitmapTestBit bitmap i then x else read "NaN") f
-            Nothing -> case sFloating @a of
-                STrue ->
-                    Right
-                        ( VU.imap
-                            ( \i x -> case bm of
-                                Just bitmap | not (bitmapTestBit bitmap i) -> read "NaN"
-                                _ -> realToFrac x
-                            )
-                            f
-                        )
-                SFalse -> case sIntegral @a of
-                    STrue ->
-                        Right
-                            ( VU.imap
-                                ( \i x -> case bm of
-                                    Just bitmap | not (bitmapTestBit bitmap i) -> read "NaN"
-                                    _ -> fromIntegral x
-                                )
-                                f
-                            )
-                    SFalse ->
-                        Left $
-                            TypeMismatchException
-                                ( MkTypeErrorContext
-                                    { userType = Right (typeRep @Float)
-                                    , expectedType = Right (typeRep @a)
-                                    , callingFunctionName = Just "toFloatVector"
-                                    , errorColumnName = Nothing
-                                    }
-                                )
-        BoxedColumn bm (f :: VB.Vector a) -> case testEquality (typeRep @a) (typeRep @Integer) of
-            Just Refl ->
-                Right
-                    ( VB.convert $
-                        VB.imap
-                            ( \i x -> case bm of
-                                Just bitmap | not (bitmapTestBit bitmap i) -> read "NaN"
-                                _ -> fromIntegral x
-                            )
-                            f
-                    )
-            Nothing ->
-                Left $
-                    TypeMismatchException
-                        ( MkTypeErrorContext
-                            { userType = Right (typeRep @Float)
-                            , expectedType = Left (columnTypeString column) :: Either String (TypeRep ())
-                            , callingFunctionName = Just "toFloatVector"
-                            , errorColumnName = Nothing
-                            }
-                        )
+toFloatVector col@(Column lt pa) = case lt of
+    LNullable inner -> do
+        raw <- toFloatVector (Column inner pa{arrayValidity = AllValid})
+        let !vm = arrayValidity pa
+        pure $ case vm of
+            AllValid -> raw
+            AllNull -> VU.replicate (arrayLength pa) (0 / 0)
+            SomeValid _ _ ->
+                VU.imap (\i x -> if validityIsValidAt vm i then x else 0 / 0) raw
+    LPrimitive PFloat ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimF32 v) -> Right v
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    _ -> VU.map realToFrac <$> toDoubleVector col
+  where
+    mismatch :: Either DataFrameException (VU.Vector Float)
+    mismatch =
+        Left $
+            TypeMismatchException
+                MkTypeErrorContext
+                    { userType = Right (typeRep @Float)
+                    , expectedType = Left (columnTypeString col) :: Either String (TypeRep ())
+                    , callingFunctionName = Just "toFloatVector"
+                    , errorColumnName = Nothing
+                    }
 
--- | Convert a column to an unboxed 'Int' vector, coercing numeric types.
+-- | Convert a numeric column to an unboxed 'Int' vector.
 toIntVector :: Column -> Either DataFrameException (VU.Vector Int)
-toIntVector column =
-    case column of
-        PackedText _ _ -> toIntVector (materializePacked column)
-        MergedColumn _ _ -> toIntVector (materializeMerged column)
-        UnboxedColumn _ (f :: VU.Vector a) -> case testEquality (typeRep @a) (typeRep @Int) of
-            Just Refl -> Right f
-            Nothing -> case sFloating @a of
-                STrue -> Right (VU.map (round . (realToFrac :: a -> Double)) f)
-                SFalse -> case widenToInt f of
-                    Just v -> Right v
-                    Nothing ->
-                        Left $
-                            TypeMismatchException
-                                ( MkTypeErrorContext
-                                    { userType = Right (typeRep @Int)
-                                    , expectedType = Right (typeRep @a)
-                                    , callingFunctionName = Just "toIntVector"
-                                    , errorColumnName = Nothing
-                                    }
-                                )
-        BoxedColumn _ (f :: VB.Vector a) -> case testEquality (typeRep @a) (typeRep @Integer) of
-            Just Refl -> Right (VB.convert $ VB.map fromIntegral f)
-            Nothing ->
-                Left $
-                    TypeMismatchException
-                        ( MkTypeErrorContext
-                            { userType = Right (typeRep @Int)
-                            , expectedType = Left (columnTypeString column) :: Either String (TypeRep ())
-                            , callingFunctionName = Just "toIntVector"
-                            , errorColumnName = Nothing
-                            }
-                        )
+toIntVector col@(Column lt pa) = case lt of
+    LNullable inner -> case arrayValidity pa of
+        AllValid ->
+            let p' = case arrayStorage pa of
+                    StructStorage cs | consumesValidity inner && VB.length cs == 1 -> cs VB.! 0
+                    _ -> pa{arrayValidity = AllValid}
+             in toIntVector (Column inner p')
+        _ -> Left ExpectedNonNullableException
+    LPrimitive PInt -> primI64Out pa
+    LPrimitive PInt64 -> primI64Out pa
+    LPrimitive PInt32 ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimI32 v) -> Right (VU.map fromIntegral v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PInt16 ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimI16 v) -> Right (VU.map fromIntegral v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PInt8 ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimI8 v) -> Right (VU.map fromIntegral v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PWord -> primU64Out pa
+    LPrimitive PWord64 -> primU64Out pa
+    LPrimitive PWord32 ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimU32 v) -> Right (VU.map fromIntegral v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PWord16 ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimU16 v) -> Right (VU.map fromIntegral v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PWord8 ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimU8 v) -> Right (VU.map fromIntegral v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PDouble ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimF64 v) -> Right (VU.map round v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LPrimitive PFloat ->
+        case arrayStorage (materializeWrappers pa) of
+            PrimitiveStorage (PrimF32 v) -> Right (VU.map (round . (realToFrac :: Float -> Double)) v)
+            EmptyStorage -> Right VU.empty
+            _ -> mismatch
+    LBoxed ->
+        case testEquality (logicalTypeRep lt) (typeRep @Integer) of
+            Just Refl -> Right (VB.convert (VB.map fromIntegral (toVectorLogical lt pa)))
+            Nothing -> mismatch
+    _ -> mismatch
+  where
+    primI64Out p = case arrayStorage (materializeWrappers p) of
+        PrimitiveStorage (PrimI64 v) -> Right (primI64ToIntVec v)
+        EmptyStorage -> Right VU.empty
+        _ -> mismatch
+    primU64Out p = case arrayStorage (materializeWrappers p) of
+        PrimitiveStorage (PrimU64 v) -> Right (VU.map fromIntegral v)
+        EmptyStorage -> Right VU.empty
+        _ -> mismatch
+    mismatch =
+        Left $
+            TypeMismatchException
+                MkTypeErrorContext
+                    { userType = Right (typeRep @Int)
+                    , expectedType = Left (columnTypeString col) :: Either String (TypeRep ())
+                    , callingFunctionName = Just "toIntVector"
+                    , errorColumnName = Nothing
+                    }
 
--- | Widen an integral vector to 'Int', or 'Nothing' if not integral.
-widenToInt ::
-    forall a. (Columnable a, VU.Unbox a) => VU.Vector a -> Maybe (VU.Vector Int)
-widenToInt v
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int) = Just v
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int64) =
-        Just (VU.map fromIntegral v)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int32) =
-        Just (VU.map fromIntegral v)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int16) =
-        Just (VU.map fromIntegral v)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Int8) =
-        Just (VU.map fromIntegral v)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Word) =
-        Just (VU.map fromIntegral v)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Word64) =
-        Just (VU.map fromIntegral v)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Word32) =
-        Just (VU.map fromIntegral v)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Word16) =
-        Just (VU.map fromIntegral v)
-    | Just Refl <- testEquality (typeRep @a) (typeRep @Word8) =
-        Just (VU.map fromIntegral v)
-    | otherwise = case sIntegral @a of
-        STrue -> Just (VU.map fromIntegral v)
-        SFalse -> Nothing
-
+-- | Extract a typed unboxed vector directly from a matching primitive column.
 toUnboxedVector ::
     forall a.
     (Columnable a, VU.Unbox a) => Column -> Either DataFrameException (VU.Vector a)
-toUnboxedVector column =
-    case column of
-        UnboxedColumn _ (f :: VU.Vector b) -> case testEquality (typeRep @a) (typeRep @b) of
-            Just Refl -> Right f
-            Nothing ->
-                Left $
-                    TypeMismatchException
-                        ( MkTypeErrorContext
-                            { userType = Right (typeRep @a)
-                            , expectedType = Right (typeRep @b)
-                            , callingFunctionName = Just "toUnboxedVector"
-                            , errorColumnName = Nothing
-                            }
-                        )
-        _ ->
-            Left $
-                TypeMismatchException
-                    ( MkTypeErrorContext
-                        { userType = Right (typeRep @a)
-                        , expectedType = Left (columnTypeString column) :: Either String (TypeRep ())
-                        , callingFunctionName = Just "toUnboxedVector"
-                        , errorColumnName = Nothing
-                        }
-                    )
+toUnboxedVector col@(Column lt pa) = case lt of
+    LPrimitive tag ->
+        case testEquality (typeRep @a) (logicalTypeRep lt) of
+            Just Refl ->
+                let p = materializeWrappers pa
+                 in case (tag, arrayStorage p) of
+                        (_, EmptyStorage) -> Right VU.empty
+                        (PInt, PrimitiveStorage (PrimI64 v)) -> Right (primI64ToIntVec v)
+                        (PInt8, PrimitiveStorage (PrimI8 v)) -> Right v
+                        (PInt16, PrimitiveStorage (PrimI16 v)) -> Right v
+                        (PInt32, PrimitiveStorage (PrimI32 v)) -> Right v
+                        (PInt64, PrimitiveStorage (PrimI64 v)) -> Right v
+                        (PWord, PrimitiveStorage (PrimU64 v)) -> Right (primU64ToWordVec v)
+                        (PWord8, PrimitiveStorage (PrimU8 v)) -> Right v
+                        (PWord16, PrimitiveStorage (PrimU16 v)) -> Right v
+                        (PWord32, PrimitiveStorage (PrimU32 v)) -> Right v
+                        (PWord64, PrimitiveStorage (PrimU64 v)) -> Right v
+                        (PFloat, PrimitiveStorage (PrimF32 v)) -> Right v
+                        (PDouble, PrimitiveStorage (PrimF64 v)) -> Right v
+                        (PBool, PrimitiveStorage (PrimBit bs)) -> Right (unpackBitSliceToBools bs)
+                        _ -> mismatch
+            Nothing -> mismatch
+    LNullable (LPrimitive tag) ->
+        case testEquality (typeRep @a) (logicalTypeRep (LPrimitive tag)) of
+            Just Refl -> case arrayValidity pa of
+                AllValid -> toUnboxedVector @a (Column (LPrimitive tag) pa{arrayValidity = AllValid})
+                _ -> Left ExpectedNonNullableException
+            Nothing -> mismatch
+    _ -> toVector @a @VU.Vector col
+  where
+    mismatch :: Either DataFrameException (VU.Vector a)
+    mismatch =
+        Left $
+            TypeMismatchException
+                MkTypeErrorContext
+                    { userType = Right (typeRep @a)
+                    , expectedType = Left (columnTypeString col) :: Either String (TypeRep ())
+                    , callingFunctionName = Just "toUnboxedVector"
+                    , errorColumnName = Nothing
+                    }
 {-# INLINE toUnboxedVector #-}
 
--- Freezes the data vector; builds the bitmap only if the column had nulls.
-{-# INLINE finalizeParseResult #-}
-finalizeParseResult ::
-    (VU.Unbox a) =>
-    VUM.STVector s a ->
-    VUM.STVector s Word8 ->
-    Bool ->
-    ST s (Maybe (Maybe Bitmap, VU.Vector a))
-finalizeParseResult values vmask anyNull
-    | anyNull = do
-        vs <- VU.unsafeFreeze values
-        vm <- VU.unsafeFreeze vmask
-        return (Just (Just (buildBitmapFromValid vm), vs))
-    | otherwise = do
-        vs <- VU.unsafeFreeze values
-        return (Just (Nothing, vs))
+-- | Build a column from an unboxed vector and a 'ValidityMask'. When the mask
+fromUnboxedWithValidity ::
+    forall a.
+    (Columnable a, VU.Unbox a) =>
+    ValidityMask -> VU.Vector a -> Column
+fromUnboxedWithValidity AllValid vec = fromUnboxedVector vec
+fromUnboxedWithValidity vm vec = case fromUnboxedVector vec of
+    Column lt pa ->
+        Column (LNullable lt) (mkPhysicalArray (VU.length vec) vm (arrayStorage pa))
+{-# INLINE fromUnboxedWithValidity #-}
 
--- | Convert any Column to a vector of Text labels (one per row).
+-- | Convert any 'Column' to a vector of display 'T.Text' labels (one per row).
 columnToTextVec :: Column -> VB.Vector T.Text
-columnToTextVec c@(MergedColumn _ _) = columnToTextVec (materializeMerged c)
-columnToTextVec (BoxedColumn bm (col' :: VB.Vector a)) =
-    case bm of
-        Nothing -> case testEquality (typeRep @a) (typeRep @T.Text) of
-            Just Refl -> col'
-            Nothing -> VB.map (T.pack . show) col'
-        Just bitmap -> case testEquality (typeRep @a) (typeRep @T.Text) of
-            Just Refl ->
-                VB.imap
-                    (\i x -> if bitmapTestBit bitmap i then x else "null")
-                    col'
-            Nothing ->
-                VB.imap
-                    (\i x -> if bitmapTestBit bitmap i then T.pack (show x) else "null")
-                    col'
-columnToTextVec (UnboxedColumn bm col') =
-    case bm of
-        Nothing -> VB.map (T.pack . show) (VB.convert col')
-        Just bitmap ->
-            VB.generate (VU.length col') $ \i ->
-                if bitmapTestBit bitmap i then T.pack (show (col' VU.! i)) else "null"
-columnToTextVec (PackedText bm p) =
-    VB.generate (packedLength p) $ \i -> case bm of
-        Just bitmap | not (bitmapTestBit bitmap i) -> "null"
-        _ -> packedIndexText p i
+columnToTextVec (Column lt pa) =
+    let !n = arrayLength pa
+        !vm = arrayValidity pa
+     in case lt of
+            LText -> toVectorLogical LText pa
+            LNullable LText ->
+                VB.generate n $ \i ->
+                    if validityIsValidAt vm i
+                        then fromMaybe "null" (indexLogical (LNullable LText) pa i)
+                        else "null"
+            LNullable _ ->
+                VB.generate n $ \i ->
+                    if validityIsValidAt vm i
+                        then case indexLogical lt pa i of
+                            Just x -> T.pack (show x)
+                            Nothing -> "null"
+                        else "null"
+            _ -> VB.generate n (T.pack . show . indexLogical lt pa)
 
--- An internal helper for type errors
+-- | Internal helper for type mismatch errors.
 throwTypeMismatch ::
     forall (a :: Type) (b :: Type).
     (Typeable a, Typeable b) => Either DataFrameException Column

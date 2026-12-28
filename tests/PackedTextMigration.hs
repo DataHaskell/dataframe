@@ -14,7 +14,6 @@ import Data.Word (Word8)
 import DataFrame ((=:))
 import qualified DataFrame as D
 import qualified DataFrame.Internal.Column as DI
-import DataFrame.Internal.Data.PackedText (mkPackedContiguous)
 
 import DataFrame.DecisionTree (defaultTreeConfig)
 import DataFrame.DecisionTree.Model ()
@@ -29,9 +28,10 @@ packedFromTexts ts =
     let bytess = map (B.unpack . encodeUtf8) ts
         flat = concat bytess
         offs = scanl (+) 0 (map length bytess)
-     in DI.PackedText
-            Nothing
-            (mkPackedContiguous (arrayFromBytes flat) (VU.fromList offs))
+     in DI.mkTextColumn
+            (length ts)
+            DI.AllValid
+            (DI.mkPackedBytes (arrayFromBytes flat) (VU.fromList offs))
 
 arrayFromBytes :: [Word8] -> A.Array
 arrayFromBytes ws = A.run $ do

@@ -2,18 +2,24 @@
 {-# LANGUAGE ExplicitNamespaces #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
-{-# LANGUAGE InstanceSigs #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
-module DataFrame.Internal.Row where
+module DataFrame.Internal.Row (
+    module DataFrame.Internal.Row.Any,
+    mkColumnFromRow,
+    toRowList,
+    toRowVector,
+    rowValue,
+    mkRowFromArgs,
+    mkRowRep,
+) where
 
 import qualified Data.List as L
 import qualified Data.Map as M
 import qualified Data.Text as T
 import qualified Data.Vector as V
-import qualified Data.Vector.Unboxed as VU
 
 import Control.Exception (throw)
 import Data.Function (on)
@@ -23,64 +29,26 @@ import Data.Typeable (Typeable, type (:~:) (..))
 import DataFrame.Errors (DataFrameException (..), TypeErrorContext (..))
 import DataFrame.Internal.Column (
     Column (..),
-    Columnable,
+    LogicalType (..),
+    PhysicalArray (..),
     columnLength,
     fromList,
     fromVector,
-    materializeMerged,
-    sliceColumn,
+    indexLogical,
  )
-import DataFrame.Internal.Column.Bitmap (Bitmap, bitmapTestBit)
-import DataFrame.Internal.Data.PackedText (packedIndexText, packedLength)
 import DataFrame.Internal.DataFrame (
     DataFrame (columnIndices, dataframeDimensions),
     getColumn,
  )
 import DataFrame.Internal.Expression (Expr (..))
-import Type.Reflection (TypeRep, typeOf, typeRep)
-
-data Any where
-    Value :: (Columnable a) => a -> Any
-    -- Null is its own constructor to avoid unpacking a Value (Maybe a).
-    Null :: Any
-
-instance Eq Any where
-    (==) :: Any -> Any -> Bool
-    (Value a) == (Value b) = fromMaybe False $ do
-        Refl <- testEquality (typeOf a) (typeOf b)
-        return $ a == b
-    Null == Null = True
-    _ == _ = False
-
-instance Show Any where
-    show :: Any -> String
-    show (Value a) = T.unpack (showValue a)
-    show Null = "null"
-
-showValue :: forall a. (Columnable a) => a -> T.Text
-showValue v = case testEquality (typeRep @a) (typeRep @T.Text) of
-    Just Refl -> v
-    Nothing -> case testEquality (typeRep @a) (typeRep @String) of
-        Just Refl -> T.pack v
-        Nothing -> (T.pack . show) v
-
--- | Wraps a value into an @Any@ type to represent rows as heterogeneous lists.
-toAny :: forall a. (Columnable a) => a -> Any
-toAny = Value
-
--- | Unwraps a value from an \Any\ type. A 'Null' cell yields 'Nothing'.
-fromAny :: forall a. (Columnable a) => Any -> Maybe a
-fromAny Null = Nothing
-fromAny (Value (v :: b)) = do
-    Refl <- testEquality (typeRep @a) (typeRep @b)
-    pure v
-
--- | Wrap a column cell into an 'Any', honouring the column's null bitmap.
-cellAny :: (Columnable a) => Maybe Bitmap -> Int -> a -> Any
-cellAny Nothing _ x = Value x
-cellAny (Just bm) i x = if bitmapTestBit bm i then Value x else Null
-
-type Row = V.Vector Any
+import DataFrame.Internal.Row.Any (
+    Any (..),
+    Row,
+    fromAny,
+    showValue,
+    toAny,
+ )
+import Type.Reflection (TypeRep, typeRep)
 
 (!?) :: [a] -> Int -> Maybe a
 (!?) [] _ = Nothing
@@ -125,24 +93,24 @@ mkColumnFromRow name i rows =
                 <> name
             )
 
--- | Convert the whole dataframe to a list of rows, in natural order.
 toRowList :: DataFrame -> [[(T.Text, Any)]]
 toRowList df =
-    let
-        names = map fst (L.sortBy (compare `on` snd) $ M.toList (columnIndices df))
-     in
-        map
+    let names = map fst (L.sortBy (compare `on` snd) $ M.toList (columnIndices df))
+     in map
             (zip names . V.toList . mkRowRep df names)
             [0 .. (fst (dataframeDimensions df) - 1)]
 
--- | Convert the dataframe to a vector of rows with only the named columns.
 toRowVector :: [T.Text] -> DataFrame -> V.Vector Row
 toRowVector names df = V.generate (fst (dataframeDimensions df)) (mkRowRep df names)
 
--- | Given a row, get the value associated with a field.
 rowValue :: forall a. Expr a -> [(T.Text, Any)] -> Maybe a
 rowValue (Col name) row = lookup name row >>= fromAny @a
 rowValue _ _ = error "Can only get rowValue of column reference"
+
+colIndexAny :: Column -> Int -> Any
+colIndexAny (Column (LNullable inner) pa) i =
+    maybe Null Value (indexLogical (LNullable inner) pa i)
+colIndexAny (Column lt pa) i = Value (indexLogical lt pa i)
 
 mkRowFromArgs :: [T.Text] -> DataFrame -> Int -> Row
 mkRowFromArgs names df i = V.map get (V.fromList names)
@@ -154,15 +122,8 @@ mkRowFromArgs names df i = V.map get (V.fromList names)
                     [name]
                     "[INTERNAL] mkRowFromArgs"
                     (M.keys $ columnIndices df)
-        Just (BoxedColumn bm column) -> cellAny bm i (column V.! i)
-        Just (UnboxedColumn bm column) -> cellAny bm i (column VU.! i)
-        Just (PackedText bm p) -> cellAny bm i (packedIndexText p i)
-        Just c@(MergedColumn _ _) ->
-            case materializeMerged (sliceColumn i 1 c) of
-                BoxedColumn bm column -> cellAny bm 0 (column V.! 0)
-                _ -> error "mkRowFromArgs: materializeMerged is boxed"
+        Just col -> colIndexAny col i
 
--- Rows follow the caller's requested column order, not storage order.
 mkRowRep :: DataFrame -> [T.Text] -> Int -> Row
 mkRowRep df names i = V.generate (L.length names) (\index -> get (names' V.! index))
   where
@@ -175,20 +136,8 @@ mkRowRep df names i = V.generate (L.length names) (\index -> get (names' V.! ind
                 ++ "the other columns at index "
                 ++ show i
     get name = case getColumn name df of
-        Just (BoxedColumn bm c) -> case c V.!? i of
-            Just e -> cellAny bm i e
-            Nothing -> throwError name
-        Just (UnboxedColumn bm c) -> case c VU.!? i of
-            Just e -> cellAny bm i e
-            Nothing -> throwError name
-        Just (PackedText bm p)
-            | i < packedLength p -> cellAny bm i (packedIndexText p i)
-            | otherwise -> throwError name
-        Just c@(MergedColumn _ _)
-            | i < columnLength c ->
-                case materializeMerged (sliceColumn i 1 c) of
-                    BoxedColumn bm column -> cellAny bm 0 (column V.! 0)
-                    _ -> error "mkRowRep: materializeMerged is boxed"
+        Just col
+            | i < columnLength col -> colIndexAny col i
             | otherwise -> throwError name
         Nothing ->
             throw $ ColumnsNotFoundException [name] "mkRowRep" (M.keys $ columnIndices df)

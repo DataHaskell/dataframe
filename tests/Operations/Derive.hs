@@ -33,8 +33,7 @@ deriveWAI =
         ( assertEqual
             "derive works with column expression"
             ( Just $
-                DI.BoxedColumn
-                    Nothing
+                DI.fromVector
                     (V.fromList (zipWith (\n c -> show n ++ [c]) ([1 .. 26] :: [Int]) ['a' .. 'z']))
             )
             ( DI.getColumn "test4" $
