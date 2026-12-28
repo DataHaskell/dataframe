@@ -1,6 +1,6 @@
 # Revision history for dataframe-operations
 
-## 2.10.0.0
+## 2.9.0.0
 * Rewrite `DataFrame.Operations.Aggregation` around AST aggregate
   decomposition (`decomposeAggExprs`), unified `KeyEncoder`, and decoupled
   dense / word-hash / materialized engines.
@@ -13,9 +13,7 @@
 * Update all operations for the two-layer `Column` (`LogicalType` /
   `PhysicalArray`) representation and remove `derivingExpressions` /
   `showDerivedExpressions` / `retainRowWiseExprs`.
-* Update dependency bounds for `dataframe-core` 2.10.
-
-## 2.9.0.0
+* Update dependency bounds for `dataframe-core` 2.9.
 * Consolidate `dataframe-expr-serializer` into `dataframe-operations`,
   exposing `DataFrame.Expr.Serialize` and `DataFrame.IR.ExprJson`.
 * Support fused `PlanScatterToDouble` execution in

@@ -1,12 +1,10 @@
 # Revision history for dataframe-parquet
 
-## 1.8.0.0
-* Update Parquet decoding/encoding for the two-layer `Column` (`PhysicalArray`
-  / `ValidityMask`) representation in `dataframe-core` 2.10.
-* Update dependency bounds for `dataframe-core` 2.10 and
-  `dataframe-operations` 2.10.
-
 ## 1.7.0.0
+* Update Parquet decoding/encoding for the two-layer `Column` (`PhysicalArray`
+  / `ValidityMask`) representation in `dataframe-core` 2.9.
+* Update dependency bounds for `dataframe-core` 2.9 and
+  `dataframe-operations` 2.9.
 * Respect `rowRange` during parallel row-group decoding and clear redundant
   row-range slicing on exact group boundaries for faster lazy/sharded Parquet
   scans.

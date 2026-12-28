@@ -1,10 +1,8 @@
 # Revision history for dataframe-parquet-th
 
-## 1.6.0.0
-* Update dependency bounds for `dataframe-core` 2.10, `dataframe-parquet` 1.8,
-  and `dataframe-th` 2.5.
-
 ## 1.5.0.0
+* Update dependency bounds for `dataframe-core` 2.9, `dataframe-parquet` 1.7,
+  and `dataframe-th` 2.4.
 * Update dependency bounds for `dataframe-core` 2.9, `dataframe-parquet` 1.7,
   and `dataframe-th` 2.4.
 

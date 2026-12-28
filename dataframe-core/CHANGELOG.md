@@ -1,6 +1,6 @@
 # Revision history for dataframe-core
 
-## 2.10.0.0
+## 2.9.0.0
 * Two-layer column redesign: split `Column` into `LogicalType a` +
   `Columnable` (with cycle-safe `Generic` unboxing for enums/flat products and
   `LEncoded` codecs) over a closed `PhysicalArray` (`PrimitiveStorage`,
@@ -23,8 +23,6 @@
 * Remove legacy `MutableColumn`, `Column.Bitmap`, `Column.Types`,
   `Data.PackedText`, `CompressedKey`, and strict `derivingExpressions`
   provenance fields.
-
-## 2.9.0.0
 * Add `PlanScatterToDouble` to `DataFrame.Internal.Aggregation.Plan` for fused
   scatter reductions over `toDouble col` on unboxed numeric columns.
 * Quote and escape delimiters, quotes, and newlines in `toSeparated` CSV/TSV
