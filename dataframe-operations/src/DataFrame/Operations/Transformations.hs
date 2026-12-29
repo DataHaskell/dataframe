@@ -97,22 +97,14 @@ safeApply f columnName d = case getColumn columnName d of
 derive :: forall a. (Columnable a) => T.Text -> Expr a -> DataFrame -> DataFrame
 derive name expr df = case interpret @a df (normalize expr) of
     Left e -> throw e
-    Right (TColumn value) ->
-        (insertColumn name value df)
-            { derivingExpressions = M.insert name (SomeExpr expr) (derivingExpressions df)
-            }
+    Right (TColumn value) -> insertColumn name value df
 
 -- | O(k) Like 'derive' but also returns a reference to the new column.
 deriveWithExpr ::
     forall a. (Columnable a) => T.Text -> Expr a -> DataFrame -> (Expr a, DataFrame)
 deriveWithExpr name expr df = case interpret @a df (normalize expr) of
     Left e -> throw e
-    Right (TColumn value) ->
-        ( Col name
-        , (insertColumn name value df)
-            { derivingExpressions = M.insert name (SomeExpr expr) (derivingExpressions df)
-            }
-        )
+    Right (TColumn value) -> (Col name, insertColumn name value df)
 
 deriveMany :: [NamedExpr] -> DataFrame -> DataFrame
 deriveMany exprs df =

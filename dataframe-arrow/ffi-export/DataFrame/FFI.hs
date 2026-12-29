@@ -19,8 +19,6 @@ import qualified Data.Text.Encoding as TE
 import Data.Type.Equality (
     type (:~~:) (HRefl),
  )
-import qualified Data.Vector as V
-import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word16, Word32, Word64, Word8)
 import qualified DataFrame.JSON as JSON
 import Foreign (Ptr, castPtr, copyBytes, mallocBytes, poke, ptrToWordPtr)
@@ -48,8 +46,8 @@ import DataFrame.IR.ExprJson (encodeExprToBytes)
 import DataFrame.Internal.Column (
     Column (..),
     Columnable,
-    materializePacked,
-    mergedHead,
+    LogicalType (..),
+    logicalTypeRep,
  )
 import DataFrame.Internal.DataFrame (DataFrame, unsafeGetColumn)
 import DataFrame.Internal.Expression (Expr (Col))
@@ -246,10 +244,8 @@ inferTargetType :: T.Text -> DataFrame -> T.Text
 inferTargetType target df = dispatchType (columnTypeRep (unsafeGetColumn target df))
   where
     columnTypeRep :: Column -> SomeTypeRep
-    columnTypeRep (UnboxedColumn _ (_ :: VU.Vector a)) = SomeTypeRep (typeRep @a)
-    columnTypeRep (BoxedColumn _ (_ :: V.Vector a)) = SomeTypeRep (typeRep @a)
-    columnTypeRep c@(PackedText _ _) = columnTypeRep (materializePacked c)
-    columnTypeRep c@(MergedColumn _ _) = columnTypeRep (mergedHead c)
+    columnTypeRep (Column (LNullable inner) _) = SomeTypeRep (logicalTypeRep inner)
+    columnTypeRep (Column lt _) = SomeTypeRep (logicalTypeRep lt)
 
     dispatchType :: SomeTypeRep -> T.Text
     dispatchType (SomeTypeRep tr)

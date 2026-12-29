@@ -58,9 +58,9 @@ import qualified Data.Text.Lazy as TL
 import qualified Data.Text.Lazy.Encoding as TLE
 import qualified Data.Vector as V
 import Data.Word (Word16, Word32, Word64, Word8)
-import DataFrame.Internal.Row (Any, fromAny, toAny)
-import qualified DataFrame.Internal.Row as Row
-import Numeric (readFloat, showHex)
+import DataFrame.Internal.Row.Any (Any, buildJsonValue, fromAny, toAny)
+import qualified DataFrame.Internal.Row.Any as Row
+import Numeric (readFloat)
 
 -- * Core Types (backed by DataFrame.Internal.Row.Any)
 
@@ -333,73 +333,7 @@ encodeToLazyText :: (ToJSON a) => a -> TL.Text
 encodeToLazyText = TLE.decodeUtf8 . encode
 
 buildValue :: Value -> BB.Builder
-buildValue Null = BB.string7 "null"
-buildValue (Bool True) = BB.string7 "true"
-buildValue (Bool False) = BB.string7 "false"
-buildValue (fromAny @Integer -> Just n) = BB.integerDec n
-buildValue (fromAny @Double -> Just d)
-    | isNaN d || isInfinite d = BB.string7 "null"
-    | otherwise = BB.doubleDec d
-buildValue (String s) = buildString s
-buildValue (Array xs)
-    | V.null xs = BB.string7 "[]"
-    | otherwise =
-        BB.char7 '['
-            <> buildValue (V.unsafeHead xs)
-            <> V.foldr
-                (\v acc -> BB.char7 ',' <> buildValue v <> acc)
-                (BB.char7 ']')
-                (V.unsafeTail xs)
-buildValue (Object o) =
-    case M.toList o of
-        [] -> BB.string7 "{}"
-        ((k0, v0) : rest) ->
-            BB.char7 '{'
-                <> buildPair k0 v0
-                <> foldr (\(k, v) acc -> BB.char7 ',' <> buildPair k v <> acc) (BB.char7 '}') rest
-  where
-    buildPair k v = buildString k <> BB.char7 ':' <> buildValue v
--- Support typed primitives stored directly in Any
-buildValue (fromAny @Int -> Just n) = BB.intDec n
-buildValue (fromAny @Int8 -> Just n) = BB.int8Dec n
-buildValue (fromAny @Int16 -> Just n) = BB.int16Dec n
-buildValue (fromAny @Int32 -> Just n) = BB.int32Dec n
-buildValue (fromAny @Int64 -> Just n) = BB.int64Dec n
-buildValue (fromAny @Word -> Just n) = BB.wordDec n
-buildValue (fromAny @Word8 -> Just n) = BB.word8Dec n
-buildValue (fromAny @Word16 -> Just n) = BB.word16Dec n
-buildValue (fromAny @Word32 -> Just n) = BB.word32Dec n
-buildValue (fromAny @Word64 -> Just n) = BB.word64Dec n
-buildValue (fromAny @Float -> Just f)
-    | isNaN f || isInfinite f = BB.string7 "null"
-    | otherwise = BB.floatDec f
-buildValue (fromAny @String -> Just s) = buildString (T.pack s)
-buildValue v = buildString (T.pack (show v))
-
--- | Chunked string encoder: emits unescaped UTF-8 spans in bulk via T.break.
-buildString :: Text -> BB.Builder
-buildString s = BB.char7 '"' <> go s <> BB.char7 '"'
-  where
-    needsEscape c = c == '"' || c == '\\' || ord c < 0x20
-    go t =
-        let (plain, rest) = T.break needsEscape t
-            plainB = if T.null plain then mempty else TE.encodeUtf8Builder plain
-         in case T.uncons rest of
-                Nothing -> plainB
-                Just (c, rest') -> plainB <> escapeChar c <> go rest'
-
-escapeChar :: Char -> BB.Builder
-escapeChar '"' = BB.string7 "\\\""
-escapeChar '\\' = BB.string7 "\\\\"
-escapeChar '\b' = BB.string7 "\\b"
-escapeChar '\f' = BB.string7 "\\f"
-escapeChar '\n' = BB.string7 "\\n"
-escapeChar '\r' = BB.string7 "\\r"
-escapeChar '\t' = BB.string7 "\\t"
-escapeChar c =
-    let hex = showHex (ord c) ""
-        padded = replicate (4 - length hex) '0' ++ hex
-     in BB.string7 ("\\u" ++ padded)
+buildValue = buildJsonValue
 
 -- * Decoding (RFC 8259)
 

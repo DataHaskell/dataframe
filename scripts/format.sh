@@ -33,6 +33,7 @@ fi
 
 files=()
 while IFS= read -r f; do
+    [[ -f "$f" ]] || continue
     skip=false
     for ign in "${IGNORE[@]}"; do
         [[ "$f" == "$ign" ]] && { skip=true; break; }

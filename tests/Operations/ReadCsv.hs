@@ -9,7 +9,14 @@ import qualified Data.Text as T
 import qualified DataFrame as D
 import qualified DataFrame.Lazy.IO.CSV as Lazy
 
-import DataFrame.Internal.Column (Column (..), columnTypeString)
+import DataFrame.Internal.Column (
+    Column (..),
+    LogicalType (..),
+    PhysicalArray (..),
+    PrimitiveTag (..),
+    ValidityMask (..),
+    columnTypeString,
+ )
 import DataFrame.Internal.DataFrame (
     DataFrame (..),
     dataframeDimensions,
@@ -39,13 +46,12 @@ specifyTypesNoInferenceFallback =
                     }
                 arbuthnotPath
         -- "year" must be Int
-        case getColumn "year" df of
-            Just col@(UnboxedColumn _ _) -> assertEqual "year should be Int" "Int" (columnTypeString col)
-            _ -> assertFailure "expected UnboxedColumn for 'year'"
-        -- "boys" unspecified + NoInference → stays Text (Boxed or PackedText)
+        () <- case getColumn "year" df of
+            Just col@(Column (LPrimitive PInt) _) -> assertEqual "year should be Int" "Int" (columnTypeString col)
+            _ -> assertFailure "expected Int column for 'year'"
+        -- "boys" unspecified + NoInference → stays Text
         case getColumn "boys" df of
-            Just col@(BoxedColumn _ _) -> assertEqual "boys should be Text" "Text" (columnTypeString col)
-            Just col@(PackedText _ _) -> assertEqual "boys should be Text" "Text" (columnTypeString col)
+            Just col@(Column LText _) -> assertEqual "boys should be Text" "Text" (columnTypeString col)
             _ -> assertFailure "expected Text column for 'boys' with NoInference fallback"
 
 -- SpecifyTypes with InferFromSample fallback: named column typed, rest inferred
@@ -62,14 +68,14 @@ specifyTypesInferFallback =
                     }
                 arbuthnotPath
         -- "year" must be Int (explicitly specified)
-        case getColumn "year" df of
-            Just col@(UnboxedColumn _ _) -> assertEqual "year should be Int" "Int" (columnTypeString col)
-            _ -> assertFailure "expected UnboxedColumn for 'year'"
+        () <- case getColumn "year" df of
+            Just col@(Column (LPrimitive PInt) _) -> assertEqual "year should be Int" "Int" (columnTypeString col)
+            _ -> assertFailure "expected Int column for 'year'"
         -- "boys" unspecified + InferFromSample → inferred as Int
         case getColumn "boys" df of
-            Just col@(UnboxedColumn _ _) -> assertEqual "boys should be Int" "Int" (columnTypeString col)
+            Just col@(Column (LPrimitive PInt) _) -> assertEqual "boys should be Int" "Int" (columnTypeString col)
             _ ->
-                assertFailure "expected UnboxedColumn for 'boys' with InferFromSample fallback"
+                assertFailure "expected Int column for 'boys' with InferFromSample fallback"
 
 -- SpecifyTypes: typeInferenceSampleSize delegates to fallback
 specifyTypesSampleSize :: Test
@@ -86,10 +92,10 @@ specifyTypesSampleSize =
                     }
                 arbuthnotPath
         case getColumn "girls" df of
-            Just col@(UnboxedColumn _ _) -> assertEqual "girls should be Int" "Int" (columnTypeString col)
+            Just col@(Column (LPrimitive PInt) _) -> assertEqual "girls should be Int" "Int" (columnTypeString col)
             _ ->
                 assertFailure
-                    "expected UnboxedColumn for 'girls' via fallback InferFromSample 10"
+                    "expected Int column for 'girls' via fallback InferFromSample 10"
 
 -- Row "1,2,3,EXTRA": the extra cell (stride 6) is never accessed.
 testExtraFields :: Test
@@ -127,7 +133,7 @@ eitherReadCsvInference = TestLabel "csv_eitherRead_inference" $ TestCase $ do
                 , Left ""
                 , Right 80
                 ]
-    case getColumn "score" df of
+    () <- case getColumn "score" df of
         Just col ->
             assertEqual
                 "EitherRead: 'score' = [Right 10..Right 50, Left \"abc\", Left \"\", Right 80]"
@@ -138,7 +144,7 @@ eitherReadCsvInference = TestLabel "csv_eitherRead_inference" $ TestCase $ do
     let expectedId :: Column
         expectedId =
             D.fromList @(Either T.Text Int) (map Right [1 .. 8])
-    case getColumn "id" df of
+    () <- case getColumn "id" df of
         Just col ->
             assertEqual
                 "EitherRead: 'id' is all Right (no failures)"
@@ -167,17 +173,14 @@ maybeReadCsv = TestLabel "csv_maybeRead" $ TestCase $ do
             "./tests/data/unstable_csv/either_read_mixed.csv"
     -- The invariant for MaybeRead is that the column is nullable.
     case getColumn "score" df of
-        Just (UnboxedColumn (Just _) _) -> pure () -- Int with bitmap
-        Just (BoxedColumn (Just _) _) -> pure () -- Text-backed with bitmap
-        Just (PackedText (Just _) _) -> pure () -- packed Text with bitmap
+        Just (Column (LNullable _) _) -> pure ()
         Just col ->
             assertFailure $
                 "MaybeRead should yield a nullable column, got "
                     <> columnTypeString col
-                    <> " with no bitmap"
         Nothing -> assertFailure "score column missing"
 
--- NoSafeRead: all-int columns stay un-bitmapped; mixed rows fall back to Text.
+-- NoSafeRead: all-int columns stay non-nullable; mixed rows fall back to Text.
 noSafeReadCsv :: Test
 noSafeReadCsv = TestLabel "csv_noSafeRead" $ TestCase $ do
     df <-
@@ -185,10 +188,10 @@ noSafeReadCsv = TestLabel "csv_noSafeRead" $ TestCase $ do
             D.defaultReadOptions{D.safeRead = D.NoSafeRead}
             "./tests/data/unstable_csv/either_read_mixed.csv"
     case getColumn "id" df of
-        Just (UnboxedColumn Nothing _) -> pure () -- strict Int, no bitmap
+        Just (Column (LPrimitive PInt) (PhysicalArray _ AllValid _)) -> pure ()
         Just col ->
             assertFailure $
-                "NoSafeRead 'id' should be bare UnboxedColumn, got "
+                "NoSafeRead 'id' should be non-nullable Int column, got "
                     <> columnTypeString col
         Nothing -> assertFailure "id column missing"
 
@@ -225,15 +228,15 @@ perColumnEagerOverrides = TestLabel "csv_perColumnOverrides_eager" $ TestCase $ 
                 , D.typeSpec = D.InferFromSample 5
                 }
             "./tests/data/unstable_csv/either_read_mixed.csv"
-    -- 'id': NoSafeRead → plain UnboxedColumn Int, no bitmap.
-    case getColumn "id" df of
-        Just (UnboxedColumn Nothing _) -> pure ()
+    -- 'id': NoSafeRead → plain non-nullable Int column.
+    () <- case getColumn "id" df of
+        Just (Column (LPrimitive PInt) (PhysicalArray _ AllValid _)) -> pure ()
         Just col ->
             assertFailure $
-                "override NoSafeRead for 'id' should give bare UnboxedColumn, got "
+                "override NoSafeRead for 'id' should give non-nullable Int column, got "
                     <> columnTypeString col
         Nothing -> assertFailure "id column missing"
-    -- 'score': EitherRead → BoxedColumn of Either Text Int.
+    -- 'score': EitherRead → Either Text Int column.
     let expectedScore :: Column
         expectedScore =
             D.fromList @(Either T.Text Int)
@@ -246,17 +249,16 @@ perColumnEagerOverrides = TestLabel "csv_perColumnOverrides_eager" $ TestCase $ 
                 , Left ""
                 , Right 80
                 ]
-    case getColumn "score" df of
+    () <- case getColumn "score" df of
         Just col ->
             assertEqual
                 "override EitherRead for 'score'"
                 expectedScore
                 col
         Nothing -> assertFailure "score column missing"
-    -- 'name': default MaybeRead gives a nullable column with a bitmap.
+    -- 'name': default MaybeRead gives a nullable Text column.
     case getColumn "name" df of
-        Just (BoxedColumn (Just _) _) -> pure ()
-        Just (PackedText (Just _) _) -> pure ()
+        Just (Column (LNullable LText) _) -> pure ()
         Just col ->
             assertFailure $
                 "default MaybeRead for 'name' should yield a nullable Text column, got "
@@ -277,20 +279,20 @@ perColumnLazyOverrides = TestLabel "csv_perColumnOverrides_lazy" $ TestCase $ do
                     ]
                 }
             "./tests/data/unstable_csv/either_read_mixed.csv"
-    -- Lazy reader infers 'id' as Int from the first row; NoSafeRead → bare.
-    case getColumn "id" df of
-        Just (UnboxedColumn Nothing _) -> pure ()
+    -- Lazy reader infers 'id' as Int from the first row; NoSafeRead →
+    () <- case getColumn "id" df of
+        Just (Column (LPrimitive PInt) (PhysicalArray _ AllValid _)) -> pure ()
         Just col ->
             assertFailure $
-                "lazy NoSafeRead override for 'id' → bare UnboxedColumn, got "
+                "lazy NoSafeRead override for 'id' → non-nullable Int column, got "
                     <> columnTypeString col
         Nothing -> assertFailure "id column missing (lazy)"
-    -- EitherRead on 'score': we only assert the column is Boxed-of-Either.
+    -- EitherRead on 'score': we only assert the column is Either.
     case getColumn "score" df of
-        Just (BoxedColumn Nothing _) -> pure ()
+        Just (Column (LEither _ _) _) -> pure ()
         Just col ->
             assertFailure $
-                "lazy EitherRead override for 'score' → BoxedColumn Nothing, got "
+                "lazy EitherRead override for 'score' → Either column, got "
                     <> columnTypeString col
         Nothing -> assertFailure "score column missing (lazy)"
 
@@ -305,28 +307,26 @@ overrideNoSafeReadDefaultWithMaybeRead =
                     , D.safeReadOverrides = [("score", D.MaybeRead)]
                     }
                 "./tests/data/unstable_csv/either_read_mixed.csv"
-        -- 'id': NoSafeRead default → bare Int.
-        case getColumn "id" df of
-            Just (UnboxedColumn Nothing _) -> pure ()
+        -- 'id': NoSafeRead default → non-nullable Int.
+        () <- case getColumn "id" df of
+            Just (Column (LPrimitive PInt) (PhysicalArray _ AllValid _)) -> pure ()
             Just col ->
                 assertFailure $
-                    "'id' should be bare UnboxedColumn under NoSafeRead, got "
+                    "'id' should be non-nullable Int column under NoSafeRead, got "
                         <> columnTypeString col
             Nothing -> assertFailure "id column missing"
-        -- 'score': MaybeRead override → nullable (bitmap present).
-        case getColumn "score" df of
-            Just (UnboxedColumn (Just _) _) -> pure () -- Int with bitmap
-            Just (BoxedColumn (Just _) _) -> pure ()
-            Just (PackedText (Just _) _) -> pure () -- packed Text with bitmap
+        -- 'score': MaybeRead override → nullable.
+        () <- case getColumn "score" df of
+            Just (Column (LNullable _) _) -> pure ()
             Just col ->
                 assertFailure $
                     "'score' MaybeRead override should yield nullable column, got "
                         <> columnTypeString col
             Nothing -> assertFailure "score column missing"
-        -- 'name': NoSafeRead default; a bitmap appears only if nulls exist.
+        -- 'name': NoSafeRead default; nullable only if nulls exist.
         case getColumn "name" df of
-            Just (BoxedColumn _ _) -> pure ()
-            Just (PackedText _ _) -> pure ()
+            Just (Column LText _) -> pure ()
+            Just (Column (LNullable LText) _) -> pure ()
             Just col ->
                 assertFailure $
                     "'name' under NoSafeRead should be a Text column, got "
@@ -378,12 +378,12 @@ overrideEitherReadDefaultWithNoSafeRead =
                     , D.typeSpec = D.InferFromSample 5
                     }
                 "./tests/data/unstable_csv/either_read_mixed.csv"
-        -- 'id': NoSafeRead override → bare Int (every row parses).
-        case getColumn "id" df of
-            Just (UnboxedColumn Nothing _) -> pure ()
+        -- 'id': NoSafeRead override → non-nullable Int (every row parses).
+        () <- case getColumn "id" df of
+            Just (Column (LPrimitive PInt) (PhysicalArray _ AllValid _)) -> pure ()
             Just col ->
                 assertFailure $
-                    "'id' NoSafeRead override should give bare UnboxedColumn, got "
+                    "'id' NoSafeRead override should give non-nullable Int column, got "
                         <> columnTypeString col
             Nothing -> assertFailure "id column missing"
         -- 'score': default EitherRead → Either Text Int
@@ -399,7 +399,7 @@ overrideEitherReadDefaultWithNoSafeRead =
                     , Left ""
                     , Right 80
                     ]
-        case getColumn "score" df of
+        () <- case getColumn "score" df of
             Just col ->
                 assertEqual
                     "'score' inherits EitherRead default"
@@ -431,10 +431,9 @@ overrideEitherReadDefaultWithMaybeRead =
                     , D.typeSpec = D.InferFromSample 5
                     }
                 "./tests/data/unstable_csv/either_read_mixed.csv"
-        -- 'name': MaybeRead override → nullable Text column with bitmap.
-        case getColumn "name" df of
-            Just (BoxedColumn (Just _) _) -> pure ()
-            Just (PackedText (Just _) _) -> pure ()
+        -- 'name': MaybeRead override → nullable Text column.
+        () <- case getColumn "name" df of
+            Just (Column (LNullable LText) _) -> pure ()
             Just col ->
                 assertFailure $
                     "'name' MaybeRead override should yield a nullable Text column, got "
@@ -490,20 +489,20 @@ perColumnLazyOverridesCellLevel =
                     , Lazy.safeReadOverrides = [("score", D.EitherRead)]
                     }
                 "./tests/data/unstable_csv/either_read_mixed.csv"
-        -- 'id': NoSafeRead → bare Int.
-        case getColumn "id" df of
-            Just (UnboxedColumn Nothing _) -> pure ()
+        -- 'id': NoSafeRead → non-nullable Int.
+        () <- case getColumn "id" df of
+            Just (Column (LPrimitive PInt) (PhysicalArray _ AllValid _)) -> pure ()
             Just col ->
                 assertFailure $
-                    "lazy 'id' NoSafeRead → bare UnboxedColumn, got "
+                    "lazy 'id' NoSafeRead → non-nullable Int column, got "
                         <> columnTypeString col
             Nothing -> assertFailure "id missing (lazy)"
-        -- 'score': EitherRead override gives BoxedColumn of Either values.
+        -- 'score': EitherRead override gives Either column.
         case getColumn "score" df of
-            Just (BoxedColumn Nothing _) -> pure ()
+            Just (Column (LEither _ _) _) -> pure ()
             Just col ->
                 assertFailure $
-                    "lazy 'score' EitherRead → BoxedColumn Nothing, got "
+                    "lazy 'score' EitherRead → Either column, got "
                         <> columnTypeString col
             Nothing -> assertFailure "score missing (lazy)"
 

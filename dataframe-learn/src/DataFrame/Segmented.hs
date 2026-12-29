@@ -25,7 +25,6 @@ import Control.Exception (throw)
 import Data.List ((\\))
 import qualified Data.List as L
 import qualified Data.Map.Strict as M
-import Data.Maybe (isJust)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Vector as V
@@ -37,12 +36,13 @@ import DataFrame.Featurize.Internal (featureNames, numericMatrix, targetDoubles)
 import DataFrame.Internal.Column (
     Column (..),
     Columnable,
-    columnBitmap,
     columnToTextVec,
+    columnValidity,
     hasElemType,
+    hasMissing,
+    isIntegralLogical,
+    validityIsValidAt,
  )
-import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
-import DataFrame.Internal.Column.Types (SBool (..), sIntegral)
 import DataFrame.Internal.DataFrame (DataFrame, unsafeGetColumn)
 import DataFrame.Internal.Expression (Expr (..))
 import DataFrame.LinearAlgebra (Matrix, gram, matVec, tMatVec)
@@ -212,7 +212,9 @@ resolveCatCols df mTarget textCols mcols maxCard = case mcols of
     Nothing -> [c | c <- textCols, distinctCount df c <= maxCard]
 
 isTextCol :: DataFrame -> T.Text -> Bool
-isTextCol df c = hasElemType @T.Text (unsafeGetColumn c df)
+isTextCol df c =
+    let col = unsafeGetColumn c df
+     in hasElemType @T.Text col || hasElemType @(Maybe T.Text) col
 
 distinctCount :: DataFrame -> T.Text -> Int
 distinctCount df c =
@@ -236,7 +238,7 @@ guardNumeric df textCols target =
         ]
     fmt (c, r) = "  " ++ T.unpack c ++ ": " ++ r
     reason col
-        | isJust (columnBitmap col) =
+        | hasMissing col =
             Just
                 "has missing values — drop them (filterJust / filterAllJust) or model missingness explicitly; imputing risks train/inference skew"
         | isIntegralCol col =
@@ -245,11 +247,7 @@ guardNumeric df textCols target =
             Just
                 "is not Double — convert to Double (numeric) or segment on it (categorical)"
         | otherwise = Nothing
-    isIntegralCol col = case col of
-        UnboxedColumn _ (_ :: VU.Vector b) -> case sIntegral @b of
-            STrue -> True
-            _ -> False
-        _ -> False
+    isIntegralCol (Column lt _) = isIntegralLogical lt
 
 -- | Group row indices by composite categorical key, dropping null keys.
 groupByKey :: DataFrame -> [T.Text] -> [([T.Text], VU.Vector Int)]
@@ -259,8 +257,8 @@ groupByKey df catCols =
     n = nRows df
     cols = map (`unsafeGetColumn` df) catCols
     textVecs = map columnToTextVec cols
-    bitmaps = map columnBitmap cols
-    validRow i = all (maybe True (`bitmapTestBit` i)) bitmaps
+    validities = map columnValidity cols
+    validRow i = all (`validityIsValidAt` i) validities
     keyOf i = [tv V.! i | tv <- textVecs]
     grouped =
         L.foldl'

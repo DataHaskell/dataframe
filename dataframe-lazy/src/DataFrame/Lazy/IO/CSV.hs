@@ -9,6 +9,7 @@
 module DataFrame.Lazy.IO.CSV where
 
 import qualified Data.ByteString as BS
+import qualified Data.IntMap.Strict as IM
 import qualified Data.Map as M
 import qualified Data.Proxy as P
 import qualified Data.Text as T
@@ -16,6 +17,7 @@ import qualified Data.Text.Encoding as TextEncoding
 import qualified Data.Text.IO as TIO
 import qualified Data.Vector as V
 import qualified Data.Vector.Mutable as VM
+import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 
 import Control.Monad (forM_, unless, when, zipWithM_)
@@ -24,13 +26,17 @@ import Data.IORef
 import Data.Maybe (fromMaybe, isJust)
 import Data.Type.Equality (TestEquality (testEquality))
 import Data.Word (Word8)
-import DataFrame.IO.Internal.MutableColumn (freezeColumn', writeColumn)
 import DataFrame.Internal.Column (
     Column (..),
-    MutableColumn (..),
+    LogicalType (..),
+    PhysicalArray (..),
     columnLength,
-    ensureOptional,
-    freezeColumnEither,
+    ensureNullable,
+    fromUnboxedVector,
+    fromUnboxedWithValidity,
+    fromVector,
+    mkPhysicalArray,
+    validityFromNulls,
  )
 import DataFrame.Internal.DataFrame (DataFrame (..))
 import DataFrame.Internal.Parsing
@@ -127,28 +133,33 @@ readSeparated c opts path = do
                 { columns = cols
                 , columnIndices = M.fromList (zip columnNames [0 ..])
                 , dataframeDimensions = (maybe 0 columnLength (cols V.!? 0), V.length cols)
-                , derivingExpressions = M.empty
                 }
             , (pos, unconsumed, r + 1)
             )
 {-# INLINE readSeparated #-}
 
-getInitialDataVectors :: Int -> VM.IOVector MutableColumn -> [T.Text] -> IO ()
+-- | Private typed mutable column buffer for streaming CSV batches.
+data CsvColBuf
+    = BufInt !(VUM.IOVector Int)
+    | BufDouble !(VUM.IOVector Double)
+    | BufText !(VM.IOVector T.Text)
+
+getInitialDataVectors :: Int -> VM.IOVector CsvColBuf -> [T.Text] -> IO ()
 getInitialDataVectors n mCol xs = do
     forM_ (zip [0 ..] xs) $ \(i, x) -> do
         col <- case inferValueType x of
-            "Int" ->
-                MUnboxedColumn
-                    <$> ( (VUM.unsafeNew n :: IO (VUM.IOVector Int)) >>= \c -> VUM.unsafeWrite c 0 (fromMaybe 0 $ readInt x) >> return c
-                        )
-            "Double" ->
-                MUnboxedColumn
-                    <$> ( (VUM.unsafeNew n :: IO (VUM.IOVector Double)) >>= \c -> VUM.unsafeWrite c 0 (fromMaybe 0 $ readDouble x) >> return c
-                        )
-            _ ->
-                MBoxedColumn
-                    <$> ( (VM.unsafeNew n :: IO (VM.IOVector T.Text)) >>= \c -> VM.unsafeWrite c 0 x >> return c
-                        )
+            "Int" -> do
+                c <- VUM.unsafeNew n
+                VUM.unsafeWrite c 0 (fromMaybe 0 $ readInt x)
+                pure (BufInt c)
+            "Double" -> do
+                c <- VUM.unsafeNew n
+                VUM.unsafeWrite c 0 (fromMaybe 0 $ readDouble x)
+                pure (BufDouble c)
+            _ -> do
+                c <- VM.unsafeNew n
+                VM.unsafeWrite c 0 x
+                pure (BufText c)
         VM.unsafeWrite mCol i col
 {-# INLINE getInitialDataVectors #-}
 
@@ -156,7 +167,7 @@ getInitialDataVectors n mCol xs = do
 fillColumns ::
     Int ->
     Char ->
-    VM.IOVector MutableColumn ->
+    VM.IOVector CsvColBuf ->
     VM.IOVector [(Int, T.Text)] ->
     T.Text ->
     Handle ->
@@ -177,9 +188,9 @@ fillColumns n c mutableCols nullIndices unused handle = do
     pure (l, r)
 {-# INLINE fillColumns #-}
 
--- | Writes a value into the right column, resizing the vector if needed.
+-- | Writes a value into the right column, recording parse/null failures.
 writeValue ::
-    VM.IOVector MutableColumn ->
+    VM.IOVector CsvColBuf ->
     VM.IOVector [(Int, T.Text)] ->
     Int ->
     Int ->
@@ -187,15 +198,28 @@ writeValue ::
     IO ()
 writeValue mutableCols nullIndices count colIndex value = do
     col <- VM.unsafeRead mutableCols colIndex
-    res <- writeColumn count value col
+    res <- writeTextBuf count value col
     let modify val = VM.unsafeModify nullIndices ((count, val) :) colIndex
     either modify (const (return ())) res
 {-# INLINE writeValue #-}
 
+writeTextBuf :: Int -> T.Text -> CsvColBuf -> IO (Either T.Text Bool)
+writeTextBuf i value (BufText col) =
+    if isNullish value
+        then VM.unsafeWrite col i "" >> return (Left $! value)
+        else VM.unsafeWrite col i value >> return (Right True)
+writeTextBuf i value (BufInt col) = case readInt value of
+    Just v -> VUM.unsafeWrite col i v >> return (Right True)
+    Nothing -> VUM.unsafeWrite col i 0 >> return (Left value)
+writeTextBuf i value (BufDouble col) = case readDouble value of
+    Just v -> VUM.unsafeWrite col i v >> return (Right True)
+    Nothing -> VUM.unsafeWrite col i 0 >> return (Left $! value)
+{-# INLINE writeTextBuf #-}
+
 -- | Freezes a mutable vector into an immutable one, trimmed to the row count.
 freezeColumn ::
     V.Vector T.Text ->
-    VM.IOVector MutableColumn ->
+    VM.IOVector CsvColBuf ->
     V.Vector [(Int, T.Text)] ->
     ReadOptions ->
     Int ->
@@ -209,12 +233,63 @@ freezeColumn colNames mutableCols nulls opts colIndex = do
                 (safeReadOverrides opts)
                 (colNames V.! colIndex)
     case mode of
-        EitherRead -> freezeColumnEither colNulls col
+        EitherRead -> freezeCsvBufEither colNulls col
         MaybeRead -> do
-            frozen <- freezeColumn' colNulls col
-            return $! ensureOptional frozen
-        NoSafeRead -> freezeColumn' colNulls col
+            frozen <- freezeCsvBuf colNulls col
+            return $! ensureNullable frozen
+        NoSafeRead -> freezeCsvBuf colNulls col
 {-# INLINE freezeColumn #-}
+
+freezeCsvBuf :: [(Int, T.Text)] -> CsvColBuf -> IO Column
+freezeCsvBuf nulls buf
+    | null nulls = case buf of
+        BufInt c -> fromUnboxedVector <$> VU.unsafeFreeze c
+        BufDouble c -> fromUnboxedVector <$> VU.unsafeFreeze c
+        BufText c -> fromVector <$> V.unsafeFreeze c
+    | all (isNullish . snd) nulls = case buf of
+        BufInt c -> do
+            v <- VU.unsafeFreeze c
+            pure
+                ( fromUnboxedWithValidity
+                    (validityFromNulls (VU.length v) (VU.fromList (map fst nulls)))
+                    v
+                )
+        BufDouble c -> do
+            v <- VU.unsafeFreeze c
+            pure
+                ( fromUnboxedWithValidity
+                    (validityFromNulls (VU.length v) (VU.fromList (map fst nulls)))
+                    v
+                )
+        BufText c -> do
+            v <- V.unsafeFreeze c
+            let !n = V.length v
+                !vm = validityFromNulls n (VU.fromList (map fst nulls))
+            pure $ case fromVector v of
+                Column lt pa -> Column (LNullable lt) (mkPhysicalArray n vm (arrayStorage pa))
+    | otherwise = freezeCsvBufEither nulls buf
+
+freezeCsvBufEither :: [(Int, T.Text)] -> CsvColBuf -> IO Column
+freezeCsvBufEither nulls buf =
+    let !nullMap = IM.fromList nulls
+     in case buf of
+            BufInt c -> do
+                v <- VU.unsafeFreeze c
+                pure $
+                    fromVector $
+                        V.generate (VU.length v) $ \i ->
+                            maybe (Right (VU.unsafeIndex v i)) Left (IM.lookup i nullMap)
+            BufDouble c -> do
+                v <- VU.unsafeFreeze c
+                pure $
+                    fromVector $
+                        V.generate (VU.length v) $ \i ->
+                            maybe (Right (VU.unsafeIndex v i)) Left (IM.lookup i nullMap)
+            BufText c -> do
+                v <- V.unsafeFreeze c
+                pure $
+                    fromVector $
+                        V.imap (\i x -> maybe (Right x) Left (IM.lookup i nullMap)) v
 
 -- | Open a file for streaming, returning the handle and the column spec.
 openCsvStream ::
@@ -294,7 +369,7 @@ readBatch sep colSpec batchSz leftover handle = do
             nullsVec <- V.unsafeFreeze nullsArr
             cols <- V.generateM numCols $ \ci -> do
                 col <- VM.unsafeRead mCols ci
-                freezeColumn' (nullsVec V.! ci) col
+                freezeCsvBuf (nullsVec V.! ci) col
             let colNames = [name | (_, name, _) <- colSpec]
             return $
                 Just
@@ -302,30 +377,22 @@ readBatch sep colSpec batchSz leftover handle = do
                         { columns = cols
                         , columnIndices = M.fromList (zip colNames [0 ..])
                         , dataframeDimensions = (completeRows, numCols)
-                        , derivingExpressions = M.empty
                         }
                     , newLeftover
                     )
 
--- | Write a 'ByteString' field directly into a mutable column.
+-- | Write a 'ByteString' field directly into a mutable column buffer.
 writeColumnBs ::
-    Int -> BS.ByteString -> MutableColumn -> IO (Either T.Text Bool)
-writeColumnBs i bs (MBoxedColumn (col :: VM.IOVector a)) =
-    case testEquality (typeRep @a) (typeRep @T.Text) of
-        Just Refl ->
-            let val = TextEncoding.decodeUtf8Lenient bs
-             in VM.unsafeWrite col i val >> return (Right True)
-        Nothing -> return (Left (TextEncoding.decodeUtf8Lenient bs))
-writeColumnBs i bs (MUnboxedColumn (col :: VUM.IOVector a)) =
-    case testEquality (typeRep @a) (typeRep @Double) of
-        Just Refl -> case readByteStringDouble bs of
-            Just v -> VUM.unsafeWrite col i v >> return (Right True)
-            Nothing -> VUM.unsafeWrite col i 0 >> return (Left (TextEncoding.decodeUtf8Lenient bs))
-        Nothing -> case testEquality (typeRep @a) (typeRep @Int) of
-            Just Refl -> case readByteStringInt bs of
-                Just v -> VUM.unsafeWrite col i v >> return (Right True)
-                Nothing -> VUM.unsafeWrite col i 0 >> return (Left (TextEncoding.decodeUtf8Lenient bs))
-            Nothing -> return (Left (TextEncoding.decodeUtf8Lenient bs))
+    Int -> BS.ByteString -> CsvColBuf -> IO (Either T.Text Bool)
+writeColumnBs i bs (BufText col) =
+    let val = TextEncoding.decodeUtf8Lenient bs
+     in VM.unsafeWrite col i val >> return (Right True)
+writeColumnBs i bs (BufDouble col) = case readByteStringDouble bs of
+    Just v -> VUM.unsafeWrite col i v >> return (Right True)
+    Nothing -> VUM.unsafeWrite col i 0 >> return (Left (TextEncoding.decodeUtf8Lenient bs))
+writeColumnBs i bs (BufInt col) = case readByteStringInt bs of
+    Just v -> VUM.unsafeWrite col i v >> return (Right True)
+    Nothing -> VUM.unsafeWrite col i 0 >> return (Left (TextEncoding.decodeUtf8Lenient bs))
 {-# INLINE writeColumnBs #-}
 
 -- | Extract the Nth field (0-indexed), respecting and stripping quotes.
@@ -368,19 +435,20 @@ getNthFieldBs sep targetIdx bs
                 else fieldVal
 {-# INLINE getNthFieldBs #-}
 
--- | Allocate a fresh 'MutableColumn' for @n@ slots based on a 'SchemaType'.
-makeCol :: Int -> SchemaType -> IO MutableColumn
+-- | Allocate a fresh 'CsvColBuf' for @n@ slots based on a 'SchemaType'.
+makeCol :: Int -> SchemaType -> IO CsvColBuf
 makeCol n (SType (_ :: P.Proxy a)) =
     case testEquality (typeRep @a) (typeRep @Int) of
-        Just Refl -> MUnboxedColumn <$> (VUM.unsafeNew n :: IO (VUM.IOVector Int))
+        Just Refl -> BufInt <$> VUM.unsafeNew n
         Nothing -> case testEquality (typeRep @a) (typeRep @Double) of
-            Just Refl -> MUnboxedColumn <$> (VUM.unsafeNew n :: IO (VUM.IOVector Double))
-            Nothing -> MBoxedColumn <$> (VM.unsafeNew n :: IO (VM.IOVector T.Text))
+            Just Refl -> BufDouble <$> VUM.unsafeNew n
+            Nothing -> BufText <$> VM.unsafeNew n
 
--- | Slice a 'MutableColumn' to @n@ elements (no-copy view).
-sliceCol :: Int -> MutableColumn -> MutableColumn
-sliceCol n (MBoxedColumn col) = MBoxedColumn (VM.take n col)
-sliceCol n (MUnboxedColumn col) = MUnboxedColumn (VUM.take n col)
+-- | Slice a 'CsvColBuf' to @n@ elements (no-copy view).
+sliceCol :: Int -> CsvColBuf -> CsvColBuf
+sliceCol n (BufInt col) = BufInt (VUM.take n col)
+sliceCol n (BufDouble col) = BufDouble (VUM.take n col)
+sliceCol n (BufText col) = BufText (VM.take n col)
 
 -- | Find the index of the next unquoted newline (0x0A).
 findUnquotedNewline :: BS.ByteString -> Maybe Int

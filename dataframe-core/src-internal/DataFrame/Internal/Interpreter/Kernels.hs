@@ -46,16 +46,20 @@ import GHC.Exts (Int (I#), indexWord8ArrayAsWord64#)
 import GHC.Word (Word64 (W64#))
 import Type.Reflection (Typeable, typeRep)
 
-import DataFrame.Internal.Column.Operations (parGenerateUnboxedInline)
-import DataFrame.Internal.Control.Parallel (parChunks, parThreshold)
-import DataFrame.Internal.Data.PackedText (
-    PackedOffsets (..),
-    PackedSel (..),
-    PackedTextData (..),
-    offCount,
-    packedLength,
-    selAt,
+import DataFrame.Internal.Column.Physical (
+    ByteOffsets (..),
+    IndexVector (..),
+    PackedBytes (..),
+    PackedTextView (..),
+    byteOffsetsCount,
+    indexVecAt,
+    packedTextViewLength,
     sliceEqBytes,
+ )
+import DataFrame.Internal.Control.Parallel (
+    parChunks,
+    parGenerateUnboxedInline,
+    parThreshold,
  )
 import DataFrame.Internal.Expression.OpId (BinOpId (..))
 
@@ -202,42 +206,43 @@ intToDouble :: VU.Vector Int -> VU.Vector Double
 intToDouble v = parGenerateUnboxedInline (VU.length v) (fromIntegral . VU.unsafeIndex v)
 {-# NOINLINE intToDouble #-}
 
--- | Gather a dictionary-level unboxed result vector by a 'PackedSel'.
+-- | Gather a dictionary-level unboxed result vector by an 'IndexVector'.
 gatherDictResult ::
-    (VU.Unbox a) => PackedSel -> a -> VU.Vector a -> VU.Vector a
+    (VU.Unbox a) => IndexVector -> a -> VU.Vector a -> VU.Vector a
 gatherDictResult sel negVal dictRes = case sel of
-    Sel32 sv ->
+    Indices32 sv ->
         parGenerateUnboxedInline (VU.length sv) $ \i ->
             let !r = fromIntegral (VU.unsafeIndex sv i) :: Int
              in if r < 0 then negVal else VU.unsafeIndex dictRes r
-    Sel64 sv ->
+    Indices64 sv ->
         parGenerateUnboxedInline (VU.length sv) $ \i ->
-            let !r = VU.unsafeIndex sv i
+            let !r = fromIntegral (VU.unsafeIndex sv i) :: Int
              in if r < 0 then negVal else VU.unsafeIndex dictRes r
 {-# INLINE gatherDictResult #-}
 
 -- | Whether each row of a packed Text column equals a literal.
-packedEqLit :: Bool -> PackedTextData -> T.Text -> VU.Vector Bool
-packedEqLit wantEq p@(PackedTextData arr offs sel _) lit@(Text la lo ll)
+packedEqLit :: Bool -> PackedTextView -> T.Text -> VU.Vector Bool
+packedEqLit wantEq p@(PackedTextView (PackedBytes arr offs) sel _) lit@(Text la lo ll)
     | Just s <- sel
-    , let !dictN = max 0 (offCount offs - 1)
+    , let !dictN = max 0 (byteOffsetsCount offs - 1)
     , dictN > 0
-    , dictN * 2 <= packedLength p =
-        let !dictRes = packedEqLit wantEq (PackedTextData arr offs Nothing False) lit
+    , dictN * 2 <= packedTextViewLength p =
+        let !dictRes = packedEqLit wantEq (PackedTextView (PackedBytes arr offs) Nothing False) lit
             !negVal = (ll == 0) == wantEq
          in gatherDictResult s negVal dictRes
     | otherwise =
         -- Match the layout once for two offset reads per row.
         case (sel, offs) of
-            (Nothing, Offs32 o) -> gen id (off32 o)
-            (Nothing, Offs64 o) -> gen id (VU.unsafeIndex o)
-            (Just s, Offs32 o) -> gen (selAt s) (off32 o)
-            (Just s, Offs64 o) -> gen (selAt s) (VU.unsafeIndex o)
+            (Nothing, Offsets32 o) -> gen id (off32 o)
+            (Nothing, Offsets64 o) -> gen id (off64 o)
+            (Just s, Offsets32 o) -> gen (indexVecAt s) (off32 o)
+            (Just s, Offsets64 o) -> gen (indexVecAt s) (off64 o)
   where
     off32 o i = fromIntegral (VU.unsafeIndex o i)
+    off64 o i = fromIntegral (VU.unsafeIndex o i)
     -- A negative base row is the empty string.
     gen base off =
-        parGenerateUnboxedInline (packedLength p) $ \i ->
+        parGenerateUnboxedInline (packedTextViewLength p) $ \i ->
             let !r = base i
                 !o = if r < 0 then 0 else off r
                 !l = if r < 0 then 0 else off (r + 1) - o
@@ -246,22 +251,23 @@ packedEqLit wantEq p@(PackedTextData arr offs sel _) lit@(Text la lo ll)
 {-# NOINLINE packedEqLit #-}
 
 -- | Test packed rows for a literal using dictionary reuse and SWAR search.
-packedContainsLit :: PackedTextData -> T.Text -> VU.Vector Bool
-packedContainsLit p@(PackedTextData arr@(ByteArray arr#) offs sel _) lit@(Text la lo ll)
-    | ll == 0 = VU.replicate (packedLength p) True
+packedContainsLit :: PackedTextView -> T.Text -> VU.Vector Bool
+packedContainsLit p@(PackedTextView (PackedBytes arr@(ByteArray arr#) offs) sel _) lit@(Text la lo ll)
+    | ll == 0 = VU.replicate (packedTextViewLength p) True
     | Just s <- sel
-    , let !dictN = max 0 (offCount offs - 1)
+    , let !dictN = max 0 (byteOffsetsCount offs - 1)
     , dictN > 0
-    , dictN * 2 <= packedLength p =
-        let !dictRes = packedContainsLit (PackedTextData arr offs Nothing False) lit
+    , dictN * 2 <= packedTextViewLength p =
+        let !dictRes = packedContainsLit (PackedTextView (PackedBytes arr offs) Nothing False) lit
          in gatherDictResult s False dictRes
     | otherwise = case (sel, offs) of
-        (Nothing, Offs32 o) -> gen id (off32 o)
-        (Nothing, Offs64 o) -> gen id (VU.unsafeIndex o)
-        (Just s, Offs32 o) -> gen (selAt s) (off32 o)
-        (Just s, Offs64 o) -> gen (selAt s) (VU.unsafeIndex o)
+        (Nothing, Offsets32 o) -> gen id (off32 o)
+        (Nothing, Offsets64 o) -> gen id (off64 o)
+        (Just s, Offsets32 o) -> gen (indexVecAt s) (off32 o)
+        (Just s, Offsets64 o) -> gen (indexVecAt s) (off64 o)
   where
     off32 o i = fromIntegral (VU.unsafeIndex o i)
+    off64 o i = fromIntegral (VU.unsafeIndex o i)
     !first8 = A.unsafeIndex la lo
     !last8 = A.unsafeIndex la (lo + ll - 1)
     !loOnes = 0x0101010101010101 :: Word64
@@ -280,7 +286,7 @@ packedContainsLit p@(PackedTextData arr@(ByteArray arr#) offs sel _) lit@(Text l
     {-# INLINE hasZeroBytes #-}
 
     gen base off =
-        parGenerateUnboxedInline (packedLength p) $ \i ->
+        parGenerateUnboxedInline (packedTextViewLength p) $ \i ->
             let !r = base i
              in r >= 0 && search (off r) (off (r + 1))
     {-# INLINE gen #-}
@@ -330,24 +336,25 @@ packedContainsLit p@(PackedTextData arr@(ByteArray arr#) offs sel _) lit@(Text l
 {-# NOINLINE packedContainsLit #-}
 
 -- | Count UTF-8 lead bytes per packed row using SWAR.
-packedCharCount :: PackedTextData -> VU.Vector Int
-packedCharCount p@(PackedTextData arr@(ByteArray arr#) offs sel _)
+packedCharCount :: PackedTextView -> VU.Vector Int
+packedCharCount p@(PackedTextView (PackedBytes arr@(ByteArray arr#) offs) sel _)
     | Just s <- sel
-    , let !dictN = max 0 (offCount offs - 1)
+    , let !dictN = max 0 (byteOffsetsCount offs - 1)
     , dictN > 0
-    , dictN * 2 <= packedLength p =
-        let !dictRes = packedCharCount (PackedTextData arr offs Nothing False)
+    , dictN * 2 <= packedTextViewLength p =
+        let !dictRes = packedCharCount (PackedTextView (PackedBytes arr offs) Nothing False)
          in gatherDictResult s 0 dictRes
     | otherwise = case (sel, offs) of
-        (Nothing, Offs32 o) -> gen id (off32 o)
-        (Nothing, Offs64 o) -> gen id (VU.unsafeIndex o)
-        (Just s, Offs32 o) -> gen (selAt s) (off32 o)
-        (Just s, Offs64 o) -> gen (selAt s) (VU.unsafeIndex o)
+        (Nothing, Offsets32 o) -> gen id (off32 o)
+        (Nothing, Offsets64 o) -> gen id (off64 o)
+        (Just s, Offsets32 o) -> gen (indexVecAt s) (off32 o)
+        (Just s, Offsets64 o) -> gen (indexVecAt s) (off64 o)
   where
     off32 o i = fromIntegral (VU.unsafeIndex o i)
+    off64 o i = fromIntegral (VU.unsafeIndex o i)
     !hiBits = 0x8080808080808080 :: Word64
     gen base off =
-        parGenerateUnboxedInline (packedLength p) $ \i ->
+        parGenerateUnboxedInline (packedTextViewLength p) $ \i ->
             let !r = base i
              in if r < 0 then 0 else countWord (off r) (off (r + 1)) 0
     {-# INLINE gen #-}

@@ -22,6 +22,7 @@ DIRS=(
   "dataframe-core"
   "dataframe-csv"
   "dataframe-csv-th"
+  "dataframe-flow"
   "dataframe-json"
   "dataframe-lazy"
   "dataframe-learn"
@@ -31,6 +32,7 @@ DIRS=(
   "dataframe-parsing"
   "dataframe-sql"
   "dataframe-th"
+  "dataframe-verify"
   "dataframe-viz"
 )
 

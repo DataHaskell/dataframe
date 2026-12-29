@@ -3,7 +3,7 @@
 -- | Quasiquoters for 'SqlQuery' and 'SqlFragment' with @#{expr}@ splices.
 module DataFrame.Sql.Quote (
     sql,
-    sqlUnchecked,
+    ducksql,
     sqlFrag,
 ) where
 
@@ -42,29 +42,29 @@ import DataFrame.Sql.Query (
     ToSqlSplice (..),
  )
 
--- | SQL quasiquoter producing a 'SqlQuery' with compile-time syntax checking.
+-- | Dialect-agnostic SQL quasiquoter producing a 'SqlQuery'.
 sql :: QuasiQuoter
 sql =
     QuasiQuoter
-        { quoteExp = compileSql True
+        { quoteExp = compileSql False
         , quotePat = const (fail "sql quasiquoter cannot be used in patterns")
         , quoteType = const (fail "sql quasiquoter cannot be used in types")
         , quoteDec =
             const (fail "sql quasiquoter cannot be used in declarations")
         }
 
--- | Like 'sql', skipping compile-time SQL syntax validation.
-sqlUnchecked :: QuasiQuoter
-sqlUnchecked =
+-- | DuckDB SQL quasiquoter with compile-time DuckDB syntax validation.
+ducksql :: QuasiQuoter
+ducksql =
     QuasiQuoter
-        { quoteExp = compileSql False
+        { quoteExp = compileSql True
         , quotePat =
-            const (fail "sqlUnchecked quasiquoter cannot be used in patterns")
+            const (fail "ducksql quasiquoter cannot be used in patterns")
         , quoteType =
-            const (fail "sqlUnchecked quasiquoter cannot be used in types")
+            const (fail "ducksql quasiquoter cannot be used in types")
         , quoteDec =
             const
-                (fail "sqlUnchecked quasiquoter cannot be used in declarations")
+                (fail "ducksql quasiquoter cannot be used in declarations")
         }
 
 -- | SQL fragment quasiquoter producing a composable 'SqlFragment'.

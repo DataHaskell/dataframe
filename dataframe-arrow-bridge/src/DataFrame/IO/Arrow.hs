@@ -17,9 +17,17 @@ module DataFrame.IO.Arrow (
     foldArrowBatches,
 
     -- * Importing: Arrow C Stream Interface
+    ImportPolicy (..),
+    DecimalPolicy (..),
+    DuplicateColumnPolicy (..),
+    defaultImportPolicy,
+    strictSqlImportPolicy,
     fromArrowStream,
+    fromArrowStreamWith,
     forArrowStream,
+    forArrowStreamWith,
     foldArrowStream,
+    foldArrowStreamWith,
 
     -- * Batch concatenation
     concatBatches,
@@ -53,9 +61,16 @@ import DataFrame.IO.Arrow.Export (
     withArrowStream,
  )
 import DataFrame.IO.Arrow.Import (
+    DecimalPolicy (..),
+    DuplicateColumnPolicy (..),
+    ImportPolicy (..),
+    defaultImportPolicy,
     foldArrowStream,
+    foldArrowStreamWith,
     fromArrowBatch,
     fromArrowStream,
+    fromArrowStreamWith,
+    strictSqlImportPolicy,
  )
 import DataFrame.IO.Arrow.Internal (
     ArrowArray,
@@ -108,3 +123,9 @@ fromArrowFold runFold = do
 forArrowStream :: Ptr stream -> (DataFrame -> IO ()) -> IO ()
 forArrowStream rawStream onBatch =
     foldArrowStream rawStream () (\() df -> onBatch df)
+
+-- | Policy-aware streaming of 'DataFrame' batches from an @ArrowArrayStream@.
+forArrowStreamWith ::
+    ImportPolicy -> Ptr stream -> (DataFrame -> IO ()) -> IO ()
+forArrowStreamWith policy rawStream onBatch =
+    foldArrowStreamWith policy rawStream () (\() df -> onBatch df)

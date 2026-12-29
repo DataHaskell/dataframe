@@ -1,5 +1,4 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE ExplicitNamespaces #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
@@ -12,14 +11,6 @@
 module DataFrame.Internal.DataFrame (
     DataFrame (..),
     forceDataFrame,
-    GroupedDataFrame (.., Grouped),
-    CodeToGroup,
-    IntKeyRange (..),
-    DictKeyCodes (..),
-    GroupLookup (..),
-    groupLookupOf,
-    groupIndexAt,
-    fillGroupBlock,
     TruncateConfig (..),
     defaultTruncateConfig,
     DisplayOptions (..),
@@ -89,13 +80,11 @@ import qualified Data.Map as M
 import qualified Data.Text as T
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
-import qualified Data.Vector.Unboxed.Mutable as VUM
 
 import Control.Exception (throw)
-import Control.Monad.ST (ST)
 import Data.Function (on)
 import Data.Int (Int16, Int32, Int64, Int8)
-import Data.List (sortBy, (\\))
+import Data.List (sortBy)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Type.Equality (
     TestEquality (testEquality),
@@ -123,25 +112,25 @@ import DataFrame.Errors (
 import DataFrame.Internal.Column (
     Column (..),
     Columnable,
+    LogicalType (..),
+    PhysicalArray (..),
     columnLength,
     columnTypeString,
     expandColumn,
     forceColumn,
     fromList,
+    indexLogical,
     leftExpandColumn,
+    logicalTypeRep,
     mappendColumnsEither,
-    materializeMerged,
-    parBackpermute2Int,
-    sliceColumn,
     takeColumn,
+    tryConcatColumns,
+    zipTheseColumns,
  )
-import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
-import DataFrame.Internal.Column.Merge (concatColumns)
 import DataFrame.Internal.Control.Parallel (parThreshold)
-import DataFrame.Internal.Data.PackedText (packedIndexText)
 import DataFrame.Internal.Expression hiding (App)
+import DataFrame.Internal.Row.Any (Any, encodeArrayText, encodeObjectText)
 import GHC.Conc (par, pseq)
-import Text.Printf (printf)
 import Type.Reflection (
     SomeTypeRep (..),
     TypeRep,
@@ -160,175 +149,12 @@ data DataFrame = DataFrame
     -- ^ Keeps the column names in the order they were inserted in.
     , dataframeDimensions :: (Int, Int)
     -- ^ (rows, columns)
-    , derivingExpressions :: M.Map T.Text SomeExpr
     }
 
 -- | Force evaluation of all columns in a DataFrame.
 forceDataFrame :: DataFrame -> DataFrame
-forceDataFrame df@(DataFrame cols idx dims _exprs) =
+forceDataFrame df@(DataFrame cols idx dims) =
     V.foldl' (\() c -> forceColumn c) () cols `seq` idx `seq` dims `seq` df
-
--- | Dense code-to-group-id remapping table, absent when codes equal group ids.
-type CodeToGroup = VU.Vector Int
-
--- | Integer key column shifted by its minimum value into @[0, intKeyDomain)@.
-data IntKeyRange = IntKeyRange
-    { intKeyValues :: !(VU.Vector Int)
-    , intKeyMin :: {-# UNPACK #-} !Int
-    , intKeyDomain :: {-# UNPACK #-} !Int
-    }
-    deriving (Show)
-
--- | Dictionary-encoded 32-bit key column with codes in @[0, dictKeyDomain)@.
-data DictKeyCodes = DictKeyCodes
-    { dictKeyCodes :: !(VU.Vector Int32)
-    , dictKeyDomain :: {-# UNPACK #-} !Int
-    }
-    deriving (Show)
-
--- | Unboxed first-order representations of row-to-group lookup.
-data GroupLookup
-    = DirectGroupIds !(VU.Vector Int)
-    | OffsetIntKey {-# UNPACK #-} !IntKeyRange !(Maybe CodeToGroup)
-    | DictCodeKey {-# UNPACK #-} !DictKeyCodes !(Maybe CodeToGroup)
-    | DictPairKey
-        {-# UNPACK #-} !DictKeyCodes
-        {-# UNPACK #-} !DictKeyCodes
-        !(Maybe CodeToGroup)
-    | DictAndOffsetIntKey
-        {-# UNPACK #-} !DictKeyCodes
-        {-# UNPACK #-} !IntKeyRange
-        !(Maybe CodeToGroup)
-    | OffsetIntPairKey
-        {-# UNPACK #-} !IntKeyRange
-        {-# UNPACK #-} !IntKeyRange
-        !(Maybe CodeToGroup)
-    | ComputedGroupId (Int -> Int)
-
--- | Row grouping of a dataframe; can only be used with 'aggregate'.
-data GroupedDataFrame = GroupedInternal
-    { fullDataframe :: DataFrame
-    , groupedColumns :: [T.Text]
-    , valueIndices :: VU.Vector Int
-    -- ^ Rows sorted by group id (stable); possibly an unevaluated thunk.
-    , offsets :: VU.Vector Int
-    , rowToGroup :: VU.Vector Int
-    -- ^ rowToGroup[i] is the group index for row i, built on demand.
-    , groupRepRows :: VU.Vector Int
-    -- ^ First original row of each group, length nGroups. See laziness note.
-    , rowGroupLookup :: Maybe GroupLookup
-    -- ^ Direct row-to-group descriptor avoiding materializing rowToGroup.
-    }
-
--- | Obtain the 'GroupLookup' descriptor without forcing 'rowToGroup' if direct.
-groupLookupOf :: GroupedDataFrame -> GroupLookup
-groupLookupOf gdf = case rowGroupLookup gdf of
-    Just gl -> gl
-    Nothing ->
-        let rtg = rowToGroup gdf
-         in rtg `seq` DirectGroupIds rtg
-
--- | Look up the group index of row @i@ without forcing 'rowToGroup' if direct.
-groupIndexAt :: GroupedDataFrame -> (Int -> Int)
-groupIndexAt gdf = case groupLookupOf gdf of
-    DirectGroupIds rtg -> VU.unsafeIndex rtg
-    OffsetIntKey (IntKeyRange v mn _) Nothing -> \i -> VU.unsafeIndex v i - mn
-    OffsetIntKey (IntKeyRange v mn _) (Just ctg) ->
-        \i -> VU.unsafeIndex ctg (VU.unsafeIndex v i - mn)
-    DictCodeKey (DictKeyCodes s _) Nothing -> fromIntegral . VU.unsafeIndex s
-    DictCodeKey (DictKeyCodes s _) (Just ctg) ->
-        VU.unsafeIndex ctg . fromIntegral . VU.unsafeIndex s
-    DictPairKey (DictKeyCodes s1 _) (DictKeyCodes s2 d2) mCtg ->
-        let code i =
-                fromIntegral (VU.unsafeIndex s1 i) * d2
-                    + fromIntegral (VU.unsafeIndex s2 i)
-         in maybe code (\ctg i -> VU.unsafeIndex ctg (code i)) mCtg
-    DictAndOffsetIntKey (DictKeyCodes s1 _) (IntKeyRange v2 mn2 d2) mCtg ->
-        let code i =
-                fromIntegral (VU.unsafeIndex s1 i) * d2
-                    + (VU.unsafeIndex v2 i - mn2)
-         in maybe code (\ctg i -> VU.unsafeIndex ctg (code i)) mCtg
-    OffsetIntPairKey (IntKeyRange v1 mn1 _) (IntKeyRange v2 mn2 d2) mCtg ->
-        let code i =
-                (VU.unsafeIndex v1 i - mn1) * d2 + (VU.unsafeIndex v2 i - mn2)
-         in maybe code (\ctg i -> VU.unsafeIndex ctg (code i)) mCtg
-    ComputedGroupId fn -> fn
-
--- | Decode group indices for rows @[lo, hi)@ into a 0-based L1 scratch buffer.
-fillGroupBlock ::
-    forall s. GroupLookup -> VUM.MVector s Int -> Int -> Int -> ST s ()
-fillGroupBlock gl dst !lo !hi =
-    let !len = hi - lo
-        fillBy :: (Int -> Int) -> ST s ()
-        fillBy f = go 0
-          where
-            go !j
-                | j >= len = pure ()
-                | otherwise = do
-                    VUM.unsafeWrite dst j (f (lo + j))
-                    go (j + 1)
-        {-# INLINE fillBy #-}
-        fillMapped :: Maybe CodeToGroup -> (Int -> Int) -> ST s ()
-        fillMapped Nothing f = fillBy f
-        fillMapped (Just ctg) f = fillBy (VU.unsafeIndex ctg . f)
-        {-# INLINE fillMapped #-}
-     in case gl of
-            DirectGroupIds rtg ->
-                VU.unsafeCopy (VUM.unsafeSlice 0 len dst) (VU.unsafeSlice lo len rtg)
-            OffsetIntKey (IntKeyRange v !mn _) mCtg ->
-                fillMapped mCtg (\i -> VU.unsafeIndex v i - mn)
-            DictCodeKey (DictKeyCodes s _) mCtg ->
-                fillMapped mCtg (fromIntegral . VU.unsafeIndex s)
-            DictPairKey (DictKeyCodes s1 _) (DictKeyCodes s2 !d2) mCtg ->
-                fillMapped mCtg $ \i ->
-                    fromIntegral (VU.unsafeIndex s1 i) * d2
-                        + fromIntegral (VU.unsafeIndex s2 i)
-            DictAndOffsetIntKey (DictKeyCodes s1 _) (IntKeyRange v2 !mn2 !d2) mCtg ->
-                fillMapped mCtg $ \i ->
-                    fromIntegral (VU.unsafeIndex s1 i) * d2
-                        + (VU.unsafeIndex v2 i - mn2)
-            OffsetIntPairKey (IntKeyRange v1 !mn1 _) (IntKeyRange v2 !mn2 !d2) mCtg ->
-                fillMapped mCtg $ \i ->
-                    (VU.unsafeIndex v1 i - mn1) * d2
-                        + (VU.unsafeIndex v2 i - mn2)
-            ComputedGroupId fn -> fillBy fn
-{-# INLINE fillGroupBlock #-}
-
--- | The historical five-field view of 'GroupedDataFrame'.
-pattern Grouped ::
-    DataFrame ->
-    [T.Text] ->
-    VU.Vector Int ->
-    VU.Vector Int ->
-    VU.Vector Int ->
-    GroupedDataFrame
-pattern Grouped df cols vis offs rtg <- GroupedInternal df cols vis offs rtg _ _
-    where
-        Grouped df cols vis offs rtg =
-            GroupedInternal
-                df
-                cols
-                vis
-                offs
-                rtg
-                -- Identity when all groups are singletons; else parallel.
-                ( if VU.length offs - 1 == VU.length vis
-                    then vis
-                    else parBackpermute2Int vis offs
-                )
-                Nothing
-
-{-# COMPLETE Grouped #-}
-
-instance Show GroupedDataFrame where
-    show (Grouped df cols _indices _os _rtg) =
-        printf
-            "{ keyColumns: %s groupedColumns: %s }"
-            (show cols)
-            (show (M.keys (columnIndices df) \\ cols))
-
-instance Eq GroupedDataFrame where
-    (==) (Grouped df cols _indices _os _rtg) (Grouped df' cols' _indices' _os' _rtg') = (df == df') && (cols == cols')
 
 instance Eq DataFrame where
     (==) :: DataFrame -> DataFrame -> Bool
@@ -381,91 +207,62 @@ instance Semigroup DataFrame where
             result = L.foldl' (addColumns a b) empty (columnNames a `L.union` columnNames b)
          in
             result
-                { derivingExpressions = derivingExpressions a <> derivingExpressions b
-                }
 
 instance Monoid DataFrame where
     mempty = empty
     mconcat [] = empty
     mconcat [df] = df
     mconcat dfs = case filter (\d -> snd (dataframeDimensions d) > 0) dfs of
-        [] -> allExprs `seq` empty{derivingExpressions = allExprs}
-        [single] -> allExprs `seq` single{derivingExpressions = allExprs}
+        [] -> empty
+        [single] -> single
         nonEmpty@(df0 : rest) ->
             let idx0 = columnIndices df0
                 ncols = M.size idx0
-                homogeneousCol j =
-                    let c0 = columns df0 V.! j
-                     in all (\d -> sameMergeableColumn c0 (columns d V.! j)) rest
              in if all (\d -> columnIndices d == idx0) rest
-                    && all homogeneousCol [0 .. ncols - 1]
                     then
                         let totalRows = sum [fst (dataframeDimensions d) | d <- nonEmpty]
-                            mergeCol j = concatColumns [columns d V.! j | d <- nonEmpty]
-                            mergedCols
+                            mergeCol j = tryConcatColumns [columns d V.! j | d <- nonEmpty]
+                            mergedMaybes
                                 | ncols > 1 && totalRows * ncols >= parThreshold =
-                                    V.fromList (parMapCols mergeCol [0 .. ncols - 1])
-                                | otherwise = V.generate ncols mergeCol
-                         in totalRows `seq`
-                                mergedCols `seq`
-                                    allExprs `seq`
-                                        DataFrame
-                                            { columns = mergedCols
-                                            , columnIndices = idx0
-                                            , dataframeDimensions = (totalRows, ncols)
-                                            , derivingExpressions = allExprs
-                                            }
+                                    parMapMaybeCols mergeCol [0 .. ncols - 1]
+                                | otherwise = map mergeCol [0 .. ncols - 1]
+                         in case sequence mergedMaybes of
+                                Just mergedList ->
+                                    let mergedCols = V.fromList mergedList
+                                     in totalRows `seq`
+                                            mergedCols `seq`
+                                                DataFrame
+                                                    { columns = mergedCols
+                                                    , columnIndices = idx0
+                                                    , dataframeDimensions = (totalRows, ncols)
+                                                    }
+                                Nothing -> foldr (<>) empty dfs
                     else foldr (<>) empty dfs
-      where
-        allExprs = M.unions (map derivingExpressions dfs)
 
-parMapCols :: (a -> Column) -> [a] -> [Column]
-parMapCols f xs =
+parMapMaybeCols :: (a -> Maybe Column) -> [a] -> [Maybe Column]
+parMapMaybeCols f xs =
     let ys = spawn xs
      in foldr pseq ys ys
   where
-    forceMaybe Nothing = ()
-    forceMaybe (Just bm) = bm `pseq` ()
-    forceSpine (UnboxedColumn mb v) = forceMaybe mb `pseq` v `pseq` ()
-    forceSpine (BoxedColumn mb v) = forceMaybe mb `pseq` v `pseq` ()
-    forceSpine (PackedText mb p) = forceMaybe mb `pseq` p `pseq` ()
-    forceSpine (MergedColumn l r) = forceSpine l `pseq` forceSpine r
-    forceCol c = forceSpine c `pseq` c
+    forceMaybeCol Nothing = Nothing
+    forceMaybeCol (Just c) = forceColumn c `pseq` Just c
     spawn [] = []
     spawn (x : rest) =
-        let y = forceCol (f x)
+        let y = forceMaybeCol (f x)
             ys = spawn rest
          in y `par` (ys `pseq` (y : ys))
-
-sameMergeableColumn :: Column -> Column -> Bool
-sameMergeableColumn (UnboxedColumn _ (_ :: VU.Vector a)) (UnboxedColumn _ (_ :: VU.Vector b)) =
-    isJust (testEquality (typeRep @a) (typeRep @b))
-sameMergeableColumn (BoxedColumn _ (_ :: V.Vector a)) (BoxedColumn _ (_ :: V.Vector b)) =
-    isJust (testEquality (typeRep @a) (typeRep @b))
-sameMergeableColumn (PackedText _ _) (PackedText _ _) = True
-sameMergeableColumn (PackedText _ _) (BoxedColumn _ (_ :: V.Vector b)) =
-    isJust (testEquality (typeRep @T.Text) (typeRep @b))
-sameMergeableColumn (BoxedColumn _ (_ :: V.Vector a)) (PackedText _ _) =
-    isJust (testEquality (typeRep @a) (typeRep @T.Text))
-sameMergeableColumn _ _ = False
 
 -- | Merge dataframes horizontally, combining colliding columns with 'These'.
 (|||) :: DataFrame -> DataFrame -> DataFrame
 (|||) a b =
-    let result =
-            L.foldl'
-                ( \acc name ->
-                    let colB = unsafeGetColumn name b
-                        col = maybe colB (`MergedColumn` colB) (getColumn name acc)
-                     in insertColumn name col acc
-                )
-                a
-                (columnNames b)
-        nonCollidingB = M.withoutKeys (derivingExpressions b) (M.keysSet (columnIndices a))
-     in result
-            { derivingExpressions =
-                derivingExpressions result <> nonCollidingB
-            }
+    L.foldl'
+        ( \acc name ->
+            let colB = unsafeGetColumn name b
+                col = maybe colB (`zipTheseColumns` colB) (getColumn name acc)
+             in insertColumn name col acc
+        )
+        a
+        (columnNames b)
 
 -- | Configures how a 'DataFrame' is rendered as truncated text.
 data TruncateConfig = TruncateConfig
@@ -844,7 +641,6 @@ empty =
         { columns = V.empty
         , columnIndices = M.empty
         , dataframeDimensions = (0, 0)
-        , derivingExpressions = M.empty
         }
 
 -- | O(k) Get column names of the DataFrame in order of insertion.
@@ -858,7 +654,6 @@ insertColumn name column d =
     let
         (r, c) = dataframeDimensions d
         n = max (columnLength column) r
-        exprs = M.delete name (derivingExpressions d)
      in
         case M.lookup name (columnIndices d) of
             Just i ->
@@ -866,13 +661,11 @@ insertColumn name column d =
                     (V.map (expandColumn n) (columns d V.// [(i, column)]))
                     (columnIndices d)
                     (n, c)
-                    exprs
             Nothing ->
                 DataFrame
                     (V.map (expandColumn n) (columns d `V.snoc` column))
                     (M.insert name c (columnIndices d))
                     (n, c + 1)
-                    exprs
 
 -- | Build a DataFrame from @(name, column)@ pairs using 'insertColumn'.
 fromColumns :: [(T.Text, Column)] -> DataFrame
@@ -976,6 +769,10 @@ resolveElementFormatter opts colName fallback =
         | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) = id
         | Just Refl <- testEquality (typeRep @a) (typeRep @DataFrame) =
             formatNestedDataFrame (displayNestedFormat opts)
+        | Just Refl <- testEquality (typeRep @a) (typeRep @(M.Map T.Text Any)) =
+            encodeObjectText
+        | Just Refl <- testEquality (typeRep @a) (typeRep @(V.Vector Any)) =
+            encodeArrayText
         | Just Refl <- testEquality (typeRep @a) (typeRep @Double) =
             formatDouble (displayFloatFormat opts)
         | Just Refl <- testEquality (typeRep @a) (typeRep @Float) =
@@ -1018,62 +815,20 @@ resolveElementFormatter opts colName fallback =
 -- | Convert a column to display labels according to 'DisplayOptions'.
 columnToFormattedTextVec ::
     DisplayOptions -> T.Text -> Column -> V.Vector T.Text
-columnToFormattedTextVec opts colName c@(MergedColumn _ _) =
-    columnToFormattedTextVec opts colName (materializeMerged c)
-columnToFormattedTextVec opts colName (BoxedColumn bm (col' :: V.Vector a)) =
+columnToFormattedTextVec opts colName (Column (lt :: LogicalType a) pa) =
     let fmt = resolveElementFormatter @a opts colName (T.pack . show)
-        nullLbl = displayNullText opts
-     in case bm of
-            Nothing -> V.map fmt col'
-            Just bitmap ->
-                V.imap
-                    (\i x -> if bitmapTestBit bitmap i then fmt x else nullLbl)
-                    col'
-columnToFormattedTextVec opts colName (UnboxedColumn bm (col' :: VU.Vector a)) =
-    let fmt = resolveElementFormatter @a opts colName (T.pack . show)
-        nullLbl = displayNullText opts
-     in case bm of
-            Nothing -> V.generate (VU.length col') (fmt . (col' VU.!))
-            Just bitmap ->
-                V.generate (VU.length col') $ \i ->
-                    if bitmapTestBit bitmap i then fmt (col' VU.! i) else nullLbl
-columnToFormattedTextVec opts colName (PackedText bm p) =
-    let fmt = resolveElementFormatter @T.Text opts colName id
-        nullLbl = displayNullText opts
-     in V.generate (columnLength (PackedText bm p)) $ \i ->
-            case bm of
-                Just bitmap | not (bitmapTestBit bitmap i) -> nullLbl
-                _ -> fmt (packedIndexText p i)
+     in V.generate (arrayLength pa) (fmt . indexLogical lt pa)
 
 showElement :: Column -> Int -> T.Text
-showElement (MergedColumn a b) i =
-    showElement
-        (materializeMerged (MergedColumn (sliceColumn i 1 a) (sliceColumn i 1 b)))
-        0
-showElement (BoxedColumn bm (c :: V.Vector a)) i = case bm of
-    Just b | not (bitmapTestBit b i) -> "null"
-    _ -> case c V.!? i of
-        Nothing -> error $ "Column index out of bounds at row " ++ show i
-        Just e
-            | Just Refl <- testEquality (typeRep @a) (typeRep @T.Text) -> e
-            | Just Refl <- testEquality (typeRep @a) (typeRep @DataFrame) ->
-                summarizeDataFrame e
-            | App t1 t2 <- typeRep @a
-            , Just HRefl <- eqTypeRep t1 (typeRep @Maybe) ->
-                case testEquality t2 (typeRep @T.Text) of
-                    Just Refl -> fromMaybe "null" e
-                    Nothing -> case testEquality t2 (typeRep @DataFrame) of
-                        Just Refl -> maybe "null" summarizeDataFrame e
-                        Nothing -> stripJust (T.pack (show e))
-            | otherwise -> T.pack (show e)
-showElement (UnboxedColumn bm c) i = case bm of
-    Just b | not (bitmapTestBit b i) -> "null"
-    _ -> case c VU.!? i of
-        Nothing -> error $ "Column index out of bounds at row " ++ show i
-        Just e -> T.pack (show e)
-showElement (PackedText bm p) i = case bm of
-    Just b | not (bitmapTestBit b i) -> "null"
-    _ -> packedIndexText p i
+showElement (Column (lt :: LogicalType a) pa) i
+    | i < 0 || i >= arrayLength pa =
+        error $ "Column index out of bounds at row " ++ show i
+    | otherwise =
+        resolveElementFormatter @a
+            defaultDisplayOptions
+            ""
+            (T.pack . show)
+            (indexLogical lt pa i)
 
 stripJust :: T.Text -> T.Text
 stripJust = fromMaybe "null" . T.stripPrefix "Just "

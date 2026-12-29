@@ -128,6 +128,9 @@ data ArrowException
     | UnsupportedArrowColumn
         { arrowColumnName :: !T.Text
         }
+    | DuplicateArrowColumn
+        { arrowColumnName :: !T.Text
+        }
     | ArrowStreamError
         { arrowErrorCode :: !CInt
         , arrowErrorMessage :: !T.Text
@@ -143,6 +146,10 @@ instance Show ArrowException where
             ++ "'"
     show (UnsupportedArrowColumn col) =
         "DataFrame.IO.Arrow: unsupported column type for '"
+            ++ T.unpack col
+            ++ "'"
+    show (DuplicateArrowColumn col) =
+        "DataFrame.IO.Arrow: duplicate column name '"
             ++ T.unpack col
             ++ "'"
     show (ArrowStreamError code msg) =

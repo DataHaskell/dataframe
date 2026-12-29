@@ -11,6 +11,7 @@ module DataFrame.Sql.Query (
     ToSqlParam (..),
     ToSqlSplice (..),
     ident,
+    sqlLit,
     unsafeRaw,
 ) where
 
@@ -19,8 +20,10 @@ import Data.Int (Int16, Int32, Int64, Int8)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Calendar (Day)
-import Data.Time.Clock (UTCTime)
+import Data.Time.Clock (DiffTime, UTCTime)
+import Data.Time.LocalTime (TimeOfDay)
 import Data.Word (Word16, Word32, Word64, Word8)
+import GHC.Float (float2Double)
 
 import DataFrame.Internal.DataFrame (DataFrame)
 import qualified DataFrame.Typed.Freeze as DT
@@ -51,6 +54,8 @@ data SqlParam
     | ParamBytes !ByteString
     | ParamDay !Day
     | ParamUTCTime !UTCTime
+    | ParamTimeOfDay !TimeOfDay
+    | ParamDiffTime !DiffTime
     deriving (Eq, Show)
 
 -- | Types that encode as a single bound SQL scalar parameter.
@@ -97,7 +102,7 @@ instance ToSqlParam Double where
     toSqlParam = ParamDouble
 
 instance ToSqlParam Float where
-    toSqlParam = ParamDouble . realToFrac
+    toSqlParam = ParamDouble . float2Double
 
 instance ToSqlParam Text where
     toSqlParam = ParamText
@@ -113,6 +118,12 @@ instance ToSqlParam Day where
 
 instance ToSqlParam UTCTime where
     toSqlParam = ParamUTCTime
+
+instance ToSqlParam TimeOfDay where
+    toSqlParam = ParamTimeOfDay
+
+instance ToSqlParam DiffTime where
+    toSqlParam = ParamDiffTime
 
 instance (ToSqlParam a) => ToSqlParam (Maybe a) where
     toSqlParam Nothing = ParamNull
@@ -179,6 +190,12 @@ instance ToSqlSplice Day where
 instance ToSqlSplice UTCTime where
     toSqlSplice x = [SqlParamPart (toSqlParam x)]
 
+instance ToSqlSplice TimeOfDay where
+    toSqlSplice x = [SqlParamPart (toSqlParam x)]
+
+instance ToSqlSplice DiffTime where
+    toSqlSplice x = [SqlParamPart (toSqlParam x)]
+
 instance (ToSqlParam a) => ToSqlSplice (Maybe a) where
     toSqlSplice x = [SqlParamPart (toSqlParam x)]
 
@@ -194,6 +211,10 @@ instance ToSqlSplice SqlFragment where
 -- | Safely double-quote a SQL identifier, escaping embedded double quotes.
 ident :: Text -> SqlFragment
 ident name = SqlFragment [SqlLit ("\"" <> T.replace "\"" "\"\"" name <> "\"")]
+
+-- | Safely single-quote a SQL string literal, escaping embedded single
+sqlLit :: Text -> SqlFragment
+sqlLit txt = SqlFragment [SqlLit ("'" <> T.replace "'" "''" txt <> "'")]
 
 -- | Explicit escape hatch for splicing raw, unescaped SQL text.
 unsafeRaw :: Text -> SqlFragment

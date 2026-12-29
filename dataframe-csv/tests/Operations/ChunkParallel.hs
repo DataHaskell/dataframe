@@ -227,7 +227,7 @@ testUnclosedQuoteAcrossChunks = TestLabel "par_unclosed_quote" . TestCase $ do
         Left D.CsvUnclosedQuote -> pure ()
         other -> assertFailure ("expected CsvUnclosedQuote, got " <> show other)
 
--- The parallel merge wraps the buffer as 'PackedText', values unchanged.
+-- The parallel merge wraps the buffer as packed text, values unchanged.
 testParallelTextFreezesPacked :: Test
 testParallelTextFreezesPacked = TestLabel "par_text_freezes_packed" . TestCase $ do
     let body =
@@ -240,7 +240,9 @@ testParallelTextFreezesPacked = TestLabel "par_text_freezes_packed" . TestCase $
     case getColumn "b" df of
         Nothing -> assertFailure "missing text column"
         Just col -> do
-            assertBool "parallel text column is PackedText" (DI.isPackedText col)
+            assertBool
+                "parallel text column is packed text"
+                ("PackedBytes" == drop 1 (dropWhile (/= ':') (DI.columnStorageDescription col)))
             assertEqual
                 "parallel text values equal"
                 (DI.fromList @T.Text ["t" <> T.pack (show k) | k <- [0 .. 199 :: Int]])

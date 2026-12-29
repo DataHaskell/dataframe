@@ -33,15 +33,16 @@ ALL_PKGS=(
   dataframe-json
   dataframe-viz
   dataframe-parquet
+  dataframe-flow
   dataframe-csv-th
   dataframe-parquet-th
   dataframe-lazy
   dataframe-arrow-bridge
   dataframe-sql
-  dataframe-fusion
   dataframe-learn
   dataframe
   dataframe-arrow
+  dataframe-verify
 )
 
 # cabal target + .cabal file path for a package name.

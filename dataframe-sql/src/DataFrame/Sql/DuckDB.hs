@@ -1,20 +1,23 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
+{-# LANGUAGE NumericUnderscores #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | DuckDB execution backend for @dataframe-sql@.
+-- | DuckDB execution backend for @dataframe-sql@, built directly on
 module DataFrame.Sql.DuckDB (
     -- * Connections
     Connection,
     open,
+    openMemory,
     close,
     withConnection,
+    withMemoryConnection,
     wrapConnection,
     withRawConnection,
+    interrupt,
     setDefaultConnection,
     clearDefaultConnection,
     getDefaultConnection,
@@ -23,6 +26,18 @@ module DataFrame.Sql.DuckDB (
     -- * Query execution (dynamic 'DataFrame')
     query,
     queryWith,
+    queryWithPolicy,
+    forQueryBatches,
+    forQueryBatchesWithPolicy,
+    foldQueryWith,
+    foldQueryWithPolicy,
+
+    -- * Import Policies (re-exported from @dataframe-arrow-bridge@)
+    DataFrameArrow.ImportPolicy (..),
+    DataFrameArrow.DecimalPolicy (..),
+    DataFrameArrow.DuplicateColumnPolicy (..),
+    DataFrameArrow.defaultImportPolicy,
+    DataFrameArrow.strictSqlImportPolicy,
 
     -- * Schema-checked query execution ('TypedDataFrame')
     queryTyped,
@@ -36,7 +51,7 @@ module DataFrame.Sql.DuckDB (
 
     -- * Re-exports for single-import convenience
     sql,
-    sqlUnchecked,
+    ducksql,
     sqlFrag,
     SqlQuery (..),
     SqlFragment (..),
@@ -45,44 +60,69 @@ module DataFrame.Sql.DuckDB (
     ToSqlParam (..),
     ToSqlSplice (..),
     ident,
+    sqlLit,
     unsafeRaw,
 ) where
 
-import Control.Concurrent.MVar (MVar, newMVar, withMVar)
-import Control.Exception (bracket, finally, mask, mask_)
+import Control.Concurrent (ThreadId, myThreadId)
+import Control.Concurrent.MVar (MVar, newMVar, putMVar, takeMVar, withMVar)
+import Control.Exception (
+    SomeException,
+    bracket,
+    catch,
+    displayException,
+    evaluate,
+    finally,
+    mask,
+    mask_,
+    onException,
+    throwIO,
+    try,
+ )
 import Control.Monad (forM_, unless, void, when)
+import qualified Data.ByteString as BS
+import Data.Char (isAlpha, isAlphaNum, toLower)
+import Data.Either (fromRight)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Data.Int (Int64)
+import Data.Int (Int32, Int64)
 import qualified Data.IntMap.Strict as IM
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Data.Time.Calendar (diffDays, fromGregorian)
+import Data.Time.Clock (diffTimeToPicoseconds)
+import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
+import Data.Time.LocalTime (timeOfDayToTime)
+import Data.Typeable (cast)
+import Data.Unique (hashUnique, newUnique)
 import Foreign (
+    FunPtr,
     Ptr,
+    StablePtr,
     alloca,
     allocaBytes,
+    castFunPtr,
     castPtr,
     castPtrToStablePtr,
     castStablePtrToPtr,
     deRefStablePtr,
     fillBytes,
+    freeHaskellFunPtr,
     freeStablePtr,
     newStablePtr,
+    nullFunPtr,
     nullPtr,
     peek,
     poke,
+    with,
     withArray,
  )
 import Foreign.C.ConstPtr (ConstPtr (..))
+import Foreign.C.Types (CDouble (..))
+import GHC.Foreign (withCStringLen)
+import GHC.IO.Encoding (getFileSystemEncoding)
 
 import qualified Database.DuckDB.FFI.V2 as FFI
-import Database.DuckDB.Simple (Query (..))
-import qualified Database.DuckDB.Simple as Duck
-import qualified Database.DuckDB.Simple.Internal as DuckInternal
-import qualified Database.DuckDB.Simple.LogicalRep as DuckLogical
-import Database.DuckDB.Simple.ToField (FieldBinding, toField)
-import Database.DuckDB.Simple.ToRow (ToRow (..))
-import Database.DuckDB.Simple.Types (Null (..))
-import qualified Database.DuckDB.Simple.V2.Registration as DuckReg
 
 import qualified DataFrame.IO.Arrow as DataFrameArrow
 import qualified DataFrame.IO.Arrow.Internal as DataFrameArrowInternal
@@ -91,6 +131,8 @@ import qualified DataFrame.Typed.Freeze as DT
 import DataFrame.Typed.Schema (KnownSchema)
 import DataFrame.Typed.Types (TypedDataFrame)
 
+import DataFrame.Sql (SqlBackend (..), SqlException (..))
+import qualified DataFrame.Sql as Sql
 import DataFrame.Sql.Internal.DuckDB (readAndDestroyError)
 import DataFrame.Sql.Query (
     SqlFragment (..),
@@ -100,98 +142,201 @@ import DataFrame.Sql.Query (
     ToSqlParam (..),
     ToSqlSplice (..),
     ident,
+    sqlLit,
     unsafeRaw,
  )
-import DataFrame.Sql.Quote (sql, sqlFrag, sqlUnchecked)
+import DataFrame.Sql.Quote (ducksql, sql, sqlFrag)
 
 -- * Connection Management
 
--- | Thread-safe DuckDB connection handle with per-connection Arrow slot state.
+data OwnedDuckDB = OwnedDuckDB
+    { ownedEnv :: !FFI.DuckDBV2EnvironmentHandle
+    , ownedInst :: !FFI.DuckDBV2InstanceHandle
+    }
+
+data ScanFunPtrs = ScanFunPtrs
+    { scanBindPtr :: !(FunPtr BindCbRaw)
+    , scanInitPtr :: !(FunPtr InitGlobalCbRaw)
+    , scanExecPtr :: !(FunPtr ExecCbRaw)
+    }
+
+-- | Thread-safe DuckDB V2 connection handle with per-connection Arrow slot
 data Connection = Connection
-    { connRaw :: !Duck.Connection
+    { connHandle :: !FFI.DuckDBV2ConnectionHandle
+    , connFactory :: !FFI.DuckDBV2FactoryHandle
+    , connOwned :: !(Maybe OwnedDuckDB)
+    , connScanName :: !Text
     , connLock :: !(MVar ())
-    , connScanRegistered :: !(IORef Bool)
+    , connInterruptLock :: !(MVar ())
+    , connOwner :: !(IORef (Maybe ThreadId))
+    , connClosed :: !(IORef Bool)
+    , connScanPtrs :: !(IORef (Maybe ScanFunPtrs))
     , connSlots :: !(IORef (Int64, IM.IntMap ArrowSlot))
     }
 
--- | Open a DuckDB connection (use @":memory:"@ for an in-memory database).
+-- | Open a DuckDB connection (use 'openMemory' for an in-memory database).
 open :: FilePath -> IO Connection
-open path = Duck.open path >>= wrapConnection
-
--- | Wrap an existing @duckdb-simple@ 'Duck.Connection'.
-wrapConnection :: Duck.Connection -> IO Connection
-wrapConnection raw = do
+open path = mask $ \restore -> do
+    env <- createEnvironment
+    inst <-
+        restore (createInstance env path)
+            `onException` destroyEnvironment env
+    rawConn <-
+        restore (createConnection inst)
+            `onException` (destroyInstance inst >> destroyEnvironment env)
+    factory <-
+        restore (getConnectionFactory rawConn)
+            `onException` (destroyConnection rawConn >> destroyInstance inst >> destroyEnvironment env)
     lock <- newMVar ()
-    regRef <- newIORef False
+    intLock <- newMVar ()
+    ownerRef <- newIORef Nothing
+    closedRef <- newIORef False
+    scanRef <- newIORef Nothing
     slotsRef <- newIORef (1, IM.empty)
-    pure (Connection raw lock regRef slotsRef)
+    pure
+        ( Connection
+            { connHandle = rawConn
+            , connFactory = factory
+            , connOwned = Just (OwnedDuckDB env inst)
+            , connScanName = "_df_arrow_scan"
+            , connLock = lock
+            , connInterruptLock = intLock
+            , connOwner = ownerRef
+            , connClosed = closedRef
+            , connScanPtrs = scanRef
+            , connSlots = slotsRef
+            }
+        )
 
--- | Access the underlying @duckdb-simple@ 'Duck.Connection' under the lock.
-withRawConnection :: Connection -> (Duck.Connection -> IO a) -> IO a
+-- | Open an in-memory DuckDB connection without magic @":memory:"@ strings.
+openMemory :: IO Connection
+openMemory = open ":memory:"
+
+-- | Wrap an existing @duckdb-ffi@ 'FFI.DuckDBV2ConnectionHandle' (caller
+wrapConnection :: FFI.DuckDBV2ConnectionHandle -> IO Connection
+wrapConnection rawConn = do
+    factory <- getConnectionFactory rawConn
+    u <- (fromIntegral . hashUnique <$> newUnique) :: IO Word
+    lock <- newMVar ()
+    intLock <- newMVar ()
+    ownerRef <- newIORef Nothing
+    closedRef <- newIORef False
+    scanRef <- newIORef Nothing
+    slotsRef <- newIORef (1, IM.empty)
+    pure
+        ( Connection
+            { connHandle = rawConn
+            , connFactory = factory
+            , connOwned = Nothing
+            , connScanName = "_df_arrow_scan_w" <> T.pack (show u)
+            , connLock = lock
+            , connInterruptLock = intLock
+            , connOwner = ownerRef
+            , connClosed = closedRef
+            , connScanPtrs = scanRef
+            , connSlots = slotsRef
+            }
+        )
+
+-- | Run an action while holding the connection lock, rejecting reentrant
+withOpenConn :: Connection -> (Connection -> IO a) -> IO a
+withOpenConn conn action = do
+    me <- myThreadId
+    mOwner <- readIORef (connOwner conn)
+    when (mOwner == Just me) (throwIO ConnectionBusy)
+    mask $ \restore -> do
+        takeMVar (connLock conn)
+        writeIORef (connOwner conn) (Just me)
+        ( do
+                closed <- readIORef (connClosed conn)
+                when closed (throwIO ConnectionClosed)
+                restore (action conn)
+            )
+            `finally` (writeIORef (connOwner conn) Nothing >> putMVar (connLock conn) ())
+
+-- | Access the underlying @duckdb-ffi@ 'FFI.DuckDBV2ConnectionHandle' under the
+withRawConnection ::
+    Connection -> (FFI.DuckDBV2ConnectionHandle -> IO a) -> IO a
 withRawConnection conn action =
-    withMVar (connLock conn) (\() -> action (connRaw conn))
+    withOpenConn conn (action . connHandle)
 
--- | Close a DuckDB connection.
+-- | Interrupt an in-flight query on this connection from another thread. Safe
+interrupt :: Connection -> IO ()
+interrupt conn =
+    withMVar (connInterruptLock conn) $ \() -> do
+        closed <- readIORef (connClosed conn)
+        unless closed $
+            checkV2 "connection_interrupt" $
+                FFI.c_duckdb_v2_connection_interrupt (connHandle conn)
+
+-- | Close a DuckDB connection. Idempotent.
 close :: Connection -> IO ()
-close conn = withMVar (connLock conn) (\() -> Duck.close (connRaw conn))
+close conn = do
+    me <- myThreadId
+    mOwner <- readIORef (connOwner conn)
+    when (mOwner == Just me) (throwIO ConnectionBusy)
+    mask_ $ do
+        takeMVar (connLock conn)
+        writeIORef (connOwner conn) (Just me)
+        withMVar
+            (connInterruptLock conn)
+            ( \() -> do
+                already <- readIORef (connClosed conn)
+                unless already $ do
+                    writeIORef (connClosed conn) True
+                    case connOwned conn of
+                        Nothing ->
+                            -- Caller owns rawConn; do NOT free scan.
+                            pure ()
+                        Just owned -> do
+                            destroyConnection (connHandle conn)
+                            destroyInstance (ownedInst owned)
+                            destroyEnvironment (ownedEnv owned)
+                            mScan <- readIORef (connScanPtrs conn)
+                            case mScan of
+                                Nothing -> pure ()
+                                Just ptrs -> do
+                                    writeIORef (connScanPtrs conn) Nothing
+                                    freeHaskellFunPtr (scanBindPtr ptrs)
+                                    freeHaskellFunPtr (scanInitPtr ptrs)
+                                    freeHaskellFunPtr (scanExecPtr ptrs)
+            )
+            `finally` (writeIORef (connOwner conn) Nothing >> putMVar (connLock conn) ())
 
 -- | Open a DuckDB connection, run an action, and close it afterwards.
 withConnection :: FilePath -> (Connection -> IO a) -> IO a
 withConnection path = bracket (open path) close
 
-foreign import ccall unsafe "df_sql_get_default_conn_ref"
-    c_get_default_conn_ref :: IO (Ptr ())
+-- | Open an in-memory DuckDB connection, run an action, and close it
+withMemoryConnection :: (Connection -> IO a) -> IO a
+withMemoryConnection = bracket openMemory close
 
-foreign import ccall unsafe "df_sql_cas_default_conn_ref"
-    c_cas_default_conn_ref :: Ptr () -> IO (Ptr ())
-
-getDefaultConnectionRef :: IO (IORef (Maybe Connection))
-getDefaultConnectionRef = do
-    ptr <- c_get_default_conn_ref
-    if ptr /= nullPtr
-        then deRefStablePtr (castPtrToStablePtr ptr)
-        else mask_ $ do
-            ref <- newIORef Nothing
-            sp <- newStablePtr ref
-            let cand = castStablePtrToPtr sp
-            winner <- c_cas_default_conn_ref cand
-            if winner == cand
-                then pure ref
-                else do
-                    freeStablePtr sp
-                    deRefStablePtr (castPtrToStablePtr winner)
-
--- | Set the default DuckDB 'Connection' used by 'query' and 'exec'.
+-- | Set the process-wide default SQL connection to this DuckDB 'Connection'.
 setDefaultConnection :: Connection -> IO ()
-setDefaultConnection conn = do
-    ref <- getDefaultConnectionRef
-    atomicModifyIORef' ref (const (Just conn, ()))
+setDefaultConnection = Sql.setDefaultConnection
 
--- | Clear the default DuckDB 'Connection', restoring per-call behavior.
+-- | Clear the process-wide default SQL connection.
 clearDefaultConnection :: IO ()
-clearDefaultConnection = do
-    ref <- getDefaultConnectionRef
-    atomicModifyIORef' ref (const (Nothing, ()))
+clearDefaultConnection = Sql.clearDefaultConnection
 
 -- | Inspect the currently configured default DuckDB 'Connection', if any.
 getDefaultConnection :: IO (Maybe Connection)
-getDefaultConnection = getDefaultConnectionRef >>= readIORef
+getDefaultConnection = do
+    mSome <- Sql.getDefaultConnection
+    pure $ case mSome of
+        Just (Sql.SomeConnection c) -> cast c
+        Nothing -> Nothing
 
 -- | Run an action with a temporary default connection, restoring the previous.
 withDefaultConnection :: Connection -> IO a -> IO a
-withDefaultConnection conn action = do
-    ref <- getDefaultConnectionRef
-    bracket
-        (atomicModifyIORef' ref (Just conn,))
-        (\old -> atomicModifyIORef' ref (const (old, ())))
-        (const action)
+withDefaultConnection = Sql.withDefaultConnection
 
 runOnDefaultConnection :: (Connection -> IO a) -> IO a
 runOnDefaultConnection action = do
     mConn <- getDefaultConnection
     case mConn of
         Just conn -> action conn
-        Nothing -> withConnection ":memory:" action
+        Nothing -> withMemoryConnection action
 
 -- * Query Execution
 
@@ -199,12 +344,62 @@ runOnDefaultConnection action = do
 query :: SqlQuery -> IO DataFrame
 query q = runOnDefaultConnection (`queryWith` q)
 
--- | Execute a 'SqlQuery' on an explicit 'Connection' via Arrow C Stream.
+-- | Execute a 'SqlQuery' on an explicit 'Connection' using
 queryWith :: Connection -> SqlQuery -> IO DataFrame
-queryWith conn q =
-    withMVar (connLock conn) $ \() ->
-        withPreparedQuery conn q $ \renderedSql params ->
-            executeArrowStream (connRaw conn) renderedSql params
+queryWith = queryWithPolicy DataFrameArrow.strictSqlImportPolicy
+
+-- | Execute a 'SqlQuery' on an explicit 'Connection' with an explicit
+queryWithPolicy ::
+    DataFrameArrow.ImportPolicy -> Connection -> SqlQuery -> IO DataFrame
+queryWithPolicy policy conn q =
+    withOpenConn conn $ \c ->
+        withPreparedQuery c q $ \renderedSql params ->
+            executeArrowStreamWith
+                c
+                renderedSql
+                params
+                (DataFrameArrow.fromArrowStreamWith policy)
+
+-- | Stream 'DataFrame' batches in bounded memory from an explicit
+forQueryBatches :: Connection -> SqlQuery -> (DataFrame -> IO ()) -> IO ()
+forQueryBatches = forQueryBatchesWithPolicy DataFrameArrow.strictSqlImportPolicy
+
+-- | Stream 'DataFrame' batches with an explicit 'ImportPolicy'.
+forQueryBatchesWithPolicy ::
+    DataFrameArrow.ImportPolicy ->
+    Connection ->
+    SqlQuery ->
+    (DataFrame -> IO ()) ->
+    IO ()
+forQueryBatchesWithPolicy policy conn q onBatch =
+    withOpenConn conn $ \c ->
+        withPreparedQuery c q $ \renderedSql params ->
+            executeArrowStreamWith
+                c
+                renderedSql
+                params
+                (\s -> DataFrameArrow.forArrowStreamWith policy s onBatch)
+
+-- | Strict left fold over 'DataFrame' batches from an explicit 'Connection'
+foldQueryWith :: Connection -> SqlQuery -> a -> (a -> DataFrame -> IO a) -> IO a
+foldQueryWith = foldQueryWithPolicy DataFrameArrow.strictSqlImportPolicy
+
+-- | Strict left fold over 'DataFrame' batches with an explicit 'ImportPolicy'.
+foldQueryWithPolicy ::
+    DataFrameArrow.ImportPolicy ->
+    Connection ->
+    SqlQuery ->
+    a ->
+    (a -> DataFrame -> IO a) ->
+    IO a
+foldQueryWithPolicy policy conn q z step =
+    withOpenConn conn $ \c ->
+        withPreparedQuery c q $ \renderedSql params ->
+            executeArrowStreamWith
+                c
+                renderedSql
+                params
+                (\s -> DataFrameArrow.foldArrowStreamWith policy s z step)
 
 -- | Execute a 'SqlQuery' and validate the resulting schema against @cols@.
 queryTyped ::
@@ -241,73 +436,234 @@ exec q = runOnDefaultConnection (`execWith` q)
 -- | Execute a DDL/DML statement on an explicit 'Connection'.
 execWith :: Connection -> SqlQuery -> IO ()
 execWith conn q =
-    withMVar (connLock conn) $ \() ->
-        withPreparedQuery conn q $ \renderedSql params -> do
-            _ <- Duck.execute (connRaw conn) (Query renderedSql) (ParamList params)
-            pure ()
+    withOpenConn conn $ \c ->
+        withPreparedQuery c q $ \renderedSql params ->
+            withParsedStatement (connHandle c) renderedSql $ \stmtHandle ->
+                withParamValues (connFactory c) params $ \vals ->
+                    withArray vals $ \valsPtr ->
+                        alloca $ \resPtr -> do
+                            poke resPtr (FFI.DuckDBV2ResultHandle nullPtr)
+                            (`finally` void (FFI.c_duckdb_v2_result_destroy resPtr)) $ do
+                                checkV2 "statement_execute" $
+                                    FFI.c_duckdb_v2_statement_execute
+                                        (connHandle c)
+                                        stmtHandle
+                                        (ConstPtr nullPtr)
+                                        (ConstPtr valsPtr)
+                                        (fromIntegral (length vals))
+                                        resPtr
+                                res <- peek resPtr
+                                alloca $ \rowsPtr ->
+                                    checkV2 "result_drain" $
+                                        FFI.c_duckdb_v2_result_drain res rowsPtr
+
+instance SqlBackend Connection where
+    backendQuery = queryWith
+    backendForBatches = forQueryBatches
+    backendFoldBatches = foldQueryWith
+    backendExec = execWith
 
 -- * Arrow Stream Execution (Preserves Schema on 0-Row Results)
 
-executeArrowStream :: Duck.Connection -> Text -> [FieldBinding] -> IO DataFrame
-executeArrowStream rawConn renderedSql params =
-    bracket (Duck.openStatement rawConn (Query renderedSql)) Duck.closeStatement $ \stmt -> do
-        unless (null params) (Duck.bind stmt params)
-        st <- readIORef (DuckInternal.statementState stmt)
-        case st of
-            DuckInternal.StatementClosed ->
-                fail "dataframe-sql: statement is unexpectedly closed"
-            DuckInternal.StatementOpen{DuckInternal.statementHandle = prepHandle} -> do
-                bindings <- readIORef (DuckInternal.statementBindings stmt)
-                let vals = map snd (IM.toAscList bindings)
-                withArray vals $ \valsPtr ->
-                    alloca $ \resPtr ->
-                        allocaBytes DataFrameArrowInternal.arrowArrayStreamSize $ \streamPtr -> do
-                            poke resPtr (FFI.DuckDBV2ArrowResultHandle nullPtr)
-                            fillBytes streamPtr 0 DataFrameArrowInternal.arrowArrayStreamSize
-                            mask $ \restore ->
-                                ( ( do
-                                        checkV2 "prepared_statement_execute_arrow" $
-                                            FFI.c_duckdb_v2_prepared_statement_execute_arrow
-                                                prepHandle
-                                                (ConstPtr nullPtr)
-                                                (ConstPtr valsPtr)
-                                                (fromIntegral (length vals))
-                                                0
-                                                resPtr
-                                        checkV2 "arrow_result_to_arrow_c_stream" $
-                                            FFI.c_duckdb_v2_arrow_result_to_arrow_c_stream
-                                                resPtr
-                                                (castPtr streamPtr)
-                                        restore (DataFrameArrow.fromArrowStream streamPtr)
-                                  )
-                                    `finally` DataFrameArrowInternal.releaseStreamIfLive
-                                        (castPtr streamPtr)
-                                )
-                                    `finally` void (FFI.c_duckdb_v2_arrow_result_destroy resPtr)
+executeArrowStreamWith ::
+    Connection ->
+    Text ->
+    [SqlParam] ->
+    (Ptr DataFrameArrowInternal.ArrowArrayStream -> IO a) ->
+    IO a
+executeArrowStreamWith conn renderedSql params consumeStream =
+    withParsedStatement (connHandle conn) renderedSql $ \stmtHandle ->
+        withParamValues (connFactory conn) params $ \vals ->
+            withArray vals $ \valsPtr ->
+                alloca $ \resPtr ->
+                    allocaBytes DataFrameArrowInternal.arrowArrayStreamSize $ \streamPtr -> do
+                        poke resPtr (FFI.DuckDBV2ArrowResultHandle nullPtr)
+                        fillBytes streamPtr 0 DataFrameArrowInternal.arrowArrayStreamSize
+                        mask $ \restore ->
+                            ( ( do
+                                    checkV2 "statement_execute_arrow" $
+                                        FFI.c_duckdb_v2_statement_execute_arrow
+                                            (connHandle conn)
+                                            stmtHandle
+                                            (ConstPtr nullPtr)
+                                            (ConstPtr valsPtr)
+                                            (fromIntegral (length vals))
+                                            0
+                                            resPtr
+                                    checkV2 "arrow_result_to_arrow_c_stream" $
+                                        FFI.c_duckdb_v2_arrow_result_to_arrow_c_stream
+                                            resPtr
+                                            (castPtr streamPtr)
+                                    restore (consumeStream (castPtr streamPtr))
+                              )
+                                `finally` DataFrameArrowInternal.releaseStreamIfLive
+                                    (castPtr streamPtr)
+                            )
+                                `finally` void (FFI.c_duckdb_v2_arrow_result_destroy resPtr)
 
--- * Parameter Encoding
+withParsedStatement ::
+    FFI.DuckDBV2ConnectionHandle ->
+    Text ->
+    (FFI.DuckDBV2SqlStatementHandle -> IO a) ->
+    IO a
+withParsedStatement rawConn sqlText action = do
+    let utf8 = TE.encodeUtf8 sqlText
+    when (BS.elem 0 utf8) $
+        throwIO (DuckDBBackendError "parse_sql" "SQL query contains embedded NUL byte")
+    BS.useAsCString utf8 $ \cSql ->
+        alloca $ \iterPtr -> do
+            poke iterPtr (FFI.DuckDBV2StatementIteratorHandle nullPtr)
+            (`finally` void (FFI.c_duckdb_v2_statement_iterator_destroy iterPtr)) $ do
+                checkV2 "parse_sql" $
+                    FFI.c_duckdb_v2_parse_sql rawConn (ConstPtr cSql) 0 iterPtr
+                iter <- peek iterPtr
+                alloca $ \stmtPtr -> do
+                    poke stmtPtr (FFI.DuckDBV2SqlStatementHandle nullPtr)
+                    (`finally` void (FFI.c_duckdb_v2_sql_statement_destroy stmtPtr)) $ do
+                        checkV2 "statement_iterator_next" $
+                            FFI.c_duckdb_v2_statement_iterator_next iter stmtPtr
+                        stmt@(FFI.DuckDBV2SqlStatementHandle rawStmt) <- peek stmtPtr
+                        when (rawStmt == nullPtr) $
+                            throwIO (DuckDBBackendError "parse_sql" "empty SQL query")
+                        alloca $ \extraPtr -> do
+                            poke extraPtr (FFI.DuckDBV2SqlStatementHandle nullPtr)
+                            (`finally` void (FFI.c_duckdb_v2_sql_statement_destroy extraPtr)) $ do
+                                checkV2 "statement_iterator_next" $
+                                    FFI.c_duckdb_v2_statement_iterator_next iter extraPtr
+                                FFI.DuckDBV2SqlStatementHandle rawExtra <- peek extraPtr
+                                when (rawExtra /= nullPtr) $
+                                    throwIO
+                                        ( DuckDBBackendError
+                                            "parse_sql"
+                                            "multi-statement SQL queries are not supported; execute one statement at a time"
+                                        )
+                        action stmt
 
-newtype ParamList = ParamList [FieldBinding]
+-- * Parameter Encoding (DuckDB V2 Values)
 
-instance ToRow ParamList where
-    toRow (ParamList xs) = xs
+withParamValues ::
+    FFI.DuckDBV2FactoryHandle ->
+    [SqlParam] ->
+    ([FFI.DuckDBV2ValueHandle] -> IO a) ->
+    IO a
+withParamValues factory = go []
+  where
+    go acc [] action = action (reverse acc)
+    go acc (p : ps) action =
+        bracket (encodeParam factory p) destroyValue $ \v ->
+            go (v : acc) ps action
 
-encodeParam :: SqlParam -> FieldBinding
-encodeParam ParamNull = toField Null
-encodeParam (ParamBool b) = toField b
-encodeParam (ParamInt64 n) = toField n
-encodeParam (ParamWord64 w) = toField w
-encodeParam (ParamDouble d) = toField d
-encodeParam (ParamText t) = toField t
-encodeParam (ParamBytes bs) = toField bs
-encodeParam (ParamDay d) = toField d
-encodeParam (ParamUTCTime t) = toField t
+destroyValue :: FFI.DuckDBV2ValueHandle -> IO ()
+destroyValue v =
+    alloca $ \p -> do
+        poke p v
+        void (FFI.c_duckdb_v2_value_destroy p)
+
+encodeParam ::
+    FFI.DuckDBV2FactoryHandle -> SqlParam -> IO FFI.DuckDBV2ValueHandle
+encodeParam factory ParamNull =
+    -- Unreachable via withPreparedQuery (which emits inline " NULL "), kept for
+    bracket
+        (createLogicalType factory FFI.DuckDBV2LogicalTypeIdVarchar)
+        destroyLogicalType
+        $ \t ->
+            createValue "value_create_null" $
+                FFI.c_duckdb_v2_value_create_null factory t
+encodeParam factory (ParamBool b) =
+    createValue "value_create_bool" $
+        FFI.c_duckdb_v2_value_create_bool factory (if b then 1 else 0)
+encodeParam factory (ParamInt64 n) =
+    createValue "value_create_bigint" $
+        FFI.c_duckdb_v2_value_create_bigint factory n
+encodeParam factory (ParamWord64 w) =
+    createValue "value_create_ubigint" $
+        FFI.c_duckdb_v2_value_create_ubigint factory w
+encodeParam factory (ParamDouble d) =
+    createValue "value_create_double" $
+        FFI.c_duckdb_v2_value_create_double factory (CDouble d)
+encodeParam factory (ParamText txt) =
+    withDuckStr (TE.encodeUtf8 txt) $ \strPtr ->
+        createValue "value_create_varchar" $
+            FFI.c_duckdb_v2_value_create_varchar factory (ConstPtr strPtr)
+encodeParam factory (ParamBytes bs) =
+    withDuckStr bs $ \strPtr ->
+        createValue "value_create_blob" $
+            FFI.c_duckdb_v2_value_create_blob factory (ConstPtr strPtr)
+encodeParam factory (ParamDay d) = do
+    let rawDays = diffDays d (fromGregorian 1970 1 1)
+    when
+        ( rawDays <= fromIntegral (minBound :: Int32)
+            || rawDays >= fromIntegral (maxBound :: Int32)
+        )
+        $ throwIO
+            ( DuckDBBackendError
+                "value_create_date"
+                ("Day out of DuckDB DATE range: " <> T.pack (show d))
+            )
+    createValue "value_create_date" $
+        FFI.c_duckdb_v2_value_create_date factory (fromIntegral rawDays :: Int32)
+encodeParam factory (ParamUTCTime t) = do
+    let rawMicros :: Integer
+        rawMicros = floor (toRational (utcTimeToPOSIXSeconds t) * 1_000_000)
+    when
+        ( rawMicros <= fromIntegral (minBound :: Int64)
+            || rawMicros >= fromIntegral (maxBound :: Int64)
+        )
+        $ throwIO
+            ( DuckDBBackendError
+                "value_create_timestamp_tz"
+                ("UTCTime out of DuckDB TIMESTAMPTZ range: " <> T.pack (show t))
+            )
+    createValue "value_create_timestamp_tz" $
+        FFI.c_duckdb_v2_value_create_timestamp_tz
+            factory
+            (fromIntegral rawMicros :: Int64)
+encodeParam factory (ParamTimeOfDay tod) = do
+    let rawMicros :: Integer
+        rawMicros = diffTimeToPicoseconds (timeOfDayToTime tod) `div` 1_000_000
+    when (rawMicros < 0 || rawMicros > 86_400_000_000) $
+        throwIO
+            ( DuckDBBackendError
+                "value_create_time"
+                ("TimeOfDay out of DuckDB TIME range: " <> T.pack (show tod))
+            )
+    createValue "value_create_time" $
+        FFI.c_duckdb_v2_value_create_time factory (fromIntegral rawMicros :: Int64)
+encodeParam factory (ParamDiffTime dt) = do
+    let rawMicros :: Integer
+        rawMicros = diffTimeToPicoseconds dt `div` 1_000_000
+    when
+        ( rawMicros < fromIntegral (minBound :: Int64)
+            || rawMicros > fromIntegral (maxBound :: Int64)
+        )
+        $ throwIO
+            ( DuckDBBackendError
+                "value_create_interval"
+                ("DiffTime out of DuckDB INTERVAL microsecond range: " <> T.pack (show dt))
+            )
+    with (FFI.DuckDBV2IntervalT 0 0 (fromIntegral rawMicros :: Int64)) $ \ivPtr ->
+        createValue "value_create_interval" $
+            FFI.c_duckdb_v2_value_create_interval factory (ConstPtr ivPtr)
+
+createValue ::
+    Text ->
+    ( Ptr FFI.DuckDBV2ValueHandle ->
+      Ptr FFI.DuckDBV2ErrorInfoHandle ->
+      IO FFI.DuckDBV2Error
+    ) ->
+    IO FFI.DuckDBV2ValueHandle
+createValue label call =
+    alloca $ \vPtr -> do
+        poke vPtr (FFI.DuckDBV2ValueHandle nullPtr)
+        checkV2 label (call vPtr)
+        peek vPtr
 
 -- * Query Rendering & Scoped In-Memory DataFrame Registration
 
 data ArrowSlot = ArrowSlot
     { slotSchema :: !(Ptr FFI.ArrowSchema)
     , slotArray :: !(Ptr FFI.ArrowArray)
+    , slotRows :: !Int64
     , slotImporters :: !(IORef [IORef (Maybe FFI.DuckDBV2ArrowImporterHandle)])
     }
 
@@ -315,10 +671,11 @@ allocArrowSlot ::
     IORef (Int64, IM.IntMap ArrowSlot) ->
     Ptr FFI.ArrowSchema ->
     Ptr FFI.ArrowArray ->
+    Int64 ->
     IO (Int64, ArrowSlot)
-allocArrowSlot slotsRef sPtr aPtr = do
+allocArrowSlot slotsRef sPtr aPtr nRows = do
     impsRef <- newIORef []
-    let slot = ArrowSlot sPtr aPtr impsRef
+    let slot = ArrowSlot sPtr aPtr nRows impsRef
     slotId <- atomicModifyIORef' slotsRef $ \(nextId, m) ->
         ((nextId + 1, IM.insert (fromIntegral nextId) slot m), nextId)
     pure (slotId, slot)
@@ -338,7 +695,11 @@ lookupArrowSlot slotsRef slotId = do
     case IM.lookup (fromIntegral slotId) m of
         Just slot -> pure slot
         Nothing ->
-            fail ("dataframe-sql: expired or unknown DataFrame slot " ++ show slotId)
+            throwIO
+                ( DuckDBBackendError
+                    "arrow_scan"
+                    ("expired or unknown DataFrame slot " <> T.pack (show slotId))
+                )
 
 destroyImporterRef :: IORef (Maybe FFI.DuckDBV2ArrowImporterHandle) -> IO ()
 destroyImporterRef ref = do
@@ -349,13 +710,12 @@ destroyImporterRef ref = do
             writeIORef ref Nothing
             alloca $ \p -> do
                 poke p imp
-                _ <- FFI.c_duckdb_v2_arrow_importer_destroy p
-                pure ()
+                void (FFI.c_duckdb_v2_arrow_importer_destroy p)
 
 withPreparedQuery ::
     Connection ->
     SqlQuery ->
-    (Text -> [FieldBinding] -> IO a) ->
+    (Text -> [SqlParam] -> IO a) ->
     IO a
 withPreparedQuery conn (SqlQuery parts) action = do
     when (any isTablePart parts) (ensureArrowScanRegistered conn)
@@ -368,12 +728,15 @@ withPreparedQuery conn (SqlQuery parts) action = do
         action (T.concat (reverse chunksRev)) (reverse paramsRev)
     go pIdx chunksRev paramsRev (SqlLit txt : rest) =
         go pIdx (txt : chunksRev) paramsRev rest
+    go pIdx chunksRev paramsRev (SqlParamPart ParamNull : rest) =
+        -- Emit space-delimited untyped SQL NULL so DuckDB infers the target
+        go pIdx (" NULL " : chunksRev) paramsRev rest
     go pIdx chunksRev paramsRev (SqlParamPart param : rest) =
         let placeholder = "$" <> T.pack (show pIdx)
          in go
                 (pIdx + 1)
                 (placeholder : chunksRev)
-                (encodeParam param : paramsRev)
+                (param : paramsRev)
                 rest
     go pIdx chunksRev paramsRev (SqlTablePart df : rest) =
         withArrowTableExpr conn df $ \tableExpr ->
@@ -381,32 +744,175 @@ withPreparedQuery conn (SqlQuery parts) action = do
 
 withArrowTableExpr :: Connection -> DataFrame -> (Text -> IO a) -> IO a
 withArrowTableExpr conn df action = do
-    when (snd (dataframeDimensions df) == 0) $
-        fail "dataframe-sql: cannot splice a 0-column DataFrame into a SQL query"
+    let (nRows, nCols) = dataframeDimensions df
+    when (nCols == 0) $
+        throwIO EmptyTableSplice
     DataFrameArrow.withArrowBatch df $ \schemaPtr arrayPtr ->
         bracket
-            (allocArrowSlot (connSlots conn) (castPtr schemaPtr) (castPtr arrayPtr))
+            ( allocArrowSlot
+                (connSlots conn)
+                (castPtr schemaPtr)
+                (castPtr arrayPtr)
+                (fromIntegral nRows)
+            )
             (uncurry (releaseArrowSlot (connSlots conn)))
             $ \(slotId, _) ->
-                action ("_df_arrow_scan(" <> T.pack (show slotId) <> "::BIGINT)")
+                action (connScanName conn <> "(" <> T.pack (show slotId) <> "::BIGINT)")
+
+-- * Direct V2 Table Function Registration (_df_arrow_scan)
+
+type BindCbRaw =
+    FFI.DuckDBV2FunctionBindInfoHandle ->
+    FFI.DuckDBV2TableFunctionBindInfoHandle ->
+    FFI.DuckDBV2ContextHandle ->
+    Ptr FFI.DuckDBV2ErrorInfoHandle ->
+    IO ()
+
+type InitGlobalCbRaw =
+    FFI.DuckDBV2TableFunctionInitGlobalInfoHandle ->
+    FFI.DuckDBV2ContextHandle ->
+    Ptr FFI.DuckDBV2ErrorInfoHandle ->
+    IO ()
+
+type ExecCbRaw =
+    FFI.DuckDBV2TableFunctionExecInfoHandle ->
+    FFI.DuckDBV2ContextHandle ->
+    Ptr FFI.DuckDBV2ErrorInfoHandle ->
+    IO ()
+
+foreign import ccall "wrapper"
+    mkBindCb :: BindCbRaw -> IO (FunPtr BindCbRaw)
+
+foreign import ccall "wrapper"
+    mkInitGlobalCb :: InitGlobalCbRaw -> IO (FunPtr InitGlobalCbRaw)
+
+foreign import ccall "wrapper"
+    mkExecCb :: ExecCbRaw -> IO (FunPtr ExecCbRaw)
+
+foreign export ccall "df_duckdb_free_stable_ptr"
+    freeOpaqueStablePtr :: Ptr () -> IO ()
+
+foreign import ccall "&df_duckdb_free_stable_ptr"
+    pFreeOpaqueStablePtr :: FunPtr (Ptr () -> IO ())
+
+freeOpaqueStablePtr :: Ptr () -> IO ()
+freeOpaqueStablePtr p =
+    when (p /= nullPtr) $
+        freeStablePtr (castPtrToStablePtr p :: StablePtr ())
+
+setOpaqueState ::
+    ( Ptr FFI.DuckDBV2Opaque ->
+      Ptr FFI.DuckDBV2ErrorInfoHandle ->
+      IO FFI.DuckDBV2Error
+    ) ->
+    a ->
+    IO ()
+setOpaqueState setter val = do
+    sp <- newStablePtr val
+    let opaque =
+            FFI.DuckDBV2Opaque
+                (castPtr (castStablePtrToPtr sp))
+                (FFI.DuckDBV2OpaqueDestroyFn (castFunPtr pFreeOpaqueStablePtr))
+                (FFI.DuckDBV2OpaqueEqualsFn nullFunPtr)
+    with opaque $ \oPtr ->
+        checkV2 "set_opaque_state" (setter oPtr) `onException` freeStablePtr sp
+
+getOpaqueState ::
+    (Ptr (Ptr a) -> Ptr FFI.DuckDBV2ErrorInfoHandle -> IO FFI.DuckDBV2Error) ->
+    IO b
+getOpaqueState getter =
+    alloca $ \pPtr -> do
+        poke pPtr nullPtr
+        checkV2 "get_opaque_state" (getter pPtr)
+        raw <- peek pPtr
+        when (raw == nullPtr) $
+            throwIO (DuckDBBackendError "get_opaque_state" "NULL callback state pointer")
+        deRefStablePtr (castPtrToStablePtr (castPtr raw))
+
+runCallback :: Ptr FFI.DuckDBV2ErrorInfoHandle -> IO () -> IO ()
+runCallback errPtr action =
+    action `catch` \(ex :: SomeException) -> do
+        mBytes <-
+            try @SomeException (evaluate (TE.encodeUtf8 (T.pack (displayException ex))))
+        let msgBytes = fromRight "Haskell callback exception" mBytes
+        void (try @SomeException (reportCallbackErrorBytes errPtr msgBytes))
+
+reportCallbackErrorBytes ::
+    Ptr FFI.DuckDBV2ErrorInfoHandle -> BS.ByteString -> IO ()
+reportCallbackErrorBytes errPtr msgBytes =
+    when (errPtr /= nullPtr) $ do
+        errH@(FFI.DuckDBV2ErrorInfoHandle raw) <- peek errPtr
+        when (raw /= nullPtr) $ do
+            void (FFI.c_duckdb_v2_error_info_set_code errH FFI.DuckDBV2ErrorInputInvalid)
+            withDuckStr msgBytes $ \strPtr ->
+                void (FFI.c_duckdb_v2_error_info_set_text errH (ConstPtr strPtr))
 
 ensureArrowScanRegistered :: Connection -> IO ()
 ensureArrowScanRegistered conn = do
-    already <- readIORef (connScanRegistered conn)
-    unless already $ do
-        let slotsRef = connSlots conn
-            paramSpec =
-                [ DuckReg.parameter
-                    "slot"
-                    (DuckLogical.TypeExpression "BIGINT")
-                ]
-            cbs =
-                (DuckReg.tableCallbacks (arrowScanBind slotsRef) arrowScanExec)
-                    { DuckReg.tableInitGlobalCallback =
-                        Just (arrowScanInitGlobal slotsRef)
-                    }
-        DuckReg.registerTableFunction (connRaw conn) "_df_arrow_scan" paramSpec cbs
-        writeIORef (connScanRegistered conn) True
+    mExisting <- readIORef (connScanPtrs conn)
+    case mExisting of
+        Just _ -> pure ()
+        Nothing -> mask $ \restore -> do
+            let slotsRef = connSlots conn
+                factory = connFactory conn
+            bindFp <-
+                mkBindCb
+                    (\bi tbi ctx err -> runCallback err (arrowScanBind slotsRef bi tbi ctx))
+            initFp <-
+                mkInitGlobalCb
+                    (\ii ctx err -> runCallback err (arrowScanInitGlobal slotsRef ii ctx))
+                    `onException` freeHaskellFunPtr bindFp
+            execFp <-
+                mkExecCb (\ei ctx err -> runCallback err (arrowScanExec ei ctx))
+                    `onException` (freeHaskellFunPtr initFp >> freeHaskellFunPtr bindFp)
+            let freeFps = do
+                    freeHaskellFunPtr bindFp
+                    freeHaskellFunPtr initFp
+                    freeHaskellFunPtr execFp
+            restore
+                ( alloca $ \tfPtr -> do
+                    poke tfPtr (FFI.DuckDBV2TableFunctionHandle nullPtr)
+                    (`finally` void (FFI.c_duckdb_v2_table_function_destroy tfPtr)) $ do
+                        checkV2 "table_function_create" $
+                            FFI.c_duckdb_v2_table_function_create factory tfPtr
+                        tf <- peek tfPtr
+                        withDuckIdent (connScanName conn) $ \namePtr ->
+                            checkV2 "table_function_set_name" $
+                                FFI.c_duckdb_v2_table_function_set_name tf (ConstPtr namePtr)
+                        alloca $ \sigPtr -> do
+                            poke sigPtr (FFI.DuckDBV2FunctionSignatureHandle nullPtr)
+                            checkV2 "table_function_get_signature" $
+                                FFI.c_duckdb_v2_table_function_get_signature tf sigPtr
+                            sig <- peek sigPtr
+                            bracket
+                                (createLogicalType factory FFI.DuckDBV2LogicalTypeIdBigInt)
+                                destroyLogicalType
+                                $ \bigIntType ->
+                                    withDuckIdent "slot" $ \slotIdentPtr ->
+                                        checkV2 "function_signature_add_parameter" $
+                                            FFI.c_duckdb_v2_function_signature_add_parameter
+                                                sig
+                                                (ConstPtr slotIdentPtr)
+                                                bigIntType
+                                                (FFI.DuckDBV2ValueHandle nullPtr)
+                                                FFI.DuckDBV2FunctionParameterKindStandard
+                        checkV2 "table_function_set_bind_callback" $
+                            FFI.c_duckdb_v2_table_function_set_bind_callback
+                                tf
+                                (FFI.DuckDBV2TableFunctionBindCallbackFn (castFunPtr bindFp))
+                        checkV2 "table_function_set_init_global_callback" $
+                            FFI.c_duckdb_v2_table_function_set_init_global_callback
+                                tf
+                                (FFI.DuckDBV2TableFunctionInitGlobalCallbackFn (castFunPtr initFp))
+                        checkV2 "table_function_set_exec_callback" $
+                            FFI.c_duckdb_v2_table_function_set_exec_callback
+                                tf
+                                (FFI.DuckDBV2TableFunctionExecCallbackFn (castFunPtr execFp))
+                        checkV2 "connection_register_table_function" $
+                            FFI.c_duckdb_v2_connection_register_table_function (connHandle conn) tf
+                )
+                `onException` freeFps
+            writeIORef (connScanPtrs conn) (Just (ScanFunPtrs bindFp initFp execFp))
 
 arrowScanBind ::
     IORef (Int64, IM.IntMap ArrowSlot) ->
@@ -443,7 +949,12 @@ arrowScanBind slotsRef bindInfo tableBindInfo ctx = do
                                             tableBindInfo
                                             (ConstPtr namePtr)
                                             colType
-    DuckReg.setCallbackState
+    checkV2 "bind_set_cardinality" $
+        FFI.c_duckdb_v2_table_function_bind_set_cardinality
+            tableBindInfo
+            (fromIntegral (max 0 (slotRows slot)))
+            1
+    setOpaqueState
         (FFI.c_duckdb_v2_function_bind_set_bind_data bindInfo)
         slotId
 
@@ -454,17 +965,19 @@ arrowScanInitGlobal ::
     IO ()
 arrowScanInitGlobal slotsRef initInfo ctx = do
     slotId <-
-        DuckReg.getCallbackState
+        getOpaqueState
             (FFI.c_duckdb_v2_table_function_init_global_get_bind_data initInfo)
     checkV2 "init_global_set_max_threads" $
         FFI.c_duckdb_v2_table_function_init_global_set_max_threads initInfo 1
     slot <- lookupArrowSlot slotsRef slotId
-    imp <- createArrowImporter ctx (slotSchema slot)
-    impRef <- newIORef (Just imp)
-    atomicModifyIORef' (slotImporters slot) $ \xs -> (impRef : xs, ())
+    (imp, impRef) <- mask_ $ do
+        imp' <- createArrowImporter ctx (slotSchema slot)
+        ref <- newIORef (Just imp')
+        atomicModifyIORef' (slotImporters slot) $ \xs -> (ref : xs, ())
+        pure (imp', ref)
     checkV2 "arrow_importer_append" $
         FFI.c_duckdb_v2_arrow_importer_append imp (slotArray slot) 0 1
-    DuckReg.setCallbackState
+    setOpaqueState
         (FFI.c_duckdb_v2_table_function_init_global_set_global_state initInfo)
         impRef
 
@@ -474,7 +987,7 @@ arrowScanExec ::
     IO ()
 arrowScanExec execInfo _ctx = do
     impRef <-
-        DuckReg.getCallbackState
+        getOpaqueState
             (FFI.c_duckdb_v2_table_function_exec_get_global_state execInfo)
     mImp <- readIORef impRef
     case mImp of
@@ -504,14 +1017,144 @@ arrowScanExec execInfo _ctx = do
 -- * Low-Level DuckDB V2 FFI Helpers
 
 checkV2 ::
-    String -> (Ptr FFI.DuckDBV2ErrorInfoHandle -> IO FFI.DuckDBV2Error) -> IO ()
+    Text -> (Ptr FFI.DuckDBV2ErrorInfoHandle -> IO FFI.DuckDBV2Error) -> IO ()
 checkV2 label call =
     alloca $ \errPtr -> do
         poke errPtr (FFI.DuckDBV2ErrorInfoHandle nullPtr)
-        rc <- call errPtr
-        when (rc /= FFI.DuckDBV2ErrorNone) $ do
-            msg <- readAndDestroyError errPtr
-            fail ("dataframe-sql (" ++ label ++ "): " ++ T.unpack msg)
+        (`finally` void (FFI.c_duckdb_v2_error_info_destroy errPtr)) $ do
+            rc <- call errPtr
+            when (rc /= FFI.DuckDBV2ErrorNone) $ do
+                msg <- readAndDestroyError errPtr
+                throwIO (DuckDBBackendError label msg)
+
+withDuckStr :: BS.ByteString -> (Ptr FFI.DuckDBV2Str -> IO a) -> IO a
+withDuckStr bs action =
+    BS.useAsCStringLen bs $ \(ptr, len) ->
+        with (FFI.DuckDBV2Str (ConstPtr ptr) (fromIntegral len)) action
+
+withDuckFilePath :: FilePath -> (Ptr FFI.DuckDBV2Str -> IO a) -> IO a
+withDuckFilePath path action = do
+    when ('\0' `elem` path) $
+        throwIO
+            (DuckDBBackendError "open" "DuckDB file path contains embedded NUL byte")
+    enc <- getFileSystemEncoding
+    withCStringLen enc path $ \(ptr, len) ->
+        with (FFI.DuckDBV2Str (ConstPtr ptr) (fromIntegral len)) action
+
+catalogAliasFromPath :: FilePath -> Text
+catalogAliasFromPath path =
+    let fileName = reverse (takeWhile (\c -> c /= '/' && c /= '\\') (reverse path))
+        stem =
+            case break (== '.') fileName of
+                ("", _) -> fileName
+                (s, _) -> s
+        sanitized = map (\c -> if isAlphaNum c || c == '_' then c else '_') stem
+        prefixed = case sanitized of
+            [] -> "_df_db"
+            (c : _) | isAlpha c || c == '_' -> sanitized
+            _ -> '_' : sanitized
+        lowered = map toLower prefixed
+     in if lowered `elem` ["memory", "temp", "system"]
+            then T.pack ("_df_" ++ prefixed)
+            else T.pack prefixed
+
+withDuckIdent :: Text -> (Ptr FFI.DuckDBV2IdentifierT -> IO a) -> IO a
+withDuckIdent txt action =
+    BS.useAsCStringLen (TE.encodeUtf8 txt) $ \(ptr, len) ->
+        with
+            (FFI.DuckDBV2IdentifierT (FFI.DuckDBV2Str (ConstPtr ptr) (fromIntegral len)))
+            action
+
+createEnvironment :: IO FFI.DuckDBV2EnvironmentHandle
+createEnvironment =
+    alloca $ \p -> do
+        poke p (FFI.DuckDBV2EnvironmentHandle nullPtr)
+        checkV2 "environment_create" (FFI.c_duckdb_v2_environment_create p)
+        peek p
+
+destroyEnvironment :: FFI.DuckDBV2EnvironmentHandle -> IO ()
+destroyEnvironment env =
+    alloca $ \p -> do
+        poke p env
+        void (FFI.c_duckdb_v2_environment_destroy p)
+
+createInstance ::
+    FFI.DuckDBV2EnvironmentHandle -> FilePath -> IO FFI.DuckDBV2InstanceHandle
+createInstance env path = do
+    inst <-
+        alloca $ \p -> do
+            poke p (FFI.DuckDBV2InstanceHandle nullPtr)
+            checkV2 "instance_create" (FFI.c_duckdb_v2_instance_create env p)
+            peek p
+    unless (null path || path == ":memory:") $
+        let alias = catalogAliasFromPath path
+         in withDuckIdent
+                alias
+                ( \aliasPtr ->
+                    withDuckFilePath path $ \pathPtr -> do
+                        checkV2 "instance_attach" $
+                            FFI.c_duckdb_v2_instance_attach
+                                inst
+                                (ConstPtr aliasPtr)
+                                (ConstPtr pathPtr)
+                                (FFI.DuckDBV2AttachOptionsHandle nullPtr)
+                                0
+                        checkV2 "instance_set_default" $
+                            FFI.c_duckdb_v2_instance_set_default inst (ConstPtr aliasPtr)
+                )
+                `onException` destroyInstance inst
+    pure inst
+
+destroyInstance :: FFI.DuckDBV2InstanceHandle -> IO ()
+destroyInstance inst =
+    alloca $ \p -> do
+        poke p inst
+        void (FFI.c_duckdb_v2_instance_destroy p)
+
+createConnection ::
+    FFI.DuckDBV2InstanceHandle -> IO FFI.DuckDBV2ConnectionHandle
+createConnection inst =
+    alloca $ \p -> do
+        poke p (FFI.DuckDBV2ConnectionHandle nullPtr)
+        checkV2 "connection_create" (FFI.c_duckdb_v2_connection_create inst p)
+        peek p
+
+destroyConnection :: FFI.DuckDBV2ConnectionHandle -> IO ()
+destroyConnection c =
+    alloca $ \p -> do
+        poke p c
+        void (FFI.c_duckdb_v2_connection_destroy p)
+
+getConnectionFactory ::
+    FFI.DuckDBV2ConnectionHandle -> IO FFI.DuckDBV2FactoryHandle
+getConnectionFactory c =
+    alloca $ \p -> do
+        poke p (FFI.DuckDBV2FactoryHandle nullPtr)
+        checkV2 "connection_get_factory" (FFI.c_duckdb_v2_connection_get_factory c p)
+        peek p
+
+createLogicalType ::
+    FFI.DuckDBV2FactoryHandle ->
+    FFI.DuckDBV2LogicalTypeId ->
+    IO FFI.DuckDBV2LogicalTypeHandle
+createLogicalType factory typeId =
+    alloca $ \p -> do
+        poke p (FFI.DuckDBV2LogicalTypeHandle nullPtr)
+        checkV2 "factory_create_type_from_id" $
+            FFI.c_duckdb_v2_factory_create_type_from_id
+                factory
+                typeId
+                (ConstPtr nullPtr)
+                (ConstPtr nullPtr)
+                0
+                p
+        peek p
+
+destroyLogicalType :: FFI.DuckDBV2LogicalTypeHandle -> IO ()
+destroyLogicalType t =
+    alloca $ \p -> do
+        poke p t
+        void (FFI.c_duckdb_v2_logical_type_destroy p)
 
 readBindBigIntArg ::
     FFI.DuckDBV2FunctionBindInfoHandle -> FFI.DuckDBIdx -> IO Int64
@@ -542,8 +1185,7 @@ destroyArrowImporter :: FFI.DuckDBV2ArrowImporterHandle -> IO ()
 destroyArrowImporter imp =
     alloca $ \p -> do
         poke p imp
-        _ <- FFI.c_duckdb_v2_arrow_importer_destroy p
-        pure ()
+        void (FFI.c_duckdb_v2_arrow_importer_destroy p)
 
 getImporterSchema ::
     FFI.DuckDBV2ArrowImporterHandle -> IO FFI.DuckDBV2SchemaHandle
@@ -558,8 +1200,7 @@ destroySchema :: FFI.DuckDBV2SchemaHandle -> IO ()
 destroySchema s =
     alloca $ \p -> do
         poke p s
-        _ <- FFI.c_duckdb_v2_schema_destroy p
-        pure ()
+        void (FFI.c_duckdb_v2_schema_destroy p)
 
 getSchemaCount :: FFI.DuckDBV2SchemaHandle -> IO FFI.DuckDBIdx
 getSchemaCount s =

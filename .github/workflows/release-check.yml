@@ -27,12 +27,19 @@ jobs:
           ghc-version: "9.12.2"
           cabal-version: latest
 
+      - name: Install Z3 for dataframe-verify
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends z3
+
       - name: Cache cabal store
         uses: actions/cache@v4
         with:
-          path: ${{ steps.setup.outputs.cabal-store }}
-          key: release-check-ghc-9.12.2-${{ hashFiles('**/*.cabal') }}
-          restore-keys: release-check-ghc-9.12.2-
+          path: |
+            ${{ steps.setup.outputs.cabal-store }}
+            ~/.cache/duckdb-haskell
+          key: v2-release-check-ghc-9.12.2-${{ hashFiles('**/*.cabal') }}
+          restore-keys: v2-release-check-ghc-9.12.2-
 
       - name: Run release compatibility gate
         run: PROJECT=cabal.project.ci ./scripts/release.sh --if-pending

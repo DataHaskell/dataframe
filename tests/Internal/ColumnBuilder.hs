@@ -17,17 +17,18 @@ import Control.Monad (forM_, zipWithM_)
 import Control.Monad.ST (runST, stToIO)
 import Data.Maybe (catMaybes, isNothing)
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
-import Data.Type.Equality (testEquality, (:~:) (Refl))
 import Data.Word (Word8)
 import DataFrame.Internal.Column (
-    Column (BoxedColumn, PackedText, UnboxedColumn),
+    Column (..),
     Columnable,
+    LogicalType (..),
+    ValidityMask (..),
     columnElemIsNull,
-    columnVersionString,
+    columnStorageDescription,
     fromVector,
-    materializePacked,
+    toVector,
+    viewIntColumn,
  )
-import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
 import DataFrame.Internal.Column.Builder (
     ColumnBuilder (appendNull, builderLength, freezeBuilder),
     appendDouble,
@@ -55,7 +56,6 @@ import Test.QuickCheck (
     (.&&.),
     (===),
  )
-import Type.Reflection (typeRep)
 
 -- Build a column by appending each list element (Nothing => appendNull).
 buildIntColumn :: [Maybe Int] -> Column
@@ -99,19 +99,14 @@ expectedColumn xs
     | any isNothing xs = fromVector (VB.fromList xs)
     | otherwise = fromVector (VB.fromList (catMaybes xs))
 
--- Read a text column back as a Maybe list, respecting the bitmap.
+-- Read a text column back as a Maybe list, respecting the validity mask.
 columnTexts :: Column -> [Maybe T.Text]
-columnTexts c@(PackedText _ _) = columnTexts (materializePacked c)
-columnTexts (BoxedColumn mb (v :: VB.Vector b)) =
-    case testEquality (typeRep @b) (typeRep @T.Text) of
-        Just Refl ->
-            [ if maybe True (`bitmapTestBit` i) mb
-                then Just (v VB.! i)
-                else Nothing
-            | i <- [0 .. VB.length v - 1]
-            ]
-        Nothing -> error "columnTexts: not a Text column"
-columnTexts _ = error "columnTexts: not a boxed column"
+columnTexts col = case col of
+    Column LText _ ->
+        map Just (VB.toList (either (error . show) id (toVector @T.Text col)))
+    Column (LNullable LText) _ ->
+        VB.toList (either (error . show) id (toVector @(Maybe T.Text) col))
+    _ -> error "columnTexts: not a Text column"
 
 -- Split a list into arbitrary contiguous chunks (at least one chunk).
 splitsOf :: [a] -> Gen [[a]]
@@ -134,34 +129,32 @@ intAllValidHasNoBitmap :: Test
 intAllValidHasNoBitmap =
     TestCase $
         assertEqual
-            "all-valid int column is Unboxed with no bitmap"
-            "Unboxed"
-            (columnVersionString (buildIntColumn (map Just [1, 2, 3])))
+            "all-valid int column is AllValid:Prim[Int64]"
+            "AllValid:Prim[Int64]"
+            (columnStorageDescription (buildIntColumn (map Just [1, 2, 3])))
 
 intWithNullHasBitmap :: Test
 intWithNullHasBitmap =
     TestCase $
         assertEqual
-            "int column with null is NullableUnboxed"
-            "NullableUnboxed"
-            (columnVersionString (buildIntColumn [Just 1, Nothing]))
+            "int column with null is SomeValid:Prim[Int64]"
+            "SomeValid(nulls=1):Prim[Int64]"
+            (columnStorageDescription (buildIntColumn [Just 1, Nothing]))
 
 intNullSentinelIsZero :: Test
 intNullSentinelIsZero = TestCase $
-    case buildIntColumn [Just 5, Nothing, Just 7] of
-        UnboxedColumn (Just _) (v :: VU.Vector b) ->
-            case testEquality (typeRep @b) (typeRep @Int) of
-                Just Refl -> assertEqual "null slot holds 0" 0 (v VU.! 1)
-                Nothing -> assertFailure "expected an Int column"
-        _ -> assertFailure "expected a nullable unboxed column"
+    case viewIntColumn (buildIntColumn [Just 5, Nothing, Just 7]) of
+        Just (SomeValid _ _, v) ->
+            assertEqual "null slot holds 0" 0 (v VU.! 1)
+        _ -> assertFailure "expected a nullable unboxed int column"
 
 textAllValidHasNoBitmap :: Test
 textAllValidHasNoBitmap =
     TestCase $
         assertEqual
-            "all-valid text column is Boxed with no bitmap"
-            "Boxed"
-            (columnVersionString (buildTextColumn [Just "a", Just "bc"]))
+            "all-valid text column is AllValid:PackedBytes"
+            "AllValid:PackedBytes"
+            (columnStorageDescription (buildTextColumn [Just "a", Just "bc"]))
 
 builderLengthCounts :: Test
 builderLengthCounts = TestCase $ do
@@ -270,8 +263,8 @@ tests =
 prop_intMatchesFromVector :: [Maybe Int] -> Property
 prop_intMatchesFromVector xs =
     buildIntColumn xs === expectedColumn xs
-        .&&. columnVersionString (buildIntColumn xs)
-            === nullableVersion xs "NullableUnboxed" "Unboxed"
+        .&&. columnStorageDescription (buildIntColumn xs)
+            === columnStorageDescription (expectedColumn xs)
 
 prop_doubleMatchesFromVector :: [Maybe Double] -> Property
 prop_doubleMatchesFromVector xs =
@@ -281,8 +274,8 @@ prop_textMatchesFromVector :: [Maybe String] -> Property
 prop_textMatchesFromVector ss =
     let xs = map (fmap T.pack) ss
      in buildTextColumn xs === expectedColumn xs
-            .&&. columnVersionString (buildTextColumn xs)
-                === nullableVersion xs "NullableBoxed" "Boxed"
+            .&&. columnStorageDescription (buildTextColumn xs)
+                === columnStorageDescription (expectedColumn xs)
 
 prop_textSliceMatchesLenientDecode :: [[Word8]] -> Property
 prop_textSliceMatchesLenientDecode fields =
@@ -294,7 +287,7 @@ prop_mergeIntMatchesUnsplit xs = forAll (splitsOf xs) $ \chunks ->
     let merged = concatColumns (map buildIntColumn chunks)
         unsplit = buildIntColumn xs
      in merged === unsplit
-            .&&. columnVersionString merged === columnVersionString unsplit
+            .&&. columnStorageDescription merged === columnStorageDescription unsplit
 
 prop_mergeDoubleMatchesUnsplit :: [Maybe Double] -> Property
 prop_mergeDoubleMatchesUnsplit xs = forAll (splitsOf xs) $ \chunks ->

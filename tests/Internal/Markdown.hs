@@ -16,7 +16,7 @@ import DataFrame.Display.Terminal.PrettyPrint (
     escapeMarkdownCell,
     escapePlainCell,
  )
-import DataFrame.Internal.Column (ensureOptional, fromList)
+import DataFrame.Internal.Column (ensureNullable, fromList)
 import qualified DataFrame.Internal.DataFrame as D
 import Test.HUnit
 
@@ -53,7 +53,7 @@ tests =
         TestCase $ do
             let df =
                     D.fromColumns
-                        [("name", ensureOptional (fromList ["Ada" :: T.Text]))]
+                        [("name", ensureNullable (fromList ["Ada" :: T.Text]))]
                 md = D.toMarkdown df
             assertBool
                 "nullable Text value is missing"
@@ -144,7 +144,7 @@ tests =
             let df =
                     D.fromColumns
                         [ ("x", fromList [1234.5 :: Double, 0.25])
-                        , ("n", ensureOptional (fromList [1000000 :: Int, 42]))
+                        , ("n", ensureNullable (fromList [1000000 :: Int, 42]))
                         , ("m", fromList [Just (1.75 :: Double), Nothing])
                         ]
                 out = D.toTextWith [D.fixed 2, D.thousands ',', D.withNullText "NA"] df

@@ -1,0 +1,4 @@
+sku,customer_age,unit_cost,list_price,discount_pct,is_enterprise
+SKU-CORE-01,42,100.0,125.0,0.12,True
+SKU-PRO-02,68,200.0,250.0,0.10,False
+SKU-STD-03,29,50.0,65.0,0.14,False

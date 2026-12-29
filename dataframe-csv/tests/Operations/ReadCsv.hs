@@ -12,14 +12,12 @@ import qualified Data.Map as M
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import qualified Data.Vector as V
-import qualified Data.Vector.Unboxed as VU
 
 import qualified DataFrame.IO.CSV as D
 
 import Control.Exception (try)
 import Data.Function (on)
 import qualified Data.Proxy as P
-import Data.Type.Equality (testEquality, (:~:) (Refl))
 import DataFrame.IO.CSV (
     CsvParseError (..),
     RaggedRowPolicy (..),
@@ -30,7 +28,6 @@ import DataFrame.IO.CSV (
  )
 import DataFrame.Internal.Column (Column (..))
 import qualified DataFrame.Internal.Column as DI
-import DataFrame.Internal.Column.Bitmap (bitmapTestBit)
 import DataFrame.Internal.DataFrame (
     DataFrame (..),
     columnIndices,
@@ -49,7 +46,6 @@ import System.IO (
     withFile,
  )
 import Test.HUnit
-import Type.Reflection (typeRep)
 
 fixtureDir :: FilePath
 fixtureDir = "./tests/data/unstable_csv/"
@@ -90,25 +86,19 @@ getRowEscaped :: Char -> DataFrame -> Int -> [T.Text]
 getRowEscaped sep df i = V.ifoldr go [] (columns df)
   where
     go :: Int -> Column -> [T.Text] -> [T.Text]
-    go idx c@(PackedText _ _) acc = go idx (DI.materializePacked c) acc
-    go idx c@(MergedColumn _ _) acc = go idx (DI.materializeMerged c) acc
-    go _ (BoxedColumn bm (c :: V.Vector a)) acc = case c V.!? i of
-        Just e -> escapeField sep textRep : acc
-          where
-            isNull = case bm of Just bm' -> not (bitmapTestBit bm' i); Nothing -> False
-            textRep =
-                if isNull
-                    then ""
-                    else case testEquality (typeRep @a) (typeRep @T.Text) of
-                        Just Refl -> e
-                        Nothing -> T.pack (show e)
-        Nothing -> acc
-    go _ (UnboxedColumn bm c) acc = case c VU.!? i of
-        Just e ->
-            let isNull = case bm of Just bm' -> not (bitmapTestBit bm' i); Nothing -> False
-                textRep = if isNull then "" else T.pack (show e)
-             in escapeField sep textRep : acc
-        Nothing -> acc
+    go _ (Column lt pa) acc
+        | i < 0 || i >= DI.arrayLength pa = acc
+        | otherwise = escapeField sep textRep : acc
+      where
+        textRep = case lt of
+            DI.LNullable inner ->
+                case DI.indexLogical lt pa i of
+                    Nothing -> ""
+                    Just e -> formatVal inner e
+            _ -> formatVal lt (DI.indexLogical lt pa i)
+        formatVal :: forall a. (Show a) => DI.LogicalType a -> a -> T.Text
+        formatVal DI.LText t = t
+        formatVal _ x = T.pack (show x)
 
 testFastCsv :: String -> FilePath -> Test
 testFastCsv name csvPath = TestLabel ("fast_roundtrip_" <> name) $ TestCase $ do

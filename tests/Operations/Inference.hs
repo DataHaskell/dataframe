@@ -84,7 +84,7 @@ promoteIntPrefixToDouble =
     let ints = map (T.pack . show) ([1 .. 150] :: [Int])
         beforeParse = ints ++ ["0.5"]
         afterParse = map fromIntegral ([1 .. 150] :: [Int]) ++ [0.5] :: [Double]
-        expected = DI.UnboxedColumn Nothing (VU.fromList afterParse)
+        expected = DI.fromUnboxedVector (VU.fromList afterParse)
         actual =
             D.parseDefault
                 (D.defaultParseOptions{D.sampleSize = 10, D.parseSafe = D.NoSafeRead})
@@ -100,7 +100,7 @@ promoteOverflowPastSample =
             map fromIntegral ([1 .. 30] :: [Int])
                 ++ [1.8446744073709552e19, 1.5] ::
                 [Double]
-        expected = DI.UnboxedColumn Nothing (VU.fromList afterParse)
+        expected = DI.fromUnboxedVector (VU.fromList afterParse)
         actual =
             D.parseDefault
                 (D.defaultParseOptions{D.sampleSize = 10, D.parseSafe = D.NoSafeRead})
@@ -131,7 +131,7 @@ promotionPreservesNulls =
 promotionDemotesToText :: Test
 promotionDemotesToText =
     let beforeParse = map (T.pack . show) ([1 .. 30] :: [Int]) ++ ["abc"]
-        expected = DI.BoxedColumn Nothing (V.fromList beforeParse)
+        expected = DI.fromVector (V.fromList beforeParse)
         actual =
             D.parseDefault
                 (D.defaultParseOptions{D.sampleSize = 10, D.parseSafe = D.NoSafeRead})
@@ -146,8 +146,7 @@ readerPromotesIntColumn = TestCase $ do
                 <> T.intercalate "\n" (map (T.pack . show) ([1 .. 150] :: [Int]))
                 <> "\n0.5\n"
         expected =
-            DI.UnboxedColumn
-                Nothing
+            DI.fromUnboxedVector
                 (VU.fromList (map fromIntegral ([1 .. 150] :: [Int]) ++ [0.5] :: [Double]))
     df <- CSV.fromCsvBytes (BL.fromStrict (TE.encodeUtf8 csv))
     case getColumn "x" df of
@@ -159,7 +158,7 @@ readerCanonicalMissingTokens :: Test
 readerCanonicalMissingTokens = TestCase $ do
     let csv = "x,y\nNA,1\nnan,2\nNothing,3\n ,4\nNULL,5\n"
         expectedX = DI.fromVector (V.fromList (replicate 5 (Nothing :: Maybe T.Text)))
-        expectedY = DI.UnboxedColumn Nothing (VU.fromList ([1 .. 5] :: [Int]))
+        expectedY = DI.fromUnboxedVector (VU.fromList ([1 .. 5] :: [Int]))
     df <- CSV.fromCsvBytes (BL.fromStrict (TE.encodeUtf8 csv))
     case getColumn "x" df of
         Just col -> assertEqual "all-missing column" expectedX col

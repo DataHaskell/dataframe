@@ -4,7 +4,7 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | Coverage tests for Typed CSV I/O, MutableColumn, Options, and engine paths.
+-- | Coverage tests for Typed CSV I/O, Options, and engine paths.
 module Operations.Coverage (tests) where
 
 import Control.Exception (ErrorCall, SomeException, evaluate, try)
@@ -16,9 +16,7 @@ import Data.List.NonEmpty (NonEmpty ((:|)))
 import qualified Data.Map.Strict as M
 import Data.Maybe (isJust)
 import Data.Time.Calendar (Day, fromGregorian)
-import qualified Data.Vector.Mutable as VM
 import qualified Data.Vector.Storable as VS
-import qualified Data.Vector.Unboxed.Mutable as VUM
 import Data.Word (Word8)
 import System.Directory (doesFileExist, removeFile)
 import Test.HUnit
@@ -75,8 +73,6 @@ import DataFrame.IO.CSV (
     writeTsv,
  )
 import qualified DataFrame.IO.CSV.Internal as DInternal
-import DataFrame.IO.Internal.MutableColumn (freezeColumn', writeColumn)
-import DataFrame.Internal.Column (MutableColumn (..))
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.DataFrame (
     DataFrame,
@@ -215,103 +211,7 @@ testTypedCsvIO = TestLabel "cov_typed_csv_io" $ TestCase $ do
             Left _ -> pure ()
             Right _ -> assertFailure "expected Left for schema mismatch"
 
--- 3. DataFrame.IO.Internal.MutableColumn full coverage
-testMutableColumn :: Test
-testMutableColumn = TestLabel "cov_mutable_column" $ TestCase $ do
-    -- Boxed Text: no nulls
-    mvTxt0 <- VM.new 2 :: IO (VM.IOVector T.Text)
-    rT1 <- writeColumn 0 "hello" (MBoxedColumn mvTxt0)
-    rT2 <- writeColumn 1 "world" (MBoxedColumn mvTxt0)
-    assertEqual "boxed text writes" [Right True, Right True] [rT1, rT2]
-    cTxt0 <- freezeColumn' [] (MBoxedColumn mvTxt0)
-    assertEqual "boxed text frozen" (DI.fromList @T.Text ["hello", "world"]) cTxt0
-
-    -- Boxed Text: nullish -> bitmap
-    mvTxt1 <- VM.new 2 :: IO (VM.IOVector T.Text)
-    rTN <- writeColumn 0 "NA" (MBoxedColumn mvTxt1)
-    _ <- writeColumn 1 "ok" (MBoxedColumn mvTxt1)
-    assertEqual "boxed nullish returns Left" (Left "NA") rTN
-    cTxt1 <- freezeColumn' [(0, "NA")] (MBoxedColumn mvTxt1)
-    assertEqual
-        "boxed text nullable"
-        (DI.fromList @(Maybe T.Text) [Nothing, Just "ok"])
-        cTxt1
-
-    -- Boxed Text: non-nullish failure -> Either column
-    mvTxt2 <- VM.new 2 :: IO (VM.IOVector T.Text)
-    _ <- writeColumn 0 "" (MBoxedColumn mvTxt2)
-    _ <- writeColumn 1 "ok" (MBoxedColumn mvTxt2)
-    cTxt2 <- freezeColumn' [(0, "bad")] (MBoxedColumn mvTxt2)
-    assertEqual
-        "boxed text either"
-        (DI.fromList @(Either T.Text T.Text) [Left "bad", Right "ok"])
-        cTxt2
-
-    -- Boxed non-Text fallback
-    mvBoolB <- VM.new 1 :: IO (VM.IOVector Bool)
-    rBB <- writeColumn 0 "True" (MBoxedColumn mvBoolB)
-    assertEqual "boxed non-text fallback" (Left "True") rBB
-
-    -- Unboxed Int: no nulls, nullish bitmap, and Either fallback
-    mvInt0 <- VUM.new 2 :: IO (VUM.IOVector Int)
-    rI1 <- writeColumn 0 "42" (MUnboxedColumn mvInt0)
-    rI2 <- writeColumn 1 "7" (MUnboxedColumn mvInt0)
-    assertEqual "unboxed int writes" [Right True, Right True] [rI1, rI2]
-    cInt0 <- freezeColumn' [] (MUnboxedColumn mvInt0)
-    assertEqual "unboxed int frozen" (DI.fromList @Int [42, 7]) cInt0
-
-    mvInt1 <- VUM.new 2 :: IO (VUM.IOVector Int)
-    rIN <- writeColumn 0 "NA" (MUnboxedColumn mvInt1)
-    _ <- writeColumn 1 "9" (MUnboxedColumn mvInt1)
-    assertEqual "unboxed int null" (Left "NA") rIN
-    cInt1 <- freezeColumn' [(0, "NA")] (MUnboxedColumn mvInt1)
-    assertEqual
-        "unboxed int nullable"
-        (DI.fromList @(Maybe Int) [Nothing, Just 9])
-        cInt1
-
-    mvInt2 <- VUM.new 2 :: IO (VUM.IOVector Int)
-    _ <- writeColumn 0 "oops" (MUnboxedColumn mvInt2)
-    _ <- writeColumn 1 "9" (MUnboxedColumn mvInt2)
-    cInt2 <- freezeColumn' [(0, "oops")] (MUnboxedColumn mvInt2)
-    assertEqual
-        "unboxed int either"
-        (DI.fromList @(Either T.Text Int) [Left "oops", Right 9])
-        cInt2
-
-    -- Unboxed Double: no nulls, nullish bitmap, Either fallback
-    mvDbl0 <- VUM.new 2 :: IO (VUM.IOVector Double)
-    rD1 <- writeColumn 0 "1.5" (MUnboxedColumn mvDbl0)
-    rD2 <- writeColumn 1 "2.5" (MUnboxedColumn mvDbl0)
-    assertEqual "unboxed double writes" [Right True, Right True] [rD1, rD2]
-    cDbl0 <- freezeColumn' [] (MUnboxedColumn mvDbl0)
-    assertEqual "unboxed double frozen" (DI.fromList @Double [1.5, 2.5]) cDbl0
-
-    mvDbl1 <- VUM.new 2 :: IO (VUM.IOVector Double)
-    rDN <- writeColumn 0 "NULL" (MUnboxedColumn mvDbl1)
-    _ <- writeColumn 1 "3.5" (MUnboxedColumn mvDbl1)
-    assertEqual "unboxed double null" (Left "NULL") rDN
-    cDbl1 <- freezeColumn' [(0, "NULL")] (MUnboxedColumn mvDbl1)
-    assertEqual
-        "unboxed double nullable"
-        (DI.fromList @(Maybe Double) [Nothing, Just 3.5])
-        cDbl1
-
-    mvDbl2 <- VUM.new 2 :: IO (VUM.IOVector Double)
-    _ <- writeColumn 0 "bad" (MUnboxedColumn mvDbl2)
-    _ <- writeColumn 1 "3.5" (MUnboxedColumn mvDbl2)
-    cDbl2 <- freezeColumn' [(0, "bad")] (MUnboxedColumn mvDbl2)
-    assertEqual
-        "unboxed double either"
-        (DI.fromList @(Either T.Text Double) [Left "bad", Right 3.5])
-        cDbl2
-
-    -- Unboxed non-Int/Double fallback
-    mvBoolU <- VUM.new 1 :: IO (VUM.IOVector Bool)
-    rBU <- writeColumn 0 "True" (MUnboxedColumn mvBoolU)
-    assertEqual "unboxed bool fallback" (Left "True") rBU
-
--- 4. DataFrame.IO.CSV.Internal.Options builders, predicates, instances
+-- 3. DataFrame.IO.CSV.Internal.Options builders, predicates, instances
 testOptionsCoverage :: Test
 testOptionsCoverage = TestLabel "cov_options" $ TestCase $ do
     -- Separators
@@ -597,7 +497,6 @@ tests :: [Test]
 tests =
     [ testCsvEntryPoints
     , testTypedCsvIO
-    , testMutableColumn
     , testOptionsCoverage
     , testEngineBranches
     ]

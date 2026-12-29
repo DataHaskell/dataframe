@@ -29,12 +29,14 @@ import Data.Type.Equality (TestEquality (..))
 import DataFrame.Internal.Column (
     Column (..),
     Columnable,
-    ensureOptional,
-    finalizeParseResult,
+    ValidityMask (..),
+    ensureNullable,
+    fromUnboxedWithValidity,
     fromVector,
-    materializePacked,
+    packValidityMask,
+    toVector,
  )
-import DataFrame.Internal.Column.Bitmap (Bitmap, bitmapTestBit)
+import DataFrame.Internal.Column.Logical (LogicalType (..), logicalTypeRep)
 import DataFrame.Internal.DataFrame (
     DataFrame (..),
     insertColumn,
@@ -99,23 +101,22 @@ parseDefaults opts df = df{columns = V.imap forCol (columns df)}
          in parseDefault opts{parseSafe = mode, parseSafeOverrides = []} col
 
 parseDefault :: ParseOptions -> Column -> Column
-parseDefault opts (BoxedColumn Nothing (c :: V.Vector a)) =
-    case (typeRep @a) `testEquality` (typeRep @T.Text) of
-        Nothing -> case (typeRep @a) `testEquality` (typeRep @String) of
-            Just Refl -> parseFromExamples opts (V.map T.pack c)
-            Nothing -> BoxedColumn Nothing c
-        Just Refl -> parseFromExamples opts c
-parseDefault opts (BoxedColumn (Just bm) (c :: V.Vector a)) =
-    case (typeRep @a) `testEquality` (typeRep @T.Text) of
-        Nothing -> case (typeRep @a) `testEquality` (typeRep @String) of
-            Just Refl ->
-                parseFromExamples
-                    opts
-                    (V.imap (\i x -> if bitmapTestBit bm i then T.pack x else "") c)
-            Nothing -> BoxedColumn (Just bm) c
-        Just Refl ->
-            parseFromExamples opts (V.imap (\i x -> if bitmapTestBit bm i then x else "") c)
-parseDefault _ column = column
+parseDefault opts col@(Column (lt :: LogicalType a) _) = case lt of
+    LText -> case toVector @T.Text @V.Vector col of
+        Right c -> parseFromExamples opts c
+        Left _ -> col
+    LNullable LText -> case toVector @(Maybe T.Text) @V.Vector col of
+        Right c -> parseFromExamples opts (V.map (fromMaybe "") c)
+        Left _ -> col
+    _ -> case testEquality (logicalTypeRep lt) (typeRep @String) of
+        Just Refl -> case toVector @String @V.Vector col of
+            Right c -> parseFromExamples opts (V.map T.pack c)
+            Left _ -> col
+        Nothing -> case testEquality (logicalTypeRep lt) (typeRep @(Maybe String)) of
+            Just Refl -> case toVector @(Maybe String) @V.Vector col of
+                Right c -> parseFromExamples opts (V.map (maybe "" T.pack) c)
+                Left _ -> col
+            Nothing -> col
 
 parseFromExamples :: ParseOptions -> V.Vector T.Text -> Column
 parseFromExamples opts cols =
@@ -135,7 +136,7 @@ parseFromExamples opts cols =
                         TextAssumption -> handleTextAssumption isNull cols
                         DateAssumption -> handleDateAssumption dfmt isNull cols
                         NoAssumption -> handleNoAssumption dfmt isNull cols
-                 in if mode == MaybeRead then ensureOptional result else result
+                 in if mode == MaybeRead then ensureNullable result else result
   where
     classify p t = if p t then Nothing else Just t
 
@@ -163,13 +164,16 @@ parseUnboxedColumnWithPred ::
     (src -> Bool) ->
     (src -> Maybe a) ->
     V.Vector src ->
-    Maybe (Maybe Bitmap, VU.Vector a)
+    Maybe (ValidityMask, VU.Vector a)
 parseUnboxedColumnWithPred nullValue isNull parser vec = runST $ do
     let n = V.length vec
     values <- VUM.unsafeNew n
     vmask <- VUM.unsafeNew n
     let go !i !anyNull
-            | i >= n = finalizeParseResult values vmask anyNull
+            | i >= n = do
+                vs <- VU.unsafeFreeze values
+                vm <- if anyNull then packValidityMask n vmask else pure AllValid
+                pure (Just (vm, vs))
             | otherwise =
                 let !src = V.unsafeIndex vec i
                  in if isNull src
@@ -189,10 +193,10 @@ parseUnboxedColumnWithPred nullValue isNull parser vec = runST $ do
 -- | Wrap a successful 'parseUnboxedColumnWithPred' result as a 'Column'.
 unboxedOrFallback ::
     (Columnable a, VU.Unbox a) =>
-    Maybe (Maybe Bitmap, VU.Vector a) ->
+    Maybe (ValidityMask, VU.Vector a) ->
     Column ->
     Column
-unboxedOrFallback (Just (mbm, vec)) _ = UnboxedColumn mbm vec
+unboxedOrFallback (Just (vm, vec)) _ = fromUnboxedWithValidity vm vec
 unboxedOrFallback Nothing fallback = fallback
 
 handleBoolAssumption :: (T.Text -> Bool) -> V.Vector T.Text -> Column
@@ -263,12 +267,12 @@ handleNoAssumption ::
 handleNoAssumption dateFormat isNull cols
     | V.all isNull cols =
         fromVector (V.map (const (Nothing :: Maybe T.Text)) cols)
-    | Just (mbm, vec) <- parseUnboxedColumnWithPred False isNull readBool cols =
-        UnboxedColumn mbm vec
-    | Just (mbm, vec) <- parseUnboxedColumnWithPred 0 isNull readInt cols =
-        UnboxedColumn mbm vec
-    | Just (mbm, vec) <- parseUnboxedColumnWithPred 0 isNull readDouble cols =
-        UnboxedColumn mbm vec
+    | Just (vm, vec) <- parseUnboxedColumnWithPred False isNull readBool cols =
+        fromUnboxedWithValidity vm vec
+    | Just (vm, vec) <- parseUnboxedColumnWithPred 0 isNull readInt cols =
+        fromUnboxedWithValidity vm vec
+    | Just (vm, vec) <- parseUnboxedColumnWithPred 0 isNull readDouble cols =
+        fromUnboxedWithValidity vm vec
     | otherwise = case parseBoxedMaybeColumn isNull (parseTimeOpt dateFormat) cols of
         Just (anyNull, vec)
             | anyNull -> fromVector vec
@@ -328,36 +332,27 @@ parseWithTypes resolveMode ts df
         EitherRead -> fromVector (V.map ((readEitherRaw @a) . toStr) col)
 
     asType :: SafeReadMode -> SchemaType -> Column -> Column
-    asType mode st@(SType (_ :: P.Proxy a)) c@(PackedText _ _) =
-        case testEquality (typeRep @a) (typeRep @T.Text) of
-            Just Refl -> c
-            Nothing -> asType mode st (materializePacked c)
-    asType mode (SType (_ :: P.Proxy a)) c@(BoxedColumn _ (col :: V.Vector b)) = case typeRep @a of
-        App t1 _t2 -> case eqTypeRep t1 (typeRep @Maybe) of
-            Just HRefl -> case testEquality (typeRep @a) (typeRep @b) of
-                Just Refl -> c
-                Nothing -> case testEquality (typeRep @T.Text) (typeRep @b) of
-                    Just Refl -> fromVector (V.map (join . (readAsMaybe @a) . T.unpack) col)
-                    Nothing -> fromVector (V.map (join . (readAsMaybe @a) . show) col)
-            Nothing -> case t1 of
-                App t1' _t2' -> case eqTypeRep t1' (typeRep @Either) of
-                    Just HRefl -> case testEquality (typeRep @a) (typeRep @b) of
-                        Just Refl -> c
-                        Nothing -> case testEquality (typeRep @T.Text) (typeRep @b) of
-                            Just Refl -> fromVector (V.map ((readAsEither @a) . T.unpack) col)
-                            Nothing -> fromVector (V.map ((readAsEither @a) . show) col)
-                    Nothing -> case testEquality (typeRep @a) (typeRep @b) of
-                        Just Refl -> c
-                        Nothing -> case testEquality (typeRep @T.Text) (typeRep @b) of
-                            Just Refl -> plainType @a mode col T.unpack
-                            Nothing -> plainType @a mode col show
-                _ -> c
-        _ -> case testEquality (typeRep @a) (typeRep @b) of
-            Just Refl -> c
-            Nothing -> case testEquality (typeRep @T.Text) (typeRep @b) of
-                Just Refl -> plainType @a mode col T.unpack
-                Nothing -> plainType @a mode col show
-    asType _ _ c = c
+    asType mode (SType (_ :: P.Proxy a)) c@(Column (lt :: LogicalType b) _)
+        | Just Refl <- testEquality (typeRep @a) (logicalTypeRep lt) = c
+        | otherwise = case toVector @b @V.Vector c of
+            Left _ -> c
+            Right col -> case typeRep @a of
+                App t1 _t2 -> case eqTypeRep t1 (typeRep @Maybe) of
+                    Just HRefl -> case testEquality (typeRep @T.Text) (logicalTypeRep lt) of
+                        Just Refl -> fromVector (V.map (join . (readAsMaybe @a) . T.unpack) col)
+                        Nothing -> fromVector (V.map (join . (readAsMaybe @a) . show) col)
+                    Nothing -> case t1 of
+                        App t1' _t2' -> case eqTypeRep t1' (typeRep @Either) of
+                            Just HRefl -> case testEquality (typeRep @T.Text) (logicalTypeRep lt) of
+                                Just Refl -> fromVector (V.map ((readAsEither @a) . T.unpack) col)
+                                Nothing -> fromVector (V.map ((readAsEither @a) . show) col)
+                            Nothing -> case testEquality (typeRep @T.Text) (logicalTypeRep lt) of
+                                Just Refl -> plainType @a mode col T.unpack
+                                Nothing -> plainType @a mode col show
+                        _ -> c
+                _ -> case testEquality (typeRep @T.Text) (logicalTypeRep lt) of
+                    Just Refl -> plainType @a mode col T.unpack
+                    Nothing -> plainType @a mode col show
 
 readAsMaybe :: (Read a) => String -> Maybe a
 readAsMaybe s

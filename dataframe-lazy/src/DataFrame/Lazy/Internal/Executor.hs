@@ -33,7 +33,6 @@ import Control.Exception (
     try,
  )
 import Control.Monad (filterM, forM, forM_, unless, void, when)
-import Control.Monad.ST (runST)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as C8
 import qualified Data.ByteString.Internal as BSI
@@ -44,10 +43,8 @@ import qualified Data.Map as M
 import qualified Data.Maybe
 import qualified Data.Set as S
 import qualified Data.Text as T
-import qualified Data.Text.Array as TA
 import Data.Type.Equality (TestEquality (testEquality), type (:~:) (Refl))
 import qualified Data.Vector.Unboxed as VU
-import qualified Data.Vector.Unboxed.Mutable as VUM
 import Data.Word (Word8)
 import DataFrame.IO.CSV (
     CsvBytesReader,
@@ -63,12 +60,6 @@ import qualified DataFrame.IO.Parquet as Parquet
 import DataFrame.IO.Parquet.Thrift (unField)
 import qualified DataFrame.IO.Parquet.Thrift as Thrift
 import qualified DataFrame.Internal.Column as C
-import DataFrame.Internal.Column.Merge (TextChunk (..), packedFromTextChunk)
-import DataFrame.Internal.Data.PackedText (
-    packedLength,
-    packedRowOffsets,
-    packedSlice,
- )
 import qualified DataFrame.Internal.DataFrame as D
 import qualified DataFrame.Internal.Expression as E
 import qualified DataFrame.Lazy.IO.Binary as Bin
@@ -152,13 +143,7 @@ collectStream stream = go []
 
 -- | Concatenate a list of same-schema batches column-by-column in one pass.
 concatBatches :: [D.DataFrame] -> D.DataFrame
-concatBatches [] = D.empty
-concatBatches [df] = df
-concatBatches batches@(first : _) =
-    D.fromColumns
-        [ (name, C.concatManyColumns [D.unsafeGetColumn name b | b <- batches])
-        | name <- D.columnNames first
-        ]
+concatBatches = mconcat
 
 -- | True when every scan leaf is a finite local source.
 isBounded :: PhysicalPlan -> Bool
@@ -430,7 +415,7 @@ buildStream (PhysicalSortMergeJoin jt keyPairs leftPlan rightPlan) = do
     rightDf <- execute rightPlan
     materialized (performJoin jt keyPairs leftDf rightDf)
 
--- | Compact any selection-backed 'PackedText' columns.
+-- | Compact any dictionary- or broadcast-backed columns.
 compactAggregateDF :: D.DataFrame -> D.DataFrame
 compactAggregateDF df =
     D.fromColumns
@@ -438,35 +423,7 @@ compactAggregateDF df =
         | name <- D.columnNames df
         ]
   where
-    compactCol (C.MergedColumn a b) = compactCol (C.materializeMerged (C.MergedColumn a b))
-    compactCol col@(C.PackedText bm p) = case packedRowOffsets p of
-        Just _ -> col
-        Nothing ->
-            let !chunk = runST $ do
-                    let !n = packedLength p
-                        sumBytes !i !tot
-                            | i >= n = tot
-                            | otherwise =
-                                let (_, _, !l) = packedSlice p i
-                                 in sumBytes (i + 1) (tot + l)
-                        !totalBytes = sumBytes 0 0
-                    arr <- TA.new (max 1 totalBytes)
-                    offs <- VUM.unsafeNew (n + 1)
-                    VUM.unsafeWrite offs 0 0
-                    let fill !pos !i
-                            | i >= n = pure ()
-                            | otherwise = do
-                                let (src, !o, !l) = packedSlice p i
-                                    !endP = pos + l
-                                when (l > 0) $ TA.copyI l arr pos src o
-                                VUM.unsafeWrite offs (i + 1) endP
-                                fill endP (i + 1)
-                    fill 0 0
-                    fArr <- TA.unsafeFreeze arr
-                    fOffs <- VU.unsafeFreeze offs
-                    pure (TextChunk fArr totalBytes fOffs bm)
-             in packedFromTextChunk chunk
-    compactCol col = col
+    compactCol (C.Column lt pa) = C.Column lt (C.compactPhysical pa)
 
 -- | One worker's loop: pull shared batches into a per-worker accumulator.
 workerLoop ::
@@ -683,14 +640,12 @@ decomposeMeanAgg name inner =
         E.SomeExpr
             (E.Agg (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) (E.Col @Int cntName))
     finalize df =
-        case (D.unsafeGetColumn sumName df, D.unsafeGetColumn cntName df) of
-            ( C.UnboxedColumn Nothing (sv :: VU.Vector sd)
-                , C.UnboxedColumn Nothing (cv :: VU.Vector sc)
-                )
-                    | Just Refl <- testEquality (typeRep @sd) (typeRep @Double)
-                    , Just Refl <- testEquality (typeRep @sc) (typeRep @Int) ->
-                        let mv = VU.zipWith (\s c -> if c == 0 then 0 / 0 else s / fromIntegral c) sv cv
-                         in Sub.exclude [sumName, cntName] (D.insertColumn name (C.fromUnboxedVector mv) df)
+        case ( C.viewDoubleColumn (D.unsafeGetColumn sumName df)
+             , C.viewIntColumn (D.unsafeGetColumn cntName df)
+             ) of
+            (Just (C.AllValid, sv), Just (C.AllValid, cv)) ->
+                let mv = VU.zipWith (\s c -> if c == 0 then 0 / 0 else s / fromIntegral c) sv cv
+                 in Sub.exclude [sumName, cntName] (D.insertColumn name (C.fromUnboxedVector mv) df)
             _ -> error "decomposeMeanAgg: unexpected accumulator column type"
 
 -- | Scan a Parquet file, directory or glob; each file becomes one batch.
@@ -756,15 +711,14 @@ executeLateMaterializeTopK path metadata widen cfg off n ords = do
         withRowId =
             D.insertColumn
                 "__lazy_row_id"
-                (C.UnboxedColumn Nothing (VU.enumFromN (0 :: Int) totalN))
+                (C.fromUnboxedVector (VU.enumFromN (0 :: Int) totalN))
                 narrowDf
         filtered = case scanPushdownPredicate cfg of
             Nothing -> withRowId
             Just p -> Sub.filter p withRowId
         winners = Perm.topBy off n ords filtered
-        winIds = case D.unsafeGetColumn "__lazy_row_id" winners of
-            C.UnboxedColumn Nothing (v :: VU.Vector t)
-                | Just Refl <- testEquality (typeRep @t) (typeRep @Int) -> v
+        winIds = case C.viewIntColumn (D.unsafeGetColumn "__lazy_row_id" winners) of
+            Just (C.AllValid, v) -> v
             _ -> VU.empty
         fullOpts =
             Parquet.defaultParquetReadOptions

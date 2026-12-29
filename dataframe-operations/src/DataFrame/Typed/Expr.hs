@@ -113,12 +113,13 @@ import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (Columnable)
-import DataFrame.Internal.Column.Types (Promote, PromoteDiv)
 import DataFrame.Internal.Expression (
     BinOpId (..),
     BinUDF (..),
     Expr (..),
     OpRef (..),
+    Promote,
+    PromoteDiv,
  )
 import DataFrame.Internal.Expression.Operators.Nullable (
     BaseType,

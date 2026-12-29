@@ -27,12 +27,9 @@ import qualified Data.Text as T
 import qualified Data.Vector as V
 
 import Control.Exception (ErrorCall (..), throwIO)
-import Data.Bits (shiftR)
 import Data.Maybe (isJust)
 import Data.Time (Day)
 import Data.Type.Equality (testEquality)
-import qualified Data.Vector.Unboxed as VU
-import Data.Word (Word8)
 import Type.Reflection (typeRep)
 
 import DataFrame.IO.CSV.Internal.Options (
@@ -43,7 +40,7 @@ import DataFrame.IO.CSV.Internal.Options (
  )
 import DataFrame.IO.CSV.Internal.Passes
 import DataFrame.IO.CSV.Internal.Slice (extractField)
-import DataFrame.Internal.Column (Column (BoxedColumn), ensureOptional)
+import DataFrame.Internal.Column (Column, ensureNullable, mkAllNullColumn)
 import DataFrame.Internal.Column.Encode (dictCompactColumn)
 import DataFrame.Operations.Typing (
     ParseOptions (..),
@@ -188,14 +185,11 @@ schemaError name t i =
 
 -- | The all-null column an all-null range resolves to (Maybe Text).
 allNullColumn :: Int -> Column
-allNullColumn n =
-    BoxedColumn
-        (Just (VU.replicate ((n + 7) `shiftR` 3) (0 :: Word8)))
-        (V.replicate n (errorWithoutStackTrace "allNullColumn: null slot" :: T.Text))
+allNullColumn = mkAllNullColumn @T.Text
 
 -- | 'MaybeRead' columns keep their Maybe-ness even when fully valid.
 finishMode :: SafeReadMode -> Column -> Column
-finishMode MaybeRead = ensureOptional
+finishMode MaybeRead = ensureNullable
 finishMode _ = id
 
 -- | Build one column sequentially over the full row range.

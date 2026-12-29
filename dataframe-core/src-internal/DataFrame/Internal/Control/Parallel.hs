@@ -29,6 +29,8 @@ module DataFrame.Internal.Control.Parallel (
     concatUnboxed,
     concatBoxed,
     parGenerateUnboxedST,
+    parGenerateUnboxed,
+    parGenerateUnboxedInline,
 ) where
 
 import Control.Monad (when)
@@ -270,3 +272,23 @@ parGenerateUnboxedST !threshold !n fillSlice
                     fillSlice mv lo hi
                     pure mv
 {-# INLINE parGenerateUnboxedST #-}
+
+-- | Parallel unboxed 'VU.generate', one contiguous chunk per capability.
+parGenerateUnboxed :: (VU.Unbox c) => Int -> (Int -> c) -> VU.Vector c
+parGenerateUnboxed n f = parGenerateUnboxedST parThreshold n (fillGenerate f)
+{-# NOINLINE parGenerateUnboxed #-}
+
+fillGenerate ::
+    (VU.Unbox c) => (Int -> c) -> VUM.MVector s c -> Int -> Int -> ST s ()
+fillGenerate f mv !lo !hi =
+    let !len = hi - lo
+        go !j
+            | j >= len = pure ()
+            | otherwise = VUM.unsafeWrite mv j (f (lo + j)) >> go (j + 1)
+     in go 0
+{-# INLINE fillGenerate #-}
+
+parGenerateUnboxedInline :: (VU.Unbox c) => Int -> (Int -> c) -> VU.Vector c
+parGenerateUnboxedInline n f =
+    parGenerateUnboxedST parThreshold n (fillGenerate f)
+{-# INLINE parGenerateUnboxedInline #-}

@@ -9,52 +9,68 @@ module DataFrame.Sql.Internal.DuckDB (
 import Control.Exception (bracket, finally)
 import Control.Monad (void)
 import qualified Data.ByteString as BS
-import Data.IORef (readIORef)
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Foreign (Ptr, alloca, nullPtr, peek, poke)
 import Foreign.C.ConstPtr (ConstPtr (..))
 
 import qualified Database.DuckDB.FFI.V2 as FFI
-import qualified Database.DuckDB.Simple as Duck
-import qualified Database.DuckDB.Simple.Internal as DuckInternal
 
--- | Validate single-statement SQL syntax using DuckDB's native parser.
+-- | Validate single-statement SQL syntax using DuckDB's native V2 parser.
 validateSql :: Text -> IO (Either Text ())
 validateSql sqlText =
     let utf8 = TE.encodeUtf8 sqlText
      in if BS.elem 0 utf8
             then pure (Left "SQL query contains an embedded NUL byte")
-            else bracket (Duck.open ":memory:") Duck.close $ \conn -> do
-                st <- readIORef (DuckInternal.connectionState conn)
-                case st of
-                    DuckInternal.ConnectionClosed ->
-                        pure (Left "validator DuckDB connection is closed")
-                    DuckInternal.ConnectionOpen
-                        { DuckInternal.connectionHandle = connHandle
-                        } ->
-                            BS.useAsCString utf8 $ \cSql ->
-                                alloca $ \iterPtr ->
-                                    alloca $ \errPtr -> do
-                                        poke
-                                            iterPtr
-                                            (FFI.DuckDBV2StatementIteratorHandle nullPtr)
-                                        poke
-                                            errPtr
-                                            (FFI.DuckDBV2ErrorInfoHandle nullPtr)
-                                        (`finally` void (FFI.c_duckdb_v2_statement_iterator_destroy iterPtr)) $ do
-                                            rc <-
-                                                FFI.c_duckdb_v2_parse_sql
-                                                    connHandle
-                                                    (ConstPtr cSql)
-                                                    0
-                                                    iterPtr
-                                                    errPtr
-                                            if rc == FFI.DuckDBV2ErrorNone
-                                                then do
-                                                    iter <- peek iterPtr
-                                                    drainIterator iter errPtr
-                                                else Left <$> readAndDestroyError errPtr
+            else withTempMemoryConnection $ \connHandle ->
+                BS.useAsCString utf8 $ \cSql ->
+                    alloca $ \iterPtr ->
+                        alloca $ \errPtr -> do
+                            poke iterPtr (FFI.DuckDBV2StatementIteratorHandle nullPtr)
+                            poke errPtr (FFI.DuckDBV2ErrorInfoHandle nullPtr)
+                            (`finally` void (FFI.c_duckdb_v2_statement_iterator_destroy iterPtr)) $ do
+                                rc <-
+                                    FFI.c_duckdb_v2_parse_sql
+                                        connHandle
+                                        (ConstPtr cSql)
+                                        0
+                                        iterPtr
+                                        errPtr
+                                if rc == FFI.DuckDBV2ErrorNone
+                                    then do
+                                        iter <- peek iterPtr
+                                        drainIterator iter errPtr
+                                    else Left <$> readAndDestroyError errPtr
+
+withTempMemoryConnection ::
+    (FFI.DuckDBV2ConnectionHandle -> IO (Either Text ())) ->
+    IO (Either Text ())
+withTempMemoryConnection action =
+    alloca $ \envPtr ->
+        alloca $ \instPtr ->
+            alloca $ \connPtr ->
+                alloca $ \errPtr -> do
+                    poke envPtr (FFI.DuckDBV2EnvironmentHandle nullPtr)
+                    poke instPtr (FFI.DuckDBV2InstanceHandle nullPtr)
+                    poke connPtr (FFI.DuckDBV2ConnectionHandle nullPtr)
+                    poke errPtr (FFI.DuckDBV2ErrorInfoHandle nullPtr)
+                    (`finally` void (FFI.c_duckdb_v2_environment_destroy envPtr)) $ do
+                        rcE <- FFI.c_duckdb_v2_environment_create envPtr errPtr
+                        if rcE /= FFI.DuckDBV2ErrorNone
+                            then Left <$> readAndDestroyError errPtr
+                            else do
+                                env <- peek envPtr
+                                (`finally` void (FFI.c_duckdb_v2_instance_destroy instPtr)) $ do
+                                    rcI <- FFI.c_duckdb_v2_instance_create env instPtr errPtr
+                                    if rcI /= FFI.DuckDBV2ErrorNone
+                                        then Left <$> readAndDestroyError errPtr
+                                        else do
+                                            inst <- peek instPtr
+                                            (`finally` void (FFI.c_duckdb_v2_connection_destroy connPtr)) $ do
+                                                rcC <- FFI.c_duckdb_v2_connection_create inst connPtr errPtr
+                                                if rcC /= FFI.DuckDBV2ErrorNone
+                                                    then Left <$> readAndDestroyError errPtr
+                                                    else peek connPtr >>= action
 
 drainIterator ::
     FFI.DuckDBV2StatementIteratorHandle ->

@@ -1,5 +1,6 @@
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -20,7 +21,6 @@ import qualified Data.Text.Array as TA
 import Data.Text.Internal (Text (Text))
 import Data.Time.Clock (UTCTime)
 import Data.Type.Equality (TestEquality (..), (:~:) (Refl))
-import qualified Data.Vector as VB
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word8)
 import DataFrame.IO.Parquet.Thrift
@@ -34,19 +34,9 @@ import DataFrame.IO.Utils.RandomAccess (
  )
 import DataFrame.Internal.Column (
     Column (..),
-    Columnable,
     columnTypeString,
-    hasElemType,
  )
-import DataFrame.Internal.Column.Bitmap (
-    Bitmap,
-    bitmapTestBit,
- )
-import DataFrame.Internal.Data.PackedText (
-    PackedTextData (..),
-    offAt,
-    selAt,
- )
+import qualified DataFrame.Internal.Column as DI
 import Foreign (plusPtr)
 import GHC.Float (castDoubleToWord64, castFloatToWord32)
 import Pinch (enum, putField)
@@ -60,78 +50,88 @@ data Encoder s = Encoder
     , finishValues :: !(MemoryBuffer s -> Int -> ST s Int)
     }
 
-buildEncoder :: Column -> ST s (Encoder s)
-buildEncoder col
-    | hasElemType @Int32 col =
+buildEncoder :: forall s. Column -> ST s (Encoder s)
+buildEncoder col@(Column lt0 pa) = case lt0 of
+    DI.LNullable inner -> dispatch inner pa
+    _ -> dispatch lt0 pa
+  where
+    dispatch :: forall a. DI.LogicalType a -> DI.PhysicalArray -> ST s (Encoder s)
+    dispatch (DI.LPrimitive DI.PInt32) p =
         pure $
             scalarEncoder
                 (INT32 enum)
                 Nothing
                 Nothing
-                ( unboxedColumnWriter @Int32
-                    col
-                    (\buffer pos v -> write32 buffer pos (fromIntegral v))
+                ( primWriter p $ \case
+                    DI.PrimI32 v -> \buffer pos row -> write32 buffer pos (fromIntegral (VU.unsafeIndex v row))
+                    _ -> mismatch
                 )
-    | hasElemType @Int64 col =
+    dispatch (DI.LPrimitive DI.PInt64) p =
         pure $
             scalarEncoder
                 (INT64 enum)
                 Nothing
                 Nothing
-                ( unboxedColumnWriter @Int64
-                    col
-                    (\buffer pos v -> write64 buffer pos (fromIntegral v))
+                ( primWriter p $ \case
+                    DI.PrimI64 v -> \buffer pos row -> write64 buffer pos (fromIntegral (VU.unsafeIndex v row))
+                    _ -> mismatch
                 )
     -- Int is 32 or 64 bit by platform, so always write 64-bit integers.
-    | hasElemType @Int col =
+    dispatch (DI.LPrimitive DI.PInt) p =
         pure $
             scalarEncoder
                 (INT64 enum)
                 Nothing
                 Nothing
-                ( unboxedColumnWriter @Int
-                    col
-                    (\buffer pos v -> write64 buffer pos (fromIntegral v))
+                ( primWriter p $ \case
+                    DI.PrimI64 v -> \buffer pos row -> write64 buffer pos (fromIntegral (VU.unsafeIndex v row))
+                    _ -> mismatch
                 )
-    | hasElemType @Integer col =
-        pure $
-            scalarEncoder
-                (INT64 enum)
-                Nothing
-                Nothing
-                (columnWriter @Integer col writeInteger64At)
-    | hasElemType @Float col =
+    dispatch (DI.LPrimitive DI.PFloat) p =
         pure $
             scalarEncoder
                 (FLOAT enum)
                 Nothing
                 Nothing
-                ( unboxedColumnWriter @Float
-                    col
-                    (\buffer pos v -> write32 buffer pos (castFloatToWord32 v))
+                ( primWriter p $ \case
+                    DI.PrimF32 v -> \buffer pos row -> write32 buffer pos (castFloatToWord32 (VU.unsafeIndex v row))
+                    _ -> mismatch
                 )
-    | hasElemType @Double col =
+    dispatch (DI.LPrimitive DI.PDouble) p =
         pure $
             scalarEncoder
                 (DOUBLE enum)
                 Nothing
                 Nothing
-                ( unboxedColumnWriter @Double
-                    col
-                    (\buffer pos v -> write64 buffer pos (castDoubleToWord64 v))
+                ( primWriter p $ \case
+                    DI.PrimF64 v -> \buffer pos row -> write64 buffer pos (castDoubleToWord64 (VU.unsafeIndex v row))
+                    _ -> mismatch
                 )
-    | hasElemType @Bool col = boolEncoder col
-    | hasElemType @T.Text col = pure (textEncoder col)
-    | hasElemType @UTCTime col = pure (timestampEncoder col)
-    | otherwise =
-        error ("writeParquet: unsupported column type " <> columnTypeString col)
-  where
+    dispatch (DI.LPrimitive DI.PBool) p = boolEncoder col p
+    dispatch DI.LText p = pure (textEncoder col p)
+    dispatch lt p
+        | Just Refl <- testEquality (DI.logicalTypeRep lt) (typeRep @Integer) =
+            pure $
+                scalarEncoder
+                    (INT64 enum)
+                    Nothing
+                    Nothing
+                    (logicalWriter lt p writeInteger64At)
+        | Just Refl <- testEquality (DI.logicalTypeRep lt) (typeRep @UTCTime) =
+            pure (timestampEncoder lt p)
+        | otherwise =
+            error ("writeParquet: unsupported column type " <> columnTypeString col)
+
     write32 buffer pos value = do
         writeWord32At buffer pos value
         pure (pos + 4)
     write64 buffer pos value = do
         writeWord64At buffer pos value
         pure (pos + 8)
+    mismatch :: MemoryBuffer s -> Int -> Int -> ST s Int
+    mismatch =
+        error
+            ("writeParquet: incompatible column representation for " <> columnTypeString col)
 
 type ColumnWriter s = MemoryBuffer s -> Int -> Int -> ST s (Int, Bool)
 
@@ -144,64 +144,43 @@ scalarEncoder ::
 scalarEncoder tt conv logical encode =
     Encoder tt conv logical encode (\_ pos -> pure pos)
 
--- | Encode a column whose element type has no 'VU.Unbox' instance.
-columnWriter ::
-    forall a s.
-    (Columnable a) =>
-    Column ->
+primWriter ::
+    DI.PhysicalArray ->
+    (DI.PrimitiveBuffer -> MemoryBuffer s -> Int -> Int -> ST s Int) ->
+    ColumnWriter s
+primWriter pa mkWrite =
+    let vm = DI.arrayValidity pa
+     in case DI.arrayStorage (DI.materializeWrappers pa) of
+            DI.EmptyStorage -> \_ pos _ -> pure (pos, False)
+            DI.PrimitiveStorage pb ->
+                let writeRow = mkWrite pb
+                 in \buffer pos row ->
+                        if DI.validityIsValidAt vm row
+                            then do
+                                pos' <- writeRow buffer pos row
+                                pure (pos', True)
+                            else pure (pos, False)
+            _ -> error "writeParquet: expected PrimitiveStorage"
+{-# INLINE primWriter #-}
+
+logicalWriter ::
+    DI.LogicalType a ->
+    DI.PhysicalArray ->
     (MemoryBuffer s -> Int -> a -> ST s Int) ->
     ColumnWriter s
-columnWriter = columnWriterWith Nothing
-{-# INLINE columnWriter #-}
+logicalWriter lt pa writeVal =
+    let vm = DI.arrayValidity pa
+        paValid = pa{DI.arrayValidity = DI.AllValid}
+     in \buffer pos row ->
+            if DI.validityIsValidAt vm row
+                then do
+                    pos' <- writeVal buffer pos (DI.indexLogical lt paValid row)
+                    pure (pos', True)
+                else pure (pos, False)
+{-# INLINE logicalWriter #-}
 
--- | Encode a column whose element type has a 'VU.Unbox' instance.
-unboxedColumnWriter ::
-    forall a s.
-    (Columnable a, VU.Unbox a) =>
-    Column ->
-    (MemoryBuffer s -> Int -> a -> ST s Int) ->
-    ColumnWriter s
-unboxedColumnWriter = columnWriterWith (Just VU.unsafeIndex)
-{-# INLINE unboxedColumnWriter #-}
-
-columnWriterWith ::
-    forall a s.
-    (Columnable a) =>
-    Maybe (VU.Vector a -> Int -> a) ->
-    Column ->
-    (MemoryBuffer s -> Int -> a -> ST s Int) ->
-    ColumnWriter s
-columnWriterWith unboxedIndex col writePrim = case col of
-    BoxedColumn bitmap (values :: VB.Vector b) ->
-        case testEquality (typeRep @a) (typeRep @b) of
-            Just Refl -> writeFrom bitmap (VB.unsafeIndex values)
-            Nothing -> mismatch
-    UnboxedColumn bitmap (values :: VU.Vector b) ->
-        case testEquality (typeRep @a) (typeRep @b) of
-            Just Refl ->
-                writeFrom
-                    bitmap
-                    (maybe (VU.unsafeIndex values) ($ values) unboxedIndex)
-            Nothing -> mismatch
-    _ -> mismatch
-  where
-    writeFrom bitmap at buffer pos row
-        | isPresent bitmap row = do
-            pos' <- writePrim buffer pos (at row)
-            pure (pos', True)
-        | otherwise = pure (pos, False)
-    mismatch =
-        error
-            ("writeParquet: incompatible column representation for " <> columnTypeString col)
-{-# INLINE columnWriterWith #-}
-
-isPresent :: Maybe Bitmap -> Int -> Bool
-isPresent Nothing _ = True
-isPresent (Just bitmap) row = bitmapTestBit bitmap row
-{-# INLINE isPresent #-}
-
-boolEncoder :: Column -> ST s (Encoder s)
-boolEncoder col = do
+boolEncoder :: Column -> DI.PhysicalArray -> ST s (Encoder s)
+boolEncoder col pa = do
     bitsRef <- newSTRef (0 :: Word8)
     countRef <- newSTRef (0 :: Int)
     let addBit buffer pos value = do
@@ -233,17 +212,22 @@ boolEncoder col = do
             writeSTRef bitsRef 0
             writeSTRef countRef 0
             pure pos'
+        writeBool = primWriter pa $ \case
+            DI.PrimBit bs -> \buffer pos row -> addBit buffer pos (DI.testBitSlice bs row)
+            _ ->
+                error
+                    ("writeParquet: incompatible bool representation for " <> columnTypeString col)
     pure
         ( Encoder
             (BOOLEAN enum)
             Nothing
             Nothing
-            (unboxedColumnWriter @Bool col addBit)
+            writeBool
             finish
         )
 
-textEncoder :: Column -> Encoder s
-textEncoder col =
+textEncoder :: Column -> DI.PhysicalArray -> Encoder s
+textEncoder _col pa =
     Encoder
         (BYTE_ARRAY enum)
         (Just (UTF8 enum))
@@ -251,27 +235,33 @@ textEncoder col =
         writePresent
         (\_ pos -> pure pos)
   where
-    writePresent = case col of
-        BoxedColumn bitmap (values :: VB.Vector a) ->
-            case testEquality (typeRep @T.Text) (typeRep @a) of
-                Just Refl -> writeBoxed bitmap values
-                Nothing -> mismatch
-        PackedText bitmap packed -> writePacked bitmap packed
-        _ -> mismatch
-    writeBoxed bitmap values buffer pos row
-        | isPresent bitmap row = do
-            let Text bytes offset count = VB.unsafeIndex values row
-            pos' <- writeTextSlice buffer pos bytes offset count
-            pure (pos', True)
-        | otherwise = pure (pos, False)
-    writePacked bitmap packed buffer pos row
-        | isPresent bitmap row = do
-            let baseRow = maybe row (`selAt` row) packed.ptSel
-                start = offAt packed.ptOffsets baseRow
-                end = offAt packed.ptOffsets (baseRow + 1)
-            pos' <- writeTextSlice buffer pos packed.ptBytes start (end - start)
-            pure (pos', True)
-        | otherwise = pure (pos, False)
+    vm = DI.arrayValidity pa
+    writePresent = case DI.arrayStorage pa of
+        DI.EmptyStorage -> \_ pos _ -> pure (pos, False)
+        DI.PackedBytesStorage pb -> \buffer pos row ->
+            if DI.validityIsValidAt vm row
+                then do
+                    let (bytes, start, count) = DI.packedBytesSlice pb row
+                    pos' <- writeTextSlice buffer pos bytes start count
+                    pure (pos', True)
+                else pure (pos, False)
+        DI.DictionaryStorage ixs _ vals
+            | DI.PackedBytesStorage pb <- DI.arrayStorage vals -> \buffer pos row ->
+                if DI.validityIsValidAt vm row
+                    then do
+                        let (bytes, start, count) = DI.packedBytesSlice pb (DI.indexVecAt ixs row)
+                        pos' <- writeTextSlice buffer pos bytes start count
+                        pure (pos', True)
+                    else pure (pos, False)
+        _ ->
+            let paValid = pa{DI.arrayValidity = DI.AllValid}
+             in \buffer pos row ->
+                    if DI.validityIsValidAt vm row
+                        then do
+                            let Text bytes offset count = DI.indexLogical DI.LText paValid row
+                            pos' <- writeTextSlice buffer pos bytes offset count
+                            pure (pos', True)
+                        else pure (pos, False)
     writeTextSlice buffer pos bytes offset count = do
         writeSTRef buffer.positionRef pos
         _ <- ensureCapacity buffer (pos + 4 + count)
@@ -280,19 +270,26 @@ textEncoder col =
         withMutableByteArrayContents arr $ \ptr ->
             TA.copyToPointer bytes offset (ptr `plusPtr` (pos + 4)) count
         pure (pos + 4 + count)
-    mismatch =
-        error
-            ("writeParquet: incompatible text representation for " <> columnTypeString col)
 
-timestampEncoder :: Column -> Encoder s
-timestampEncoder col =
+timestampEncoder :: DI.LogicalType UTCTime -> DI.PhysicalArray -> Encoder s
+timestampEncoder lt pa =
     Encoder
         (INT64 enum)
         (Just (TIMESTAMP_MICROS enum))
         (Just timestampLogical)
-        (columnWriter @UTCTime col writeMicros)
+        writeTimestamp
         (\_ pos -> pure pos)
   where
+    writeTimestamp = case DI.arrayStorage (DI.materializeWrappers pa) of
+        DI.PrimitiveStorage (DI.PrimI64 v) ->
+            let vm = DI.arrayValidity pa
+             in \buffer pos row ->
+                    if DI.validityIsValidAt vm row
+                        then do
+                            writeWord64At buffer pos (fromIntegral (VU.unsafeIndex v row))
+                            pure (pos + 8, True)
+                        else pure (pos, False)
+        _ -> logicalWriter lt pa writeMicros
     writeMicros buffer pos t = do
         writeWord64At buffer pos (fromIntegral (utcToMicros t))
         pure (pos + 8)
