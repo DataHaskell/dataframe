@@ -26,6 +26,7 @@ import Control.Exception (
     catch,
     evaluate,
     finally,
+    mask,
     onException,
     throwIO,
  )
@@ -46,7 +47,7 @@ import DataFrame.IO.Parquet.Seeking (
     readLastBytes,
  )
 import DataFrame.IO.Utils.MemoryBuffer
-import Foreign (Ptr, castForeignPtr, plusPtr)
+import Foreign (Ptr, castForeignPtr, finalizeForeignPtr, plusPtr)
 import System.Directory (copyPermissions, doesFileExist, removeFile, renameFile)
 import System.FilePath (takeDirectory)
 import System.IO (
@@ -123,9 +124,9 @@ instance RandomAccess MMappedFile where
                 start = len - n'
              in evaluate . BS.copy . unsafeToByteString $ VS.slice start n' v
 
--- | Map a file read-only as a byte vector, falling back to 'BS.readFile'.
+-- | Map a file read-only for the callback scope; do not retain the vector.
 withMMappedFile :: FilePath -> (VS.Vector Word8 -> IO a) -> IO a
-withMMappedFile path action = do
+withMMappedFile path action = mask $ \restore -> do
     mMapped <-
         (Right <$> mmapFileForeignPtr path ReadOnly Nothing)
             `catch` ( \(e :: IOException) ->
@@ -135,8 +136,9 @@ withMMappedFile path action = do
                     )
     case mMapped of
         Right (fptr, off, len) ->
-            action (VS.unsafeFromForeignPtr fptr off len)
-        Left () -> do
+            restore (action (VS.unsafeFromForeignPtr fptr off len))
+                `finally` finalizeForeignPtr fptr
+        Left () -> restore $ do
             bs <- BS.readFile path
             let (fptr, off, len) = toForeignPtr bs
             action (VS.unsafeFromForeignPtr fptr off len)
