@@ -16,7 +16,7 @@ import DataFrame.IO.Parquet.Utils (ColumnDescription (..))
 
 -- | Target uncompressed byte budget per page slice for parallel work-stealing.
 sliceTargetBytes :: Int
-sliceTargetBytes = 4 * 1024 * 1024
+sliceTargetBytes = 1024 * 1024
 
 -- | Upper bound on page slices emitted from a single column chunk.
 maxSlicesPerChunk :: Int

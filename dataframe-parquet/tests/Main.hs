@@ -44,6 +44,7 @@ import DataFrame.IO.Parquet (
     readParquetWithOpts,
     _readParquetWithOpts,
  )
+import qualified DataFrame.IO.Parquet.Decompress as Decompress
 import qualified DataFrame.IO.Parquet.Levels as Levels
 import DataFrame.IO.Parquet.Metadata (leafOf)
 import DataFrame.IO.Parquet.Reader (readParquetFile)
@@ -793,10 +794,23 @@ leafOfEdgeCases = TestCase $ do
     assertEqual "empty name" "" (leafOf "")
     assertEqual "trailing separator" "" (leafOf "a.")
 
+snappySizeValidation :: Test
+snappySizeValidation = TestCase $ do
+    let run cap bytes = Decompress.decompressData cap (Thrift.SNAPPY Pinch.enum) (BS.pack bytes)
+    r <-
+        try (run 1024 [0x80, 0x80, 0x80, 0x80, 0x10]) ::
+            IO (Either IOException (Maybe BS.ByteString))
+    case r of
+        Left e -> assertBool "invalid length" ("uncompressed length" `isInfixOf` show e)
+        Right _ -> assertFailure "expected IOException"
+    run 10 [200, 16] >>= assertEqual "oversized" Nothing
+    run 1024 [1, 0, 65] >>= assertEqual "valid" (Just "A")
+
 tests :: Test
 tests =
     TestList
-        [ TestLabel "dotted column names project by full name" dottedColumnNames
+        [ TestLabel "Snappy size validation" snappySizeValidation
+        , TestLabel "dotted column names project by full name" dottedColumnNames
         , TestLabel "leaf names handle separator edge cases" leafOfEdgeCases
         , TestLabel "modular reader resolves projection aliases" modularReaderProjection
         , TestLabel

@@ -11,6 +11,14 @@ static inline uint32_t bw_mask(int32_t bw) {
     return (bw == 32) ? UINT32_MAX : ((1u << (unsigned)bw) - 1u);
 }
 
+static inline uint32_t load_le_n(const uint8_t *p, size_t n) {
+    uint32_t v = p[0];
+    if (n > 1u) v |= (uint32_t)p[1] << 8u;
+    if (n > 2u) v |= (uint32_t)p[2] << 16u;
+    if (n > 3u) v |= (uint32_t)p[3] << 24u;
+    return v;
+}
+
 static inline uint32_t extract_u128(
     uint64_t lo, uint64_t hi, unsigned bit_pos, unsigned bw, uint32_t mask
 ) {
@@ -48,7 +56,7 @@ static inline uint32_t extract_u128(
             KERNEL(BW);                                                         \
         break
 
-static void unpack_bits_generic(
+static __attribute__((noinline)) void unpack_bits_generic(
     const uint8_t *in, size_t in_bytes, int32_t bw, uint32_t *out, size_t count
 ) {
     const uint32_t mask = bw_mask(bw);
@@ -137,8 +145,7 @@ int32_t pq_rle_probe_uniform(
     if (run_len < count || val_bytes > src_len - pos) {
         return PQ_OK;
     }
-    uint32_t val = 0;
-    memcpy(&val, src + pos, val_bytes);
+    uint32_t val = load_le_n(src + pos, val_bytes);
     val &= bw_mask(bit_width);
     if (val > max_val) {
         return PQ_ERR_CORRUPT;
@@ -217,13 +224,19 @@ int32_t pq_rle_decode_hybrid(
                     dst + full_groups * 8u, tail
                 );
             }
-            if (check_max || out_eq_max != NULL) {
+            if (out_eq_max != NULL) {
+                uint32_t max_seen = 0;
                 for (size_t i = 0; i < to_emit; i++) {
-                    if (dst[i] > max_val) {
-                        return PQ_ERR_CORRUPT;
-                    }
+                    if (dst[i] > max_seen) max_seen = dst[i];
                     eq_max += (size_t)(dst[i] == max_val);
                 }
+                if (max_seen > max_val) return PQ_ERR_CORRUPT;
+            } else if (check_max) {
+                uint32_t max_seen = 0;
+                for (size_t i = 0; i < to_emit; i++) {
+                    if (dst[i] > max_seen) max_seen = dst[i];
+                }
+                if (max_seen > max_val) return PQ_ERR_CORRUPT;
             }
             pos += num_groups * ubw;
             written += to_emit;
@@ -233,8 +246,7 @@ int32_t pq_rle_decode_hybrid(
             if (val_bytes > src_len - pos) {
                 return PQ_ERR_CORRUPT;
             }
-            uint32_t val = 0;
-            memcpy(&val, src + pos, val_bytes);
+            uint32_t val = load_le_n(src + pos, val_bytes);
             val &= mask;
             pos += val_bytes;
             if (run_len == 0) {

@@ -73,18 +73,18 @@ static inline int32_t pq_bit_width(int32_t max_val) {
 }
 
 /* Unsigned LEB128 varint reader shared by Thrift and RLE decoders. */
-static inline bool pq_read_uvarint64(
+static inline __attribute__((always_inline)) bool pq_read_uvarint64(
     const uint8_t *buf, size_t len, size_t *pos, uint64_t *out
 ) {
+    if (*pos < len && (buf[*pos] & 0x80u) == 0u) {
+        *out = buf[(*pos)++];
+        return true;
+    }
     uint64_t res = 0;
     for (unsigned shift = 0; shift < 64u; shift += 7u) {
-        if (*pos >= len) {
-            return false;
-        }
+        if (*pos >= len) return false;
         uint8_t b = buf[(*pos)++];
-        if (shift == 63u && b > 1u) {
-            return false;
-        }
+        if (shift == 63u && b > 1u) return false;
         res |= (uint64_t)(b & 0x7Fu) << shift;
         if ((b & 0x80u) == 0u) {
             *out = res;
@@ -94,13 +94,15 @@ static inline bool pq_read_uvarint64(
     return false;
 }
 
-static inline bool pq_read_uvarint32(
+static inline __attribute__((always_inline)) bool pq_read_uvarint32(
     const uint8_t *buf, size_t len, size_t *pos, uint32_t *out
 ) {
-    uint64_t v = 0;
-    if (!pq_read_uvarint64(buf, len, pos, &v) || v > UINT32_MAX) {
-        return false;
+    if (*pos < len && (buf[*pos] & 0x80u) == 0u) {
+        *out = buf[(*pos)++];
+        return true;
     }
+    uint64_t v = 0;
+    if (!pq_read_uvarint64(buf, len, pos, &v) || v > UINT32_MAX) return false;
     *out = (uint32_t)v;
     return true;
 }

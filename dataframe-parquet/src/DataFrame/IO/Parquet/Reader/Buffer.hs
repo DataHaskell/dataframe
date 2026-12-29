@@ -11,7 +11,7 @@ module DataFrame.IO.Parquet.Reader.Buffer (
     ColumnBuffer,
     withColumnBuffers,
     decodeSliceInto,
-    freezeIntoColumn,
+    prepareColumnFreeze,
     emptyColumnForLayout,
     forceFrameSpine,
 ) where
@@ -43,7 +43,7 @@ import DataFrame.IO.Parquet.Reader.BytesBuffer (
     BytesStorage (..),
     DirectBytesBuffer (..),
     allocateBytesStorage,
-    freezeBytesStorage,
+    prepareBytesFreeze,
     recordDirectOverflow,
     releaseBytesStorage,
     writeSlabSlot,
@@ -55,6 +55,7 @@ import DataFrame.IO.Parquet.Reader.FFI (
     decodeFixedSlice,
     decodeRepeatedSlice,
  )
+import DataFrame.IO.Parquet.Reader.Scheduler (WorkItem (..))
 import DataFrame.IO.Parquet.Reader.Types
 import DataFrame.IO.Parquet.Schema (emptyRepeatedColumn)
 import DataFrame.IO.Parquet.Time (epochToUTCTime, int96At, unixEpoch)
@@ -253,17 +254,19 @@ resetValidityForSlice rowCount (Just vt) = do
     writeByteArray vt.sliceHasNull vt.sliceIndex (0 :: Word8)
     setBitmapOnes vt.bitmap vt.rowOffset rowCount
 
--- | Freeze a decoded 'ColumnBuffer' into its final immutable 'Column'.
-freezeIntoColumn :: Bool -> Int -> ColumnPlan -> ColumnBuffer -> IO Column
-freezeIntoColumn useParallel totalRows colPlan buffer = case buffer of
-    FixedBuffer validityBuf spec valuesMba ->
-        freezeFixedColumn totalRows spec valuesMba validityBuf >>= forceCol
+-- | Prepare parallelizable freeze work items and column finalizer.
+prepareColumnFreeze ::
+    Int -> ColumnPlan -> ColumnBuffer -> IO ([WorkItem (IO ())], IO Column)
+prepareColumnFreeze totalRows colPlan buffer = case buffer of
     BytesBuffer validityBuf bytesStorage -> do
         maybeBm <- freezeValidity totalRows validityBuf
-        freezeBytesStorage useParallel totalRows colPlan.slices maybeBm bytesStorage
-            >>= forceCol
+        (items, finish) <-
+            prepareBytesFreeze totalRows colPlan.slices maybeBm bytesStorage
+        pure (items, finish >>= forceCol)
+    FixedBuffer validityBuf spec valuesMba ->
+        pure ([], freezeFixedColumn totalRows spec valuesMba validityBuf >>= forceCol)
     RepeatedBuffer sliceCols ->
-        freezeRepeatedColumn totalRows sliceCols >>= forceCol
+        pure ([], freezeRepeatedColumn totalRows sliceCols >>= forceCol)
   where
     forceCol col = evaluate (forceColumnSpine col) >> pure col
 

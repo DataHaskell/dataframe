@@ -17,7 +17,7 @@ import DataFrame.IO.Parquet.Reader.Buffer (
     decodeSliceInto,
     emptyColumnForLayout,
     forceFrameSpine,
-    freezeIntoColumn,
+    prepareColumnFreeze,
     withColumnBuffers,
  )
 import DataFrame.IO.Parquet.Reader.FFI (withWorkerScratch)
@@ -107,18 +107,18 @@ runDecodePlan useParallel bytes plan buffers = do
             , (sliceIdx, slice) <- zip [0 ..] (VB.toList colPlan.slices)
             ]
     runWorkQueueWith useParallel withWorkerScratch decodeItems
+    prepared <-
+        VB.zipWithM (prepareColumnFreeze plan.totalRows) plan.columnPlans buffers
     frozenColumns <- VBM.new nCols
-    let parFreeze = useParallel && nCols == 1
-        freezeItems =
+    let spliceItems = concatMap fst (VB.toList prepared)
+        finalizeItems =
             [ WorkItem
                 { weight = VB.sum (VB.map (.uncompressedBytes) colPlan.slices)
-                , run = do
-                    column <- freezeIntoColumn parFreeze plan.totalRows colPlan buffer
-                    VBM.write frozenColumns colIdx column
+                , run = snd (prepared VB.! colIdx) >>= VBM.write frozenColumns colIdx
                 }
             | colIdx <- [0 .. nCols - 1]
             , let colPlan = plan.columnPlans VB.! colIdx
-            , let buffer = buffers VB.! colIdx
             ]
-    runWorkQueue useParallel freezeItems
+    runWorkQueue useParallel spliceItems
+    runWorkQueue useParallel finalizeItems
     VB.unsafeFreeze frozenColumns
