@@ -75,7 +75,12 @@ import DataFrame.IO.Parquet.Writer (
  )
 import qualified DataFrame.IO.Parquet.Writer.Metadata as WM
 import DataFrame.IO.Utils.RandomAccess
-import DataFrame.Internal.Column (Column (..), columnTypeString, fromList)
+import DataFrame.Internal.Column (
+    ValidityMask (AllValid),
+    columnTypeString,
+    columnValidity,
+    fromList,
+ )
 import DataFrame.Internal.DataFrame (
     DataFrame,
     columnNames,
@@ -682,9 +687,10 @@ emptyColumnsUseObservedNullability = TestCase $ do
             Reader.BytesColumn
                 (Reader.BytesLayout (Thrift.BYTE_ARRAY Enumeration) 0)
         textColumn = emptyColumnForLayout bytesLayout
-    case textColumn of
-        PackedText Nothing _ -> pure ()
-        _ -> assertFailure "empty byte-array column is not non-null PackedText"
+    assertEqual
+        "empty byte-array column is non-null"
+        AllValid
+        (columnValidity textColumn)
     assertEqual "empty text type" "Text" (columnTypeString textColumn)
     assertEqual
         "empty narrow integer type"

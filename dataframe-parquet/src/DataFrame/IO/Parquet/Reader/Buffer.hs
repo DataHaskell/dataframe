@@ -18,9 +18,9 @@ module DataFrame.IO.Parquet.Reader.Buffer (
 
 import Control.Exception (bracket, evaluate)
 import Control.Monad (forM, unless, when)
-import Control.Monad.ST (RealWorld, ST, runST)
+import Control.Monad.ST (RealWorld, runST)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
-import Data.Int (Int32, Int64)
+import Data.Int (Int32)
 import qualified Data.Map.Strict as M
 import Data.Primitive.ByteArray (
     ByteArray,
@@ -58,19 +58,32 @@ import DataFrame.IO.Parquet.Reader.FFI (
 import DataFrame.IO.Parquet.Reader.Scheduler (WorkItem (..))
 import DataFrame.IO.Parquet.Reader.Types
 import DataFrame.IO.Parquet.Schema (emptyRepeatedColumn)
-import DataFrame.IO.Parquet.Time (epochToUTCTime, int96At, unixEpoch)
+import DataFrame.IO.Parquet.Time (epochToUTCTime, int96At)
 import DataFrame.IO.Parquet.Utils (ColumnDescription (..))
-import DataFrame.Internal.Column (Column (..), Columnable, columnLength)
-import DataFrame.Internal.Column.Bitmap (
-    Bitmap,
-    Validity (..),
-    bitmapTestBit,
-    concatValidity,
+import DataFrame.Internal.Column (
+    Column,
+    Columnable,
+    columnLength,
+    forceColumn,
+    fromVector,
+    mkPrimitiveColumn,
+    mkTextColumn,
+ )
+import DataFrame.Internal.Column.Bits (
+    BitSlice (..),
+    ValidityMask (..),
+    concatBits,
+    mkValidityMask,
+    packBoolsToBitSlice,
+    validityIsValidAt,
  )
 import DataFrame.Internal.Column.Builder (concatColumns)
-import DataFrame.Internal.Data.PackedText (
-    PackedTextData (..),
-    mkPackedContiguous32,
+import DataFrame.Internal.Column.Logical (PrimitiveTag (..))
+import DataFrame.Internal.Column.Physical (
+    ByteOffsets (Offsets32),
+    PackedBytes (PackedBytes),
+    PrimitiveBuffer (..),
+    intVecToPrimI64,
  )
 import DataFrame.Internal.DataFrame (DataFrame (..))
 import Foreign.Ptr (Ptr)
@@ -268,71 +281,51 @@ prepareColumnFreeze totalRows colPlan buffer = case buffer of
     RepeatedBuffer sliceCols ->
         pure ([], freezeRepeatedColumn totalRows sliceCols >>= forceCol)
   where
-    forceCol col = evaluate (forceColumnSpine col) >> pure col
+    forceCol col = evaluate (forceColumn col) >> pure col
 
-forceMaybe :: Maybe a -> ()
-forceMaybe (Just !_) = ()
-forceMaybe Nothing = ()
-
--- | Force every spine so no pinned buffer hides in a thunk.
-forceColumnSpine :: Column -> ()
-forceColumnSpine col = case col of
-    BoxedColumn Nothing !v -> VB.foldl' (\() !_ -> ()) () v
-    BoxedColumn (Just !bm) !v ->
-        let !n = VB.length v
-            go !i
-                | i >= n = ()
-                | bitmapTestBit bm i = VB.unsafeIndex v i `seq` go (i + 1)
-                | otherwise = go (i + 1)
-         in go 0
-    UnboxedColumn bm !v -> forceMaybe bm `seq` v `seq` ()
-    PackedText bm (PackedTextData !arr !offs sel _) ->
-        forceMaybe bm `seq` forceMaybe sel `seq` arr `seq` offs `seq` ()
-    MergedColumn a b -> forceColumnSpine a `seq` forceColumnSpine b
-
--- | Force dimensions, column spines and both maps; return the frame.
+-- | Force dimensions, column spines, and index map; return the frame.
 forceFrameSpine :: DataFrame -> DataFrame
 forceFrameSpine df =
     let !(!_, !_) = dataframeDimensions df
-     in VB.foldl' (\() c -> forceColumnSpine c) () (columns df) `seq`
+     in VB.foldl' (\() c -> forceColumn c) () (columns df) `seq`
             M.foldl' (\() !_ -> ()) () (columnIndices df) `seq`
-                M.foldl' (\() !_ -> ()) () (derivingExpressions df) `seq`
-                    df
+                df
 
 -- | Build a 0-row 'Column' matching a resolved 'ColumnLayout'.
 emptyColumnForLayout :: ColumnLayout -> Column
 emptyColumnForLayout layout = case layout of
-    FixedColumn spec -> freezeFixedBytes 0 spec emptyByteArray Nothing
+    FixedColumn spec -> freezeFixedBytes 0 spec emptyByteArray AllValid
     BytesColumn _ ->
-        PackedText Nothing (mkPackedContiguous32 emptyByteArray (VU.singleton 0))
+        mkTextColumn
+            0
+            AllValid
+            (PackedBytes emptyByteArray (Offsets32 (VU.singleton 0)))
     RepeatedColumn rl ->
         emptyRepeatedColumn rl.maxRepetitionLevel (Just rl.physicalType)
 
 emptyByteArray :: ByteArray
 emptyByteArray = runST (newByteArray 0 >>= unsafeFreezeByteArray)
 
-freezeValidity :: Int -> Maybe ValidityBuffer -> IO (Maybe Bitmap)
-freezeValidity _ Nothing = pure Nothing
+freezeValidity :: Int -> Maybe ValidityBuffer -> IO ValidityMask
+freezeValidity _ Nothing = pure AllValid
 freezeValidity totalRows (Just vb) = do
     nullFlags <- forM [0 .. vb.sliceCount - 1] $ readByteArray vb.sliceHasNull
     if all (== (0 :: Word8)) nullFlags
-        then pure Nothing
+        then pure AllValid
         else case vb.storage of
             DirectValidity mba -> do
                 ba <- unsafeFreezeByteArray mba
                 let nBytes = (totalRows + 7) `shiftR` 3
-                let !bm = VUB.V_Word8 (VP.Vector 0 nBytes ba)
-                pure (Just bm)
+                    !bs = BitSlice 0 totalRows (VUB.V_Word8 (VP.Vector 0 nBytes ba))
+                pure $! mkValidityMask bs
             SlicedValidity mbas rowCounts -> do
                 parts <- forM [0 .. VB.length mbas - 1] $ \i -> do
                     ba <- unsafeFreezeByteArray (mbas VB.! i)
                     let rowCount = rowCounts VU.! i
                         nBytes = (rowCount + 7) `shiftR` 3
-                        bitmap = VUB.V_Word8 (VP.Vector 0 nBytes ba)
-                    pure (Validity (Just bitmap) rowCount)
-                case concatValidity parts of
-                    Nothing -> pure Nothing
-                    Just !bm -> pure (Just bm)
+                    pure (BitSlice 0 rowCount (VUB.V_Word8 (VP.Vector 0 nBytes ba)))
+                let !bs = concatBits parts
+                pure $! mkValidityMask bs
 
 freezeFixedColumn ::
     Int ->
@@ -341,52 +334,90 @@ freezeFixedColumn ::
     Maybe ValidityBuffer ->
     IO Column
 freezeFixedColumn totalRows spec valuesMba validityBuf = do
-    maybeBm <- freezeValidity totalRows validityBuf
+    validity <- freezeValidity totalRows validityBuf
     ba <- unsafeFreezeByteArray valuesMba
-    pure (freezeFixedBytes totalRows spec ba maybeBm)
+    pure (freezeFixedBytes totalRows spec ba validity)
 
 freezeFixedBytes ::
-    Int -> FixedColumnSpec -> ByteArray -> Maybe Bitmap -> Column
-freezeFixedBytes totalRows spec ba maybeBm = case spec of
+    Int -> FixedColumnSpec -> ByteArray -> ValidityMask -> Column
+freezeFixedBytes totalRows spec ba validity = case spec of
     FixedInt32 policy ->
         let v32 = VUB.V_Int32 (VP.Vector 0 totalRows ba)
-         in case (maybeBm, policy) of
-                (Nothing, WidenIfNoNulls) ->
-                    UnboxedColumn Nothing (VU.map (fromIntegral @Int32 @Int) v32)
-                _ -> UnboxedColumn maybeBm v32
-    FixedInt64 policy -> case (maybeBm, policy) of
-        (Nothing, WidenIfNoNulls) -> freezeInt64AsInt totalRows ba Nothing
-        _ -> UnboxedColumn maybeBm (VUB.V_Int64 (VP.Vector 0 totalRows ba))
+         in case (validity, policy) of
+                (AllValid, WidenIfNoNulls) ->
+                    mkPrimitiveColumn
+                        PInt
+                        totalRows
+                        AllValid
+                        (intVecToPrimI64 (VU.map (fromIntegral @Int32 @Int) v32))
+                _ -> mkPrimitiveColumn PInt32 totalRows validity (PrimI32 v32)
+    FixedInt64 policy -> case (validity, policy) of
+        (AllValid, WidenIfNoNulls) -> freezeInt64AsInt totalRows ba AllValid
+        _ ->
+            mkPrimitiveColumn
+                PInt64
+                totalRows
+                validity
+                (PrimI64 (VUB.V_Int64 (VP.Vector 0 totalRows ba)))
     FixedIntFrom32 ->
-        UnboxedColumn maybeBm (VUB.V_Int (VP.Vector 0 totalRows ba))
-    FixedIntFrom64 -> freezeInt64AsInt totalRows ba maybeBm
+        mkPrimitiveColumn
+            PInt
+            totalRows
+            validity
+            (intVecToPrimI64 (VUB.V_Int (VP.Vector 0 totalRows ba)))
+    FixedIntFrom64 -> freezeInt64AsInt totalRows ba validity
     FixedFloat ->
-        UnboxedColumn maybeBm (VUB.V_Float (VP.Vector 0 totalRows ba))
+        mkPrimitiveColumn
+            PFloat
+            totalRows
+            validity
+            (PrimF32 (VUB.V_Float (VP.Vector 0 totalRows ba)))
     FixedDouble ->
-        UnboxedColumn maybeBm (VUB.V_Double (VP.Vector 0 totalRows ba))
+        mkPrimitiveColumn
+            PDouble
+            totalRows
+            validity
+            (PrimF64 (VUB.V_Double (VP.Vector 0 totalRows ba)))
     FixedDecimal32 _ ->
-        UnboxedColumn maybeBm (VUB.V_Double (VP.Vector 0 totalRows ba))
+        mkPrimitiveColumn
+            PDouble
+            totalRows
+            validity
+            (PrimF64 (VUB.V_Double (VP.Vector 0 totalRows ba)))
     FixedDecimal64 _ ->
-        UnboxedColumn maybeBm (VUB.V_Double (VP.Vector 0 totalRows ba))
+        mkPrimitiveColumn
+            PDouble
+            totalRows
+            validity
+            (PrimF64 (VUB.V_Double (VP.Vector 0 totalRows ba)))
     FixedBool ->
-        UnboxedColumn maybeBm (VUB.V_Bool (VP.Vector 0 totalRows ba))
+        mkPrimitiveColumn
+            PBool
+            totalRows
+            validity
+            (PrimBit (packBoolsToBitSlice (VUB.V_Bool (VP.Vector 0 totalRows ba))))
     FixedInteger ->
         let v64 = VUB.V_Int64 (VP.Vector 0 totalRows ba)
-         in runST $ buildBoxedStrict totalRows maybeBm (0 :: Integer) $ \i ->
-                fromIntegral (VU.unsafeIndex v64 i)
+         in buildBoxedColumn
+                totalRows
+                validity
+                (\i -> fromIntegral (VU.unsafeIndex v64 i) :: Integer)
     FixedInt96Timestamp ->
-        runST (buildBoxedStrict totalRows maybeBm unixEpoch (int96At ba))
+        buildBoxedColumn totalRows validity (int96At ba)
     FixedTimestamp ticksPerSec psPerTick ->
         let v64 = VUB.V_Int64 (VP.Vector 0 totalRows ba)
-         in runST $ buildBoxedStrict totalRows maybeBm unixEpoch $ \i ->
-                epochToUTCTime ticksPerSec psPerTick (VU.unsafeIndex v64 i)
+         in buildBoxedColumn
+                totalRows
+                validity
+                (epochToUTCTime ticksPerSec psPerTick . VU.unsafeIndex v64)
 
-freezeInt64AsInt :: Int -> ByteArray -> Maybe Bitmap -> Column
-freezeInt64AsInt totalRows ba maybeBm
-    | is64BitInt = UnboxedColumn maybeBm (VUB.V_Int (VP.Vector 0 totalRows ba))
-    | otherwise =
-        let v64 = VUB.V_Int64 (VP.Vector 0 totalRows ba)
-         in UnboxedColumn maybeBm (VU.map (fromIntegral @Int64 @Int) v64)
+freezeInt64AsInt :: Int -> ByteArray -> ValidityMask -> Column
+freezeInt64AsInt totalRows ba validity =
+    mkPrimitiveColumn
+        PInt
+        totalRows
+        validity
+        (PrimI64 (VUB.V_Int64 (VP.Vector 0 totalRows ba)))
 
 freezeRepeatedColumn :: Int -> VBM.IOVector Column -> IO Column
 freezeRepeatedColumn totalRows sliceCols = do
@@ -403,14 +434,25 @@ freezeRepeatedColumn totalRows sliceCols = do
                 <> show (columnLength col)
     pure col
 
-buildBoxedStrict ::
-    (Columnable a) => Int -> Maybe Bitmap -> a -> (Int -> a) -> ST s Column
-buildBoxedStrict totalRows maybeBm defVal atRow = do
-    mv <- VBM.unsafeNew totalRows
-    let go !i = when (i < totalRows) $ do
-            if maybe True (`bitmapTestBit` i) maybeBm
-                then let !v = atRow i in VBM.unsafeWrite mv i v
-                else VBM.unsafeWrite mv i defVal
-            go (i + 1)
-    go 0
-    BoxedColumn maybeBm <$> VB.unsafeFreeze mv
+buildBoxedColumn ::
+    forall a.
+    (Columnable a) => Int -> ValidityMask -> (Int -> a) -> Column
+buildBoxedColumn totalRows AllValid atRow =
+    fromVector $ runST $ do
+        mv <- VBM.unsafeNew totalRows
+        let go !i = when (i < totalRows) $ do
+                let !v = atRow i
+                VBM.unsafeWrite mv i v
+                go (i + 1)
+        go 0
+        VB.unsafeFreeze mv
+buildBoxedColumn totalRows validity atRow =
+    fromVector $ runST $ do
+        mv <- VBM.unsafeNew totalRows
+        let go !i = when (i < totalRows) $ do
+                if validityIsValidAt validity i
+                    then let !v = atRow i in VBM.unsafeWrite mv i (Just v)
+                    else VBM.unsafeWrite mv i Nothing
+                go (i + 1)
+        go 0
+        VB.unsafeFreeze mv

@@ -91,7 +91,7 @@ applySafeRead opts = promoteSafeColumns opts.safeColumns
 
 promoteSafeColumns :: Bool -> DataFrame -> DataFrame
 promoteSafeColumns enabled df
-    | enabled = df{columns = Vector.map DI.ensureOptional (columns df)}
+    | enabled = df{columns = Vector.map DI.ensureNullable (columns df)}
     | otherwise = df
 
 -- | Apply predicate, projection, row slicing, and safe-column promotion.

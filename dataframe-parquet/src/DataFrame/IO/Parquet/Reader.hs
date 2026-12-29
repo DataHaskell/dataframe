@@ -84,7 +84,6 @@ assembleDataFrame plan frozenColumns =
                 | (colIdx, colPlan) <- zip [0 ..] (VB.toList plan.columnPlans)
                 ]
         , dataframeDimensions = (plan.totalRows, VB.length frozenColumns)
-        , derivingExpressions = Map.empty
         }
 
 -- | Decode all planned slices directly into buffers, then freeze each column.

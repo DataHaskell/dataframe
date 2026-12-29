@@ -23,7 +23,7 @@ import Control.Exception (bracket, finally, mask_, onException)
 import Control.Monad (forM_, when, (>=>))
 import Control.Monad.ST (RealWorld)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
-import Data.Int (Int32)
+import Data.Int (Int32, Int64)
 import Data.Primitive.ByteArray (
     ByteArray,
     MutableByteArray,
@@ -47,13 +47,8 @@ import DataFrame.IO.Parquet.Reader.FFI (
  )
 import DataFrame.IO.Parquet.Reader.Scheduler (WorkItem (..))
 import DataFrame.IO.Parquet.Reader.Types
-import DataFrame.Internal.Column (Column (PackedText))
-import DataFrame.Internal.Column.Bitmap (Bitmap)
-import DataFrame.Internal.Data.PackedText (
-    PackedOffsets (Offs64),
-    PackedTextData (PackedTextData),
-    mkPackedContiguous32,
- )
+import DataFrame.Internal.Column (Column, ValidityMask, mkTextColumn)
+import qualified DataFrame.Internal.Column.Physical as Phys
 import Foreign.Ptr (Ptr, nullPtr)
 
 -- | Width of the row offsets in a packed text column.
@@ -163,7 +158,7 @@ releaseBytesStorage (SlicedBytes slots) = releaseSlabSlots slots
 prepareBytesFreeze ::
     Int ->
     VB.Vector PageSlice ->
-    Maybe Bitmap ->
+    ValidityMask ->
     BytesStorage ->
     IO ([WorkItem (IO ())], IO Column)
 prepareBytesFreeze totalRows slices maybeBm bytesStorage =
@@ -184,7 +179,7 @@ prepareBytesFreeze totalRows slices maybeBm bytesStorage =
     atomicWriteCol ref !col = atomicModifyIORef' ref (const (col, ()))
     readCol ref = atomicModifyIORef' ref (\c -> (c, c))
 
-freezeDirect :: Int -> Maybe Bitmap -> DirectBytesBuffer -> IO Column
+freezeDirect :: Int -> ValidityMask -> DirectBytesBuffer -> IO Column
 freezeDirect totalRows maybeBm directBuf = do
     writtenBytes <-
         fromIntegral <$> (readByteArray directBuf.offsets totalRows :: IO Int32)
@@ -214,7 +209,7 @@ claimOverflow directBuf =
 prepareSplice ::
     Int ->
     VB.Vector PageSlice ->
-    Maybe Bitmap ->
+    ValidityMask ->
     SlabSlots ->
     IO ([WorkItem (IO ())], IO Column)
 prepareSplice totalRows slices maybeBm slots@(SlabSlots slabVec) = do
@@ -292,7 +287,7 @@ allocateOffsets width totalRows = do
     offsMba <- newPinnedByteArray offsBytes
     case width of
         Offsets32 -> writeByteArray offsMba 0 (0 :: Int32)
-        Offsets64 -> writeByteArray offsMba 0 (0 :: Int)
+        Offsets64 -> writeByteArray offsMba 0 (0 :: Int64)
     pure offsMba
   where
     elemSize = case width of
@@ -300,16 +295,20 @@ allocateOffsets width totalRows = do
         Offsets64 -> 8
 
 freezePackedText ::
-    OffsetWidth -> Int -> Maybe Bitmap -> ByteArray -> ByteArray -> Column
-freezePackedText width totalRows maybeBm bytesBa offsBa = case width of
+    OffsetWidth -> Int -> ValidityMask -> ByteArray -> ByteArray -> Column
+freezePackedText width totalRows validity bytesBa offsBa = case width of
     Offsets32 ->
         let offs32 = VUB.V_Int32 (VP.Vector 0 (totalRows + 1) offsBa)
-         in PackedText maybeBm (mkPackedContiguous32 bytesBa offs32)
+         in mkTextColumn
+                totalRows
+                validity
+                (Phys.PackedBytes bytesBa (Phys.Offsets32 offs32))
     Offsets64 ->
-        let offs64 = VUB.V_Int (VP.Vector 0 (totalRows + 1) offsBa)
-         in PackedText
-                maybeBm
-                (PackedTextData bytesBa (Offs64 offs64) Nothing False)
+        let offs64 = VUB.V_Int64 (VP.Vector 0 (totalRows + 1) offsBa)
+         in mkTextColumn
+                totalRows
+                validity
+                (Phys.PackedBytes bytesBa (Phys.Offsets64 offs64))
 maxDirectBytes :: Int
 maxDirectBytes = 16 * 1024 * 1024
 
