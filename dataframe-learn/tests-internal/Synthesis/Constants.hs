@@ -174,6 +174,61 @@ tieredBulkPricing = TestLabel "piecewise tiered bulk pricing" . TestCase $ do
         (fromColumns [("qty", DI.fromList held)])
         (map f held)
 
+-- | Regression: OMP must terminate when a 1-term fit has tiny residual in
+ompTerminatesNearExact :: Test
+ompTerminatesNearExact = TestLabel "OMP terminates on near-exact large-scale fit" . TestCase $ do
+    let xs =
+            [ -1917367.28
+            , -1589205.83
+            , 249329.29
+            , -944765.95
+            , -1392745.94
+            , 1289301.64
+            , -211884.41
+            , -72687.15
+            , -1958901.82
+            , -39724.47 :: Double
+            ]
+        noise =
+            [ 100.0
+            , 200.0
+            , 300.0
+            , 400.0
+            , 500.0
+            , 600.0
+            , 700.0
+            , 800.0
+            , 900.0
+            , 1000.0 :: Double
+            ]
+        ys =
+            [ if i == 3 then min x 0.0 - 0.001 else min x 0.0
+            | (i, x) <- zip [0 :: Int ..] xs
+            ]
+        df =
+            fromColumns
+                [ ("x", DI.fromList xs)
+                , ("z", DI.fromList noise)
+                , ("y", DI.fromList ys)
+                ]
+        grammar =
+            arithmetic @Double
+                <> comparisons @Double
+                <> conditionals @Double
+                <> minMax @Double
+        cfg = defaultSynthesisConfig{scMaxSize = 6, scBankCap = 200}
+    res <- synthesizeTimeout 2000000 cfg grammar (fittingFormula (Col "y") df)
+    expr <- expectSolved "omp near-exact" res
+    agreesApproxOn
+        1e-2
+        ( fromColumns
+            [ ("x", DI.fromList [-500000.0, 100000.0 :: Double])
+            , ("z", DI.fromList [50.0, 75.0 :: Double])
+            ]
+        )
+        [-500000.0, 0.0]
+        expr
+
 tests :: [Test]
 tests =
     [ largeIntAffine
@@ -185,4 +240,5 @@ tests =
     , michaelisMenten
     , shiftedParabola
     , tieredBulkPricing
+    , ompTerminatesNearExact
     ]

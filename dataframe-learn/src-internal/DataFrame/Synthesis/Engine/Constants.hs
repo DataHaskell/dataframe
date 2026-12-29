@@ -403,8 +403,9 @@ fitSparseLinear maxTerms snapTol rawPool target
                         topNext
              in case L.sortOn (\(_, _, _, m) -> m) trials of
                     ((subChosen, expr, predV, mse) : _)
-                        | mse < 1e-14 * (1 + varY)
-                            || mse < 0.92 * prevMse ->
+                        | mse < 1e-14 * (1 + varY) ->
+                            Just (expr, predV, mse)
+                        | mse < 0.92 * prevMse && length subChosen > length chosen ->
                             let newRes = VU.zipWith (-) target predV
                              in ompStep
                                     subChosen
