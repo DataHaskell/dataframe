@@ -25,6 +25,7 @@ module DataFrame.IO.Utils.MemoryBuffer (
 
 import Control.Exception (throw)
 import Control.Monad.ST (RealWorld, ST, stToIO)
+import Data.Array.Byte (ByteArray (ByteArray))
 import Data.Bits (shiftR)
 import Data.ByteString.Internal (ByteString (BS), create)
 import qualified Data.ByteString.Unsafe as BU
@@ -42,6 +43,7 @@ import Data.STRef (STRef, newSTRef, readSTRef, writeSTRef)
 import qualified Data.Text.Array as TA
 import Data.Word (Word32, Word64, Word8)
 import Foreign (castPtr, copyBytes, plusPtr)
+import GHC.Exts (Int (I#), sizeofByteArray#)
 import GHC.Float (castDoubleToWord64, castFloatToWord32)
 import GHC.ForeignPtr (ForeignPtr (..), ForeignPtrContents (PlainPtr))
 import GHC.Ptr (Ptr (..))
@@ -216,8 +218,9 @@ resetPosition buffer = writeSTRef buffer.positionRef 0
 {-# INLINE resetPosition #-}
 
 appendTextArraySlice :: MemoryBuffer s -> TA.Array -> Int -> Int -> ST s ()
-appendTextArraySlice buffer source offset count
-    | offset < 0 = throw (userError "appendTextArraySlice: negative offset")
+appendTextArraySlice buffer source@(ByteArray ba#) offset count
+    | offset < 0 || count < 0 || offset > srcLen || count > srcLen - offset =
+        throw (userError "appendTextArraySlice: slice out of bounds")
     | otherwise = do
         position <- readSTRef buffer.positionRef
         let end = requireAppendEnd "appendTextArraySlice" position count
@@ -225,4 +228,6 @@ appendTextArraySlice buffer source offset count
         withMutableByteArrayContents array $ \destination ->
             TA.copyToPointer source offset (destination `plusPtr` position) count
         writeSTRef buffer.positionRef end
+  where
+    srcLen = I# (sizeofByteArray# ba#)
 {-# INLINE appendTextArraySlice #-}

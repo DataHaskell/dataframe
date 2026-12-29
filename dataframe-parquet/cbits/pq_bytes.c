@@ -48,106 +48,66 @@ static int32_t writer_reserve(bytes_writer_t *w, size_t add_bytes) {
     return rc;
 }
 
-static int32_t decode_plain_fixed_bytes(
-    bytes_writer_t *w, const pq_data_page_view_t *view,
-    size_t flen, size_t row_base, uint32_t max_def
+int32_t pq_byte_src_open(
+    pq_byte_src_t *s, int32_t phys_type, int32_t fixed_byte_len, int32_t encoding,
+    const pq_data_page_view_t *view, int has_dict, pq_scratch_t *scratch
 ) {
-    if (view->n_present > view->values_len / flen) return PQ_ERR_CORRUPT;
-    const size_t page_bytes = view->n_present * flen;
-    int32_t rc = writer_reserve(w, page_bytes);
-    if (rc != PQ_OK) return rc;
-
-    size_t cur = w->bytes_len;
-    if (view->n_present == view->num_values) {
-        if (page_bytes > 0) memcpy(w->bytes + cur, view->values, page_bytes);
-        for (size_t i = 0; i < view->num_values; i++) {
-            cur += flen;
-            writer_set_off(w, row_base + i + 1u, cur);
+    memset(s, 0, sizeof(*s));
+    const size_t n = view->n_present;
+    if (encoding == PQ_ENC_PLAIN) {
+        const bool fixed = (phys_type == PQ_TYPE_FIXED_LEN_BYTE_ARRAY);
+        s->plain = view->values;
+        s->plain_len = view->values_len;
+        s->flen = fixed ? (size_t)fixed_byte_len : 0u;
+        if (!pq_values_fit(false, n, fixed ? s->flen : 4u, view->values_len)) {
+            return PQ_ERR_CORRUPT;
         }
-    } else {
-        size_t j = 0;
-        for (size_t i = 0; i < view->num_values; i++) {
-            if (view->def_levels[i] == max_def) {
-                memcpy(w->bytes + cur, view->values + j * flen, flen);
-                cur += flen;
-                j++;
-            }
-            writer_set_off(w, row_base + i + 1u, cur);
-        }
+        s->max_bytes = fixed ? n * s->flen : view->values_len - n * 4u;
+        return PQ_OK;
     }
-    w->bytes_len = cur;
-    return PQ_OK;
-}
-
-static int32_t decode_plain_var_bytes(
-    bytes_writer_t *w, const pq_data_page_view_t *view,
-    size_t row_base, uint32_t max_def
-) {
-    if (view->n_present > view->values_len / 4u) return PQ_ERR_CORRUPT;
-    if (w->growable) {
-        int32_t rc = writer_reserve(w, view->values_len - view->n_present * 4u);
-        if (rc != PQ_OK) return rc;
+    if (encoding != PQ_ENC_DICT) {
+        return PQ_ERR_UNSUPPORTED;
     }
-
-    const uint8_t *src = view->values;
-    const size_t src_len = view->values_len;
-    const uint32_t *defs = (view->n_present == view->num_values) ? NULL : view->def_levels;
-    size_t pos = 0;
-    size_t cur = w->bytes_len;
-
-    for (size_t i = 0; i < view->num_values; i++) {
-        if (defs == NULL || defs[i] == max_def) {
-            if (4u > src_len - pos) return PQ_ERR_CORRUPT;
-            const uint32_t slen = pq_load_u32_le(src + pos);
-            pos += 4u;
-            if ((size_t)slen > src_len - pos) return PQ_ERR_CORRUPT;
-            if (!w->growable &&
-                ((size_t)slen > w->bytes_cap - cur ||
-                 (size_t)slen > (size_t)INT32_MAX - cur)) {
-                return PQ_ERR_OVERFLOW;
-            }
-            if (slen > 0) {
-                memcpy(w->bytes + cur, src + pos, (size_t)slen);
-                cur += (size_t)slen;
-                pos += (size_t)slen;
-            }
-        }
-        writer_set_off(w, row_base + i + 1u, cur);
-    }
-    w->bytes_len = cur;
-    return PQ_OK;
-}
-
-static int32_t decode_dict_bytes(
-    bytes_writer_t *w, const pq_data_page_view_t *view,
-    size_t row_base, uint32_t max_def, int has_dict, pq_scratch_t *scratch
-) {
     uint32_t *indices = NULL;
     int32_t rc = pq_decode_dict_indices(view, has_dict, scratch, &indices);
     if (rc != PQ_OK) return rc;
-
-    const pq_str_ref_t *dict = scratch->dict_strs;
-    size_t page_bytes = 0;
-    for (size_t j = 0; j < view->n_present; j++) {
-        const size_t slen = (size_t)dict[indices[j]].len;
-        if (slen > SIZE_MAX - page_bytes) {
-            return w->growable ? PQ_ERR_OOM : PQ_ERR_OVERFLOW;
-        }
-        page_bytes += slen;
+    s->dict = scratch->dict_strs;
+    s->indices = indices;
+    for (size_t j = 0; j < n; j++) {
+        const size_t len = s->dict[indices[j]].len;
+        if (len > SIZE_MAX - s->max_bytes) return PQ_ERR_OVERFLOW;
+        s->max_bytes += len;
     }
+    return PQ_OK;
+}
 
-    rc = writer_reserve(w, page_bytes);
+/* Appends one page's present values and writes one end-offset per row (nulls repeat). */
+static int32_t decode_bytes_page(
+    bytes_writer_t *w, const pq_data_page_view_t *view, int32_t phys_type,
+    int32_t fixed_byte_len, int32_t encoding, size_t row_base, uint32_t max_def,
+    int has_dict, pq_scratch_t *scratch
+) {
+    pq_byte_src_t s;
+    int32_t rc = pq_byte_src_open(&s, phys_type, fixed_byte_len, encoding, view, has_dict, scratch);
+    /* Growable writers can only fail by exhausting memory; direct buffers retry via the slab path. */
+    if (rc == PQ_ERR_OVERFLOW && w->growable) rc = PQ_ERR_OOM;
+    if (rc == PQ_OK && w->growable) rc = writer_reserve(w, s.max_bytes);
     if (rc != PQ_OK) return rc;
 
     const uint32_t *defs = (view->n_present == view->num_values) ? NULL : view->def_levels;
     size_t cur = w->bytes_len;
-    size_t j = 0;
     for (size_t i = 0; i < view->num_values; i++) {
         if (defs == NULL || defs[i] == max_def) {
-            const pq_str_ref_t ref = dict[indices[j++]];
-            if (ref.len > 0) {
-                memcpy(w->bytes + cur, ref.ptr, (size_t)ref.len);
-                cur += (size_t)ref.len;
+            const uint8_t *ptr = NULL;
+            size_t len = 0;
+            rc = pq_byte_src_next(&s, &ptr, &len);
+            if (rc != PQ_OK) return rc;
+            if (!w->growable && (len > w->bytes_cap - cur || cur + len > (size_t)INT32_MAX)) {
+                return PQ_ERR_OVERFLOW;
+            }
+            if (len > 0) {
+                memcpy(w->bytes + cur, ptr, len);
+                cur += len;
             }
         }
         writer_set_off(w, row_base + i + 1u, cur);
@@ -172,7 +132,7 @@ static int32_t decode_bytes_common(
 
     const int32_t max_def = (valid != NULL && valid->max_def > 0) ? valid->max_def : 0;
     pq_scratch_reset_dict(scratch);
-    int has_dict = 0;
+    int has_dict = 0, seen_data = 0;
 
     pq_page_iter_t iter;
     int32_t rc = pq_page_iter_init(&iter, src);
@@ -181,14 +141,16 @@ static int32_t decode_bytes_common(
     size_t rows_written = 0;
     pq_page_header_t hdr;
     int32_t next_rc;
-    while ((next_rc = pq_page_iter_next(&iter, &hdr)) > 0) {
+    int has_page;
+    while ((next_rc = pq_page_iter_next(&iter, &hdr, &has_page)) == PQ_OK && has_page) {
         if (hdr.page_kind == PQ_PAGE_DICTIONARY) {
-            if (has_dict) return PQ_ERR_CORRUPT;
+            if (has_dict || seen_data) return PQ_ERR_CORRUPT;
             rc = pq_load_bytes_dict(src, &hdr, phys_type, fixed_byte_len, scratch);
             if (rc != PQ_OK) return rc;
             has_dict = 1;
             continue;
         }
+        seen_data = 1;
         if ((size_t)hdr.num_values > expected_rows - rows_written) return PQ_ERR_CORRUPT;
 
         pq_data_page_view_t view;
@@ -204,29 +166,18 @@ static int32_t decode_bytes_common(
                 writer_set_off(w, rows_written + i + 1u, w->bytes_len);
             }
             rows_written += view.num_values;
-            if (rows_written == expected_rows) break;
             continue;
         }
 
-        if (hdr.encoding == PQ_ENC_PLAIN) {
-            rc = (phys_type == PQ_TYPE_FIXED_LEN_BYTE_ARRAY)
-                ? decode_plain_fixed_bytes(
-                      w, &view, (size_t)fixed_byte_len, rows_written, (uint32_t)max_def
-                  )
-                : decode_plain_var_bytes(w, &view, rows_written, (uint32_t)max_def);
-        } else if (hdr.encoding == PQ_ENC_DICT) {
-            rc = decode_dict_bytes(
-                w, &view, rows_written, (uint32_t)max_def, has_dict, scratch
-            );
-        } else {
-            return PQ_ERR_UNSUPPORTED;
-        }
+        rc = decode_bytes_page(
+            w, &view, phys_type, fixed_byte_len, hdr.encoding, rows_written,
+            (uint32_t)max_def, has_dict, scratch
+        );
         if (rc != PQ_OK) return rc;
         rows_written += view.num_values;
-        if (rows_written == expected_rows) break;
     }
 
-    if (next_rc < 0) return next_rc;
+    if (next_rc != PQ_OK) return next_rc;
     return (rows_written == expected_rows) ? PQ_OK : PQ_ERR_CORRUPT;
 }
 
@@ -241,27 +192,44 @@ void pq_byte_slab_free(pq_byte_slab_t *slab) {
     free(slab);
 }
 
-void pq_byte_slab_splice(
+int32_t pq_byte_slab_splice(
     const pq_byte_slab_t *slab,
     size_t                byte_base,
     int64_t               row_base,
     uint8_t              *dst_bytes,
+    size_t                dst_bytes_cap,
     void                 *dst_offsets,
-    int32_t               use_offs64
+    int64_t               dst_offsets_rows,
+    int32_t               offs_width
 ) {
-    if (slab == NULL) return;
-    if (slab->bytes_len > 0 && slab->bytes != NULL) {
+    if (slab == NULL || dst_offsets == NULL || row_base < 0 || dst_offsets_rows < 0 ||
+        (offs_width != PQ_OFFS_32 && offs_width != PQ_OFFS_64) ||
+        (slab->bytes_len > 0 && (dst_bytes == NULL || slab->bytes == NULL))) {
+        return PQ_ERR_CORRUPT;
+    }
+    if (byte_base > dst_bytes_cap || slab->bytes_len > dst_bytes_cap - byte_base ||
+        row_base > dst_offsets_rows || slab->rows > (uint64_t)(dst_offsets_rows - row_base)) {
+        return PQ_ERR_CORRUPT;
+    }
+    if (offs_width == PQ_OFFS_32 && byte_base + slab->bytes_len > (size_t)INT32_MAX) {
+        return PQ_ERR_OVERFLOW;
+    }
+    if (offs_width == PQ_OFFS_64 &&
+        (byte_base > (size_t)INT64_MAX || slab->offs[slab->rows] < 0 ||
+         (uint64_t)slab->offs[slab->rows] > (uint64_t)INT64_MAX - byte_base)) {
+        return PQ_ERR_OVERFLOW;
+    }
+    if (slab->bytes_len > 0) {
         memcpy(dst_bytes + byte_base, slab->bytes, slab->bytes_len);
     }
-    if (use_offs64) {
+    if (offs_width == PQ_OFFS_64) {
         int64_t *out64 = (int64_t *)dst_offsets + row_base + 1;
-        const int64_t base64 = (int64_t)byte_base;
-        for (size_t i = 0; i < slab->rows; i++) out64[i] = base64 + slab->offs[i + 1u];
+        for (size_t i = 0; i < slab->rows; i++) out64[i] = (int64_t)byte_base + slab->offs[i + 1u];
     } else {
         int32_t *out32 = (int32_t *)dst_offsets + row_base + 1;
-        const int32_t base32 = (int32_t)byte_base;
-        for (size_t i = 0; i < slab->rows; i++) out32[i] = base32 + (int32_t)slab->offs[i + 1u];
+        for (size_t i = 0; i < slab->rows; i++) out32[i] = (int32_t)(byte_base + (size_t)slab->offs[i + 1u]);
     }
+    return PQ_OK;
 }
 
 int32_t pq_decode_bytes_direct(

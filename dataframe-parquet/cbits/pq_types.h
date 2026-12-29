@@ -10,7 +10,7 @@ extern "C" {
 
 /* Status codes returned by C Parquet decoders. */
 #define PQ_OK               0
-#define PQ_ERR_OVERFLOW     1
+#define PQ_ERR_OVERFLOW    -5
 #define PQ_ERR_CORRUPT     -1
 #define PQ_ERR_UNSUPPORTED -2
 #define PQ_ERR_OOM         -3
@@ -40,12 +40,14 @@ extern "C" {
 #define PQ_OUT_BOOL_U8       4
 #define PQ_OUT_DEC32_F64     5
 #define PQ_OUT_DEC64_F64     6
+#define PQ_OUT_COUNT         7
 
 /* Parquet page types matching Reader.Types.PageKind. */
 #define PQ_PAGE_DATA       0
 #define PQ_PAGE_DATA_V2    1
 #define PQ_PAGE_DICTIONARY 2
 #define PQ_PAGE_INDEX      3
+#define PQ_PAGE_SKIP       4 /* unknown future page type; iterators skip it */
 
 /* Parquet encodings relevant to page slicing and decoding. */
 #define PQ_ENC_PLAIN 0
@@ -97,6 +99,7 @@ typedef struct pq_slice_source {
     size_t                  file_len;
     int32_t                 codec;
     int32_t                 is_parsed;
+    int32_t                 phys_type;
     int64_t                 raw_dict_offset;
     int64_t                 raw_dict_len;
     int64_t                 raw_data_offset;
@@ -106,7 +109,16 @@ typedef struct pq_slice_source {
     size_t                  num_parsed_pages;
 } pq_slice_source_t;
 
-/* Per-slice validity bitmap target (always byte-aligned, race-free). */
+typedef enum { PQ_SCAN_SPLITTABLE, PQ_SCAN_UNSPLITTABLE, PQ_SCAN_INVALID } pq_scan_result_t;
+
+/* dict has page_kind == PQ_PAGE_SKIP when absent; outputs are valid only on success. */
+int32_t pq_scan_raw_chunk(const pq_slice_source_t *src, int32_t max_def, int64_t expected_rows,
+                          pq_page_header_t *dict, pq_page_header_t *pages, size_t cap,
+                          size_t *out_count);
+
+/* Per-slice validity bitmap target (always byte-aligned, race-free).
+ * Decoders only ever CLEAR bits (nulls), so the caller MUST pre-fill `bitmap`
+ * with 0xFF (all-valid) before decoding. */
 typedef struct pq_validity_dst {
     uint8_t *bitmap;
     int64_t  row_offset;
@@ -137,15 +149,23 @@ typedef struct pq_byte_slab pq_byte_slab_t;
 size_t pq_byte_slab_length(const pq_byte_slab_t *slab);
 void   pq_byte_slab_free(pq_byte_slab_t *slab);
 
-/* Splices one byte slab into dst_bytes/dst_offsets. Caller must set use_offs64 != 0
- * whenever total column bytes exceed INT32_MAX. */
-void pq_byte_slab_splice(
+/* Offset element width for pq_byte_slab_splice. */
+#define PQ_OFFS_32 0
+#define PQ_OFFS_64 1
+
+/* Splices one byte slab into dst_bytes (capacity dst_bytes_cap) and dst_offsets
+ * (dst_offsets_rows + 1 entries of the given width). Validates byte/row ranges and
+ * INT32_MAX representability for PQ_OFFS_32 before writing; returns PQ_OK,
+ * PQ_ERR_CORRUPT or PQ_ERR_OVERFLOW. */
+int32_t pq_byte_slab_splice(
     const pq_byte_slab_t *slab,
     size_t                byte_base,
     int64_t               row_base,
     uint8_t              *dst_bytes,
+    size_t                dst_bytes_cap,
     void                 *dst_offsets,
-    int32_t               use_offs64
+    int64_t               dst_offsets_rows,
+    int32_t               offs_width
 );
 
 int32_t pq_decode_bytes_direct(

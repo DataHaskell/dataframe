@@ -82,6 +82,8 @@ data ColumnCatalog = ColumnCatalog
 -- | Index a Parquet file's schema, hints, and unambiguous leaf aliases once.
 buildColumnCatalog :: FileMetadata -> ColumnCatalog
 buildColumnCatalog metadata
+    | Map.size fullMap /= length allNames =
+        error "Duplicate column paths in Parquet schema"
     | length allNames /= length descs =
         error
             ( "Column schema metadata mismatch: "

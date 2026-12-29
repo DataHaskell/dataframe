@@ -24,8 +24,9 @@ import Control.Exception (
     bracket,
     bracketOnError,
     catch,
+    evaluate,
     finally,
-    mask,
+    onException,
     throwIO,
  )
 import Control.Monad (when)
@@ -45,7 +46,7 @@ import DataFrame.IO.Parquet.Seeking (
     readLastBytes,
  )
 import DataFrame.IO.Utils.MemoryBuffer
-import Foreign (Ptr, castForeignPtr, finalizeForeignPtr, plusPtr)
+import Foreign (Ptr, castForeignPtr, plusPtr)
 import System.Directory (copyPermissions, doesFileExist, removeFile, renameFile)
 import System.FilePath (takeDirectory)
 import System.IO (
@@ -111,7 +112,7 @@ instance RandomAccess MMappedFile where
                     && offset' + toInteger length' <= toInteger (VS.length v)
         if valid
             then
-                pure . BS.copy . unsafeToByteString $
+                evaluate . BS.copy . unsafeToByteString $
                     VS.slice (fromInteger offset') length' v
             else error "MMappedFile: read range is out of bounds"
     readSuffix n
@@ -120,11 +121,11 @@ instance RandomAccess MMappedFile where
             let len = VS.length v
                 n' = min n len
                 start = len - n'
-             in pure . BS.copy . unsafeToByteString $ VS.slice start n' v
+             in evaluate . BS.copy . unsafeToByteString $ VS.slice start n' v
 
 -- | Map a file read-only as a byte vector, falling back to 'BS.readFile'.
 withMMappedFile :: FilePath -> (VS.Vector Word8 -> IO a) -> IO a
-withMMappedFile path action = mask $ \restore -> do
+withMMappedFile path action = do
     mMapped <-
         (Right <$> mmapFileForeignPtr path ReadOnly Nothing)
             `catch` ( \(e :: IOException) ->
@@ -134,9 +135,8 @@ withMMappedFile path action = mask $ \restore -> do
                     )
     case mMapped of
         Right (fptr, off, len) ->
-            restore (action (VS.unsafeFromForeignPtr fptr off len))
-                `finally` finalizeForeignPtr fptr
-        Left () -> restore $ do
+            action (VS.unsafeFromForeignPtr fptr off len)
+        Left () -> do
             bs <- BS.readFile path
             let (fptr, off, len) = toForeignPtr bs
             action (VS.unsafeFromForeignPtr fptr off len)
@@ -151,9 +151,9 @@ newtype WritableBinaryHandle = WritableBinaryHandle {unHandle :: Handle}
 openWritableBinaryFile :: FilePath -> IO WritableBinaryHandle
 openWritableBinaryFile filepath = do
     h <- openBinaryFile filepath WriteMode
-    hSetBinaryMode h True
-    hSetBuffering h NoBuffering
-    pure . WritableBinaryHandle $ h
+    (hSetBinaryMode h True >> hSetBuffering h NoBuffering)
+        `onException` hClose h
+    pure (WritableBinaryHandle h)
 
 atomicallyWriteFile ::
     FilePath ->

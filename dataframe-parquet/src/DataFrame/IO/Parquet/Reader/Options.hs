@@ -1,4 +1,5 @@
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 
 module DataFrame.IO.Parquet.Reader.Options (
@@ -16,7 +17,7 @@ module DataFrame.IO.Parquet.Reader.Options (
 import qualified Data.Text as T
 import qualified Data.Vector as Vector
 import qualified Data.Vector.Unboxed as VU
-import DataFrame.IO.Parquet.Reader.Types (PostDecodePlan (..))
+import DataFrame.IO.Parquet.Reader.Types
 import qualified DataFrame.Internal.Column as DI
 import DataFrame.Internal.DataFrame (DataFrame (..))
 import DataFrame.Internal.Expression (Expr)
@@ -62,7 +63,17 @@ applyRowRange opts df =
 -- | Gather the configured row indices from a decoded 'DataFrame'.
 applySelectedRows :: ParquetReadOptions -> DataFrame -> DataFrame
 applySelectedRows opts df =
-    maybe df (\rs -> DS.selectRows (VU.toList rs) df) opts.selectedRows
+    maybe df (`gatherRows` df) opts.selectedRows
+
+-- | Bounds-checked row gather (DS.selectRows is unchecked).
+gatherRows :: VU.Vector Int -> DataFrame -> DataFrame
+gatherRows ix df = case VU.find (\i -> i < 0 || i >= n) ix of
+    Just bad ->
+        error
+            ("selectedRows index out of bounds: " <> show bad <> " for " <> show n <> " rows")
+    Nothing -> DS.selectRows (VU.toList ix) df
+  where
+    n = fst (dataframeDimensions df)
 
 -- | Project a decoded 'DataFrame' to the configured column list.
 applySelectedColumns :: ParquetReadOptions -> DataFrame -> DataFrame
@@ -88,17 +99,32 @@ applyReadOptions :: ParquetReadOptions -> DataFrame -> DataFrame
 applyReadOptions opts =
     applyPostDecodePlan
         PostDecodePlan
-            { predicate = opts.predicate
-            , selectedColumns = opts.selectedColumns
-            , rowRange = opts.rowRange
-            , selectedRows = opts.selectedRows
+            { selectedColumns = opts.selectedColumns
+            , residual = maybe OnDecodedRows OnFilteredRows opts.predicate sel
             , safeRead = opts.safeColumns
             }
+  where
+    sel = mkRowSelection opts.rowRange opts.selectedRows
 
+-- | Filter (if any), project, then apply the residual row selection.
 applyPostDecodePlan :: PostDecodePlan -> DataFrame -> DataFrame
 applyPostDecodePlan plan =
     promoteSafeColumns plan.safeRead
-        . maybe id (DS.selectRows . VU.toList) plan.selectedRows
-        . maybe id DS.range plan.rowRange
-        . maybe id DS.select plan.selectedColumns
-        . maybe id DS.filter plan.predicate
+        . projectAndSelect
+        . maybe id DS.filter predicate
+  where
+    projectAndSelect = case plan.selectedColumns of
+        Just [] -> DS.select [] . applySelection sel
+        cols -> applySelection sel . maybe id DS.select cols
+    (predicate, sel) = case plan.residual of
+        OnDecodedRows s -> (Nothing, s)
+        OnFilteredRows e s -> (Just e, s)
+
+applySelection :: RowSelection -> DataFrame -> DataFrame
+applySelection = \case
+    SelectAll -> id
+    SelectRange r -> DS.range r
+    SelectIndices ix -> gather ix
+    SelectRangeThenIndices r ix -> gather ix . DS.range r
+  where
+    gather = gatherRows

@@ -22,13 +22,13 @@ import qualified Data.Set as S
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
 import DataFrame.IO.Parquet.Thrift (
-    SchemaElement,
+    DecimalType (..),
+    LogicalType (..),
+    SchemaElement (..),
     ThriftType (..),
-    name,
-    num_children,
-    schematype,
     unField,
  )
+import DataFrame.IO.Parquet.Utils (semanticType)
 import DataFrame.Internal.Column (Column, Columnable, fromList)
 import DataFrame.Internal.DataFrame (DataFrame, fromColumns)
 
@@ -41,39 +41,46 @@ schemaToEmptyDataFrame nullableCols elems =
 
 -- | Convert a single 'SchemaElement' into a named empty 'Column'.
 schemaElemToColumn :: S.Set T.Text -> SchemaElement -> (T.Text, Column)
-schemaElemToColumn nullableCols element =
-    let colName = unField element.name
-        isNull = colName `S.member` nullableCols
-        column =
-            if isNull
-                then emptyNullableColumnForType (unField element.schematype)
-                else emptyColumnForType (unField element.schematype)
-     in (colName, column)
+schemaElemToColumn nullableCols el = (colName, column)
+  where
+    colName = unField el.name
+    isNull = colName `S.member` nullableCols
+    phys = unField el.schematype
+    decOk maxP f =
+        let dt = unField f
+            p = unField dt.decimal_precision
+            s = unField dt.decimal_scale
+         in p >= 1 && p <= maxP && s >= 0 && s <= p
+    column = case (phys, semanticType el) of
+        (Just (INT64 _), Just (LT_TIMESTAMP _)) -> emptyCol @UTCTime isNull
+        (Just (INT32 _), Just (LT_DECIMAL f))
+            | decOk 9 f -> emptyCol @Double isNull
+        (Just (INT64 _), Just (LT_DECIMAL f))
+            | decOk 18 f -> emptyCol @Double isNull
+        _ -> emptyForType isNull phys
+
+emptyCol :: forall a. (Columnable a, Columnable (Maybe a)) => Bool -> Column
+emptyCol True = fromList @(Maybe a) []
+emptyCol False = fromList @a []
 
 -- | An empty 'Column' of the given parquet physical type.
 emptyColumnForType :: Maybe ThriftType -> Column
-emptyColumnForType = \case
-    Just (BOOLEAN _) -> fromList @Bool []
-    Just (INT32 _) -> fromList @Int32 []
-    Just (INT64 _) -> fromList @Int64 []
-    Just (INT96 _) -> fromList @Int64 []
-    Just (FLOAT _) -> fromList @Float []
-    Just (DOUBLE _) -> fromList @Double []
-    Just (BYTE_ARRAY _) -> fromList @T.Text []
-    Just (FIXED_LEN_BYTE_ARRAY _) -> fromList @T.Text []
-    other -> error $ "Unsupported parquet type for column: " <> show other
+emptyColumnForType = emptyForType False
 
 -- | Like 'emptyColumnForType' but produces a nullable @Maybe a@ column.
 emptyNullableColumnForType :: Maybe ThriftType -> Column
-emptyNullableColumnForType = \case
-    Just (BOOLEAN _) -> fromList @(Maybe Bool) []
-    Just (INT32 _) -> fromList @(Maybe Int32) []
-    Just (INT64 _) -> fromList @(Maybe Int64) []
-    Just (INT96 _) -> fromList @(Maybe Int64) []
-    Just (FLOAT _) -> fromList @(Maybe Float) []
-    Just (DOUBLE _) -> fromList @(Maybe Double) []
-    Just (BYTE_ARRAY _) -> fromList @(Maybe T.Text) []
-    Just (FIXED_LEN_BYTE_ARRAY _) -> fromList @(Maybe T.Text) []
+emptyNullableColumnForType = emptyForType True
+
+emptyForType :: Bool -> Maybe ThriftType -> Column
+emptyForType isNull = \case
+    Just (BOOLEAN _) -> emptyCol @Bool isNull
+    Just (INT32 _) -> emptyCol @Int32 isNull
+    Just (INT64 _) -> emptyCol @Int64 isNull
+    Just (INT96 _) -> emptyCol @UTCTime isNull
+    Just (FLOAT _) -> emptyCol @Float isNull
+    Just (DOUBLE _) -> emptyCol @Double isNull
+    Just (BYTE_ARRAY _) -> emptyCol @T.Text isNull
+    Just (FIXED_LEN_BYTE_ARRAY _) -> emptyCol @T.Text isNull
     other -> error $ "Unsupported parquet type for column: " <> show other
 
 emptyRepeatedColumn :: Int -> Maybe ThriftType -> Column

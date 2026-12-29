@@ -1,8 +1,12 @@
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase #-}
 
 module DataFrame.IO.Parquet.Reader.Types (
     ReadPlan (..),
     PostDecodePlan (..),
+    RowSelection (..),
+    ResidualSelection (..),
+    mkRowSelection,
     ColumnPlan (..),
     ColumnLayout (..),
     PageSlice (..),
@@ -58,12 +62,30 @@ data ValidatedRowGroup = ValidatedRowGroup
     , chunks :: !(VB.Vector ColumnChunk)
     }
 
+-- | Row selection applied in order: range first, then indices into its result.
+data RowSelection
+    = SelectAll
+    | SelectRange !(Int, Int)
+    | SelectIndices !(VU.Vector Int)
+    | SelectRangeThenIndices !(Int, Int) !(VU.Vector Int)
+
+-- | Combine an optional range and optional indices into a 'RowSelection'.
+mkRowSelection :: Maybe (Int, Int) -> Maybe (VU.Vector Int) -> RowSelection
+mkRowSelection = curry $ \case
+    (Nothing, Nothing) -> SelectAll
+    (Just r, Nothing) -> SelectRange r
+    (Nothing, Just ix) -> SelectIndices ix
+    (Just r, Just ix) -> SelectRangeThenIndices r ix
+
+-- | Whether a residual 'RowSelection' indexes decoded rows or filtered rows.
+data ResidualSelection
+    = OnDecodedRows !RowSelection
+    | OnFilteredRows !(Expr Bool) !RowSelection
+
 -- | Operations applied to the assembled dataframe after decoding.
 data PostDecodePlan = PostDecodePlan
-    { predicate :: !(Maybe (Expr Bool))
-    , selectedColumns :: !(Maybe [T.Text])
-    , rowRange :: !(Maybe (Int, Int))
-    , selectedRows :: !(Maybe (VU.Vector Int))
+    { selectedColumns :: !(Maybe [T.Text])
+    , residual :: !ResidualSelection
     , safeRead :: !Bool
     }
 
@@ -214,9 +236,11 @@ data RepeatedLayout = RepeatedLayout
     , fixedByteLength :: !Int
     , maxRepetitionLevel :: !Int
     , maxDefinitionLevel :: !Int
+    , repeatedDefLevels :: ![Int]
+    -- ^ Definition level at each repeated ancestor, outermost first.
     }
 
--- | Opaque per-worker reusable C decompression and dictionary scratchpad.
+-- | Opaque worker handle to the C scratchpad and Haskell callback error slot.
 data WorkerScratch
 
 -- | Opaque C slab holding decoded UTF-8 bytes and row offsets for one slice.

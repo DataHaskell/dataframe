@@ -4,6 +4,7 @@
 {-# LANGUAGE TypeApplications #-}
 
 module DataFrame.IO.Parquet.Reader.Pruning (
+    PruningResult (..),
     pruneRowGroups,
     rowGroupMayMatch,
 ) where
@@ -23,19 +24,8 @@ import DataFrame.IO.Parquet.Metadata (
     buildColumnCatalog,
  )
 import DataFrame.IO.Parquet.Reader.Options (ParquetReadOptions (..))
-import DataFrame.IO.Parquet.Reader.Types (ValidatedRowGroup (..))
-import DataFrame.IO.Parquet.Thrift (
-    ColumnChunk (..),
-    ColumnMetaData (..),
-    ConvertedType (..),
-    FileMetadata (..),
-    IntType (..),
-    LogicalType (..),
-    RowGroup (..),
-    Statistics (..),
-    ThriftType (..),
-    unField,
- )
+import DataFrame.IO.Parquet.Reader.Types
+import DataFrame.IO.Parquet.Thrift
 import DataFrame.IO.Parquet.Utils (ColumnDescription (..))
 import DataFrame.Internal.Binary (littleEndianWord32, littleEndianWord64)
 import DataFrame.Internal.Expression (
@@ -46,89 +36,106 @@ import DataFrame.Internal.Expression (
  )
 import Type.Reflection (TypeRep, typeRep)
 
--- | Prune row groups by predicate statistics and (without predicate) rowRange.
+-- | Row groups left to decode and the selection still to apply afterwards.
+data PruningResult = PruningResult
+    { keptGroups :: !(VB.Vector ValidatedRowGroup)
+    , residualSelection :: !ResidualSelection
+    }
+
+-- | Prune by predicate statistics when a predicate is set, else by file rows.
 pruneRowGroups ::
     ParquetReadOptions ->
+    Maybe (Expr Bool) ->
     ColumnCatalog ->
     VB.Vector ValidatedRowGroup ->
-    (VB.Vector ValidatedRowGroup, Maybe (Int, Int), Maybe (VU.Vector Int))
-pruneRowGroups opts catalog rowGroups =
-    case (opts.predicate, opts.rowRange, opts.selectedRows) of
-        (Nothing, Nothing, Nothing) ->
-            (select [g | g <- indices, allRows VB.! g > 0], Nothing, Nothing)
-        (Nothing, Nothing, Just sel)
-            | VU.null sel -> (VB.empty, Nothing, Nothing)
-            | otherwise -> pruneBySelectedRows sel
-        (Nothing, Just (startRow, endRow), sel)
-            | startRow >= endRow || endRow <= 0 -> (VB.empty, Nothing, Nothing)
-            | otherwise ->
-                let s = max 0 startRow
-                    groups =
-                        [ g
-                        | g <- indices
-                        , let off = allOffsets VB.! g
-                        , let n = allRows VB.! g
-                        , n > 0
-                        , off < toInteger endRow
-                        , off + n > toInteger s
-                        ]
-                    base = case groups of
-                        [] -> 0
-                        (g : _) -> allOffsets VB.! g
-                    rebased =
-                        ( fromInteger (toInteger s - base)
-                        , fromInteger (toInteger endRow - base)
-                        )
-                 in (select groups, Just rebased, sel)
-        -- With a predicate, rowRange/selectedRows index filtered rows.
-        (Just expr, range, sel) ->
-            let groups =
-                    [ g
-                    | g <- indices
-                    , allRows VB.! g > 0
-                    , rowGroupMayMatchWithCatalog catalog (rowGroups VB.! g).chunks expr
-                    ]
-             in (select groups, range, sel)
+    PruningResult
+pruneRowGroups opts predicate catalog rowGroups = case predicate of
+    -- With a predicate, rowRange/selectedRows index filtered rows.
+    Just expr ->
+        PruningResult
+            (pruneByPredicate catalog expr rowGroups)
+            (OnFilteredRows expr selection)
+    Nothing -> pruneByFileRows selection rowGroups
+  where
+    selection = mkRowSelection opts.rowRange opts.selectedRows
+
+-- | Drop empty groups and groups whose statistics rule out the predicate.
+pruneByPredicate ::
+    ColumnCatalog ->
+    Expr Bool ->
+    VB.Vector ValidatedRowGroup ->
+    VB.Vector ValidatedRowGroup
+pruneByPredicate catalog expr =
+    VB.filter $ \g -> g.rowCount > 0 && rowGroupMayMatchWithCatalog catalog g.chunks expr
+
+-- | Keep only groups touched by a file-row selection and rebase it onto them.
+pruneByFileRows :: RowSelection -> VB.Vector ValidatedRowGroup -> PruningResult
+pruneByFileRows selection rowGroups = case selection of
+    SelectAll -> kept nonEmptyGroups SelectAll
+    SelectIndices ix
+        | VU.null ix -> none
+        | VU.any (\i -> i < 0 || toInteger i >= totalFileRows) ix ->
+            kept nonEmptyGroups selection
+        | otherwise -> pruneByIndices ix
+    SelectRange r -> pruneByRange r SelectRange
+    SelectRangeThenIndices r ix
+        | VU.null ix -> none
+        | otherwise ->
+            let res = pruneByRange r (`SelectRangeThenIndices` ix)
+             in if VB.null res.keptGroups then kept [] (SelectIndices ix) else res
   where
     indices = [0 .. VB.length rowGroups - 1]
     allRows = VB.map (.rowCount) rowGroups
     allOffsets = VB.prescanl' (+) 0 allRows
     totalFileRows = VB.sum allRows
-    select = VB.map (rowGroups VB.!) . VB.fromList
+    nonEmptyGroups = [g | g <- indices, allRows VB.! g > 0]
+    kept gs = PruningResult (VB.map (rowGroups VB.!) (VB.fromList gs)) . OnDecodedRows
+    none = kept [] SelectAll
 
-    pruneBySelectedRows sel
-        | VU.any (\i -> i < 0 || toInteger i >= totalFileRows) sel =
-            (select [g | g <- indices, allRows VB.! g > 0], Nothing, Just sel)
+    pruneByRange (startRow, endRow) rebuild
+        | startRow >= endRow || endRow <= 0 = none
         | otherwise =
-            let needed =
+            let s = max 0 startRow
+                groups =
                     [ g
-                    | g <- indices
+                    | g <- nonEmptyGroups
                     , let off = allOffsets VB.! g
-                    , let n = allRows VB.! g
-                    , n > 0
-                    , VU.any (\i -> let r = toInteger i in r >= off && r < off + n) sel
+                    , off < toInteger endRow
+                    , off + allRows VB.! g > toInteger s
                     ]
-                keptSpans =
-                    VB.fromList $
-                        zipWith
-                            ( \g localBase ->
-                                (allOffsets VB.! g, allOffsets VB.! g + allRows VB.! g, localBase)
-                            )
-                            needed
-                            (scanl (+) 0 [allRows VB.! g | g <- needed])
-                remap idx = go 0 (VB.length keptSpans - 1)
-                  where
-                    r = toInteger idx
-                    go lo hi =
-                        let mid = (lo + hi) `div` 2
-                            (off, end, localBase) = keptSpans VB.! mid
-                         in if r < off
-                                then go lo (mid - 1)
-                                else
-                                    if r >= end
-                                        then go (mid + 1) hi
-                                        else fromInteger (localBase + (r - off))
-             in (select needed, Nothing, Just (VU.map remap sel))
+                base = case groups of
+                    [] -> 0
+                    (g : _) -> allOffsets VB.! g
+             in kept groups . rebuild $
+                    (fromInteger (toInteger s - base), fromInteger (toInteger endRow - base))
+
+    pruneByIndices ix =
+        let needed =
+                [ g
+                | g <- nonEmptyGroups
+                , let off = allOffsets VB.! g
+                , VU.any (\i -> let r = toInteger i in r >= off && r < off + allRows VB.! g) ix
+                ]
+            keptSpans =
+                VB.fromList $
+                    zipWith
+                        ( \g localBase -> (allOffsets VB.! g, allOffsets VB.! g + allRows VB.! g, localBase)
+                        )
+                        needed
+                        (scanl (+) 0 [allRows VB.! g | g <- needed])
+            remap idx = go 0 (VB.length keptSpans - 1)
+              where
+                r = toInteger idx
+                go lo hi =
+                    let mid = (lo + hi) `div` 2
+                        (off, end, localBase) = keptSpans VB.! mid
+                     in if r < off
+                            then go lo (mid - 1)
+                            else
+                                if r >= end
+                                    then go (mid + 1) hi
+                                    else fromInteger (localBase + (r - off))
+         in kept needed (SelectIndices (VU.map remap ix))
 
 -- | Conservative check: False only when row-group stats rule out the predicate.
 rowGroupMayMatch :: FileMetadata -> RowGroup -> Expr Bool -> Bool

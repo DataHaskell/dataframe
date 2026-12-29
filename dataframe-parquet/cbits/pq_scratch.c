@@ -13,6 +13,9 @@ int32_t pq_grow(
     }
     const size_t max_elems = SIZE_MAX / elem_size;
     size_t next_cap = (*cap == 0) ? min_cap : *cap;
+    if (next_cap == 0) {
+        next_cap = 1u; /* min_cap == 0 must not stall the doubling loop */
+    }
     if (next_cap > max_elems) {
         next_cap = max_elems;
     }

@@ -1,23 +1,34 @@
 {-# LANGUAGE BangPatterns #-}
-{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE TupleSections #-}
 
 module DataFrame.IO.Parquet.Reader.BytesBuffer (
     ByteSlab,
+    SlabSlots,
+    newSlabSlots,
+    writeSlabSlot,
+    takeSlabSlot,
+    releaseSlabSlots,
+    DirectOutcome (..),
     DirectBytesBuffer (..),
     BytesStorage (..),
+    recordDirectOverflow,
     allocateBytesStorage,
     releaseBytesStorage,
     freezeBytesStorage,
 ) where
 
-import Control.Exception (finally, mask_)
-import Control.Monad (forM_, when)
+import Control.Exception (bracket, finally, mask_, onException)
+import Control.Monad (forM_, when, (>=>))
 import Control.Monad.ST (RealWorld)
+import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Int (Int32)
 import Data.Primitive.ByteArray (
     ByteArray,
     MutableByteArray,
+    copyMutableByteArray,
+    newByteArray,
     newPinnedByteArray,
     readByteArray,
     shrinkMutableByteArray,
@@ -35,14 +46,7 @@ import DataFrame.IO.Parquet.Reader.FFI (
     spliceByteSlab,
  )
 import DataFrame.IO.Parquet.Reader.Scheduler (WorkItem (..), runWorkQueue)
-import DataFrame.IO.Parquet.Reader.Types (
-    ByteSlab,
-    BytesLayout (..),
-    PageSlice (..),
-    checkedAdd,
-    checkedMul,
-    is64BitInt,
- )
+import DataFrame.IO.Parquet.Reader.Types
 import DataFrame.Internal.Column (Column (PackedText))
 import DataFrame.Internal.Column.Bitmap (Bitmap)
 import DataFrame.Internal.Data.PackedText (
@@ -55,19 +59,65 @@ import Foreign.Ptr (Ptr, nullPtr)
 -- | Width of the row offsets in a packed text column.
 data OffsetWidth = Offsets32 | Offsets64 deriving (Eq)
 
+-- | Masked single-ownership array of C 'ByteSlab' pointers.
+newtype SlabSlots = SlabSlots (VBM.IOVector (Ptr ByteSlab))
+
+newSlabSlots :: Int -> IO SlabSlots
+newSlabSlots n = SlabSlots <$> VBM.replicate n nullPtr
+
+writeSlabSlot :: SlabSlots -> Int -> Ptr ByteSlab -> IO ()
+writeSlabSlot (SlabSlots v) i slab
+    | i < 0 || i >= VBM.length v =
+        error ("writeSlabSlot: slot out of bounds: " <> show i)
+    | slab == nullPtr = error "writeSlabSlot: null slab"
+    | otherwise = mask_ $ do
+        prev <- VBM.read v i
+        when (prev /= nullPtr) $
+            error ("writeSlabSlot: slot already populated: " <> show i)
+        VBM.write v i slab
+
+takeSlabSlot :: SlabSlots -> Int -> IO (Ptr ByteSlab)
+takeSlabSlot (SlabSlots v) i
+    | i < 0 || i >= VBM.length v =
+        error ("takeSlabSlot: slot out of bounds: " <> show i)
+    | otherwise = mask_ $ do
+        slab <- VBM.read v i
+        VBM.write v i nullPtr
+        pure slab
+
+releaseSlabSlots :: SlabSlots -> IO ()
+releaseSlabSlots slots@(SlabSlots v) =
+    mask_ $ forM_ [0 .. VBM.length v - 1] (takeSlabSlot slots >=> freeNonNullSlab)
+
+freeNonNullSlab :: Ptr ByteSlab -> IO ()
+freeNonNullSlab slab = when (slab /= nullPtr) (freeByteSlab slab)
+
+-- | Decode outcome for the single-slice pinned fast path.
+data DirectOutcome
+    = DirectOk
+    | DirectOverflowed !(Ptr ByteSlab)
+
 -- | Zero-copy pinned buffers for a single small byte-array slice.
 data DirectBytesBuffer = DirectBytesBuffer
     { bytes :: !(MutableByteArray RealWorld)
     , capacity :: !Int
     , offsets :: !(MutableByteArray RealWorld)
-    , overflowSlab :: !(VBM.IOVector (Ptr ByteSlab))
+    , outcome :: !(IORef DirectOutcome)
     }
 
 -- | Backing storage for byte-array columns, shared with 'Reader.Buffer'.
 data BytesStorage
-    = DirectBytes !DirectBytesBuffer -- fast path
-    -- Multiple row groups or large text columns.
-    | SlicedBytes !(VBM.IOVector (Ptr ByteSlab))
+    = DirectBytes !DirectBytesBuffer
+    | SlicedBytes !SlabSlots
+
+recordDirectOverflow :: DirectBytesBuffer -> Ptr ByteSlab -> IO ()
+recordDirectOverflow directBuf slab
+    | slab == nullPtr = error "recordDirectOverflow: null slab"
+    | otherwise = mask_ $ do
+        dup <- atomicModifyIORef' directBuf.outcome $ \case
+            DirectOk -> (DirectOverflowed slab, False)
+            other -> (other, True)
+        when dup $ error "recordDirectOverflow: overflow slab already set"
 
 -- | Allocate pinned direct storage for one small slice, else per-slice slabs.
 allocateBytesStorage ::
@@ -75,25 +125,17 @@ allocateBytesStorage ::
 allocateBytesStorage totalRows bytesLayout slices
     | VB.length slices == 1 =
         allocateSingleSlice totalRows bytesLayout (VB.unsafeIndex slices 0)
-    | otherwise =
-        SlicedBytes <$> VBM.replicate (VB.length slices) nullPtr
+    | otherwise = SlicedBytes <$> newSlabSlots (VB.length slices)
 
 allocateSingleSlice :: Int -> BytesLayout -> PageSlice -> IO BytesStorage
 allocateSingleSlice totalRows bytesLayout slice =
     case directCapacity totalRows bytesLayout slice of
         Just cap -> do
-            bytesMba <- newPinnedByteArray (checkedAdd "direct bytes capacity" cap 32)
+            bytesMba <- newPinnedByteArray cap
             offsMba <- allocateOffsets Offsets32 totalRows
-            overflowVec <- VBM.replicate 1 nullPtr
-            pure $
-                DirectBytes
-                    DirectBytesBuffer
-                        { bytes = bytesMba
-                        , capacity = cap
-                        , offsets = offsMba
-                        , overflowSlab = overflowVec
-                        }
-        Nothing -> SlicedBytes <$> VBM.replicate 1 nullPtr
+            outRef <- newIORef DirectOk
+            pure (DirectBytes (DirectBytesBuffer bytesMba cap offsMba outRef))
+        Nothing -> SlicedBytes <$> newSlabSlots 1
 
 -- | Reserve pinned byte capacity when one slice fits in Int32 offsets.
 directCapacity :: Int -> BytesLayout -> PageSlice -> Maybe Int
@@ -111,81 +153,62 @@ directCapacity totalRows bytesLayout slice
 -- | Free any remaining C slabs owned by a 'BytesStorage'.
 releaseBytesStorage :: BytesStorage -> IO ()
 releaseBytesStorage (DirectBytes directBuf) =
-    releaseSlabVector directBuf.overflowSlab
-releaseBytesStorage (SlicedBytes slabVec) = releaseSlabVector slabVec
-
-releaseSlabVector :: VBM.IOVector (Ptr ByteSlab) -> IO ()
-releaseSlabVector slabVec =
-    forM_ [0 .. VBM.length slabVec - 1] (releaseSlabSlot slabVec)
-
-releaseSlabSlot :: VBM.IOVector (Ptr ByteSlab) -> Int -> IO ()
-releaseSlabSlot slabVec s = mask_ $ do
-    slab <- VBM.read slabVec s
-    when (slab /= nullPtr) $ do
-        VBM.write slabVec s nullPtr
-        freeByteSlab slab
+    mask_ $
+        atomicModifyIORef' directBuf.outcome (DirectOk,) >>= \case
+            DirectOverflowed slab -> freeByteSlab slab
+            DirectOk -> pure ()
+releaseBytesStorage (SlicedBytes slots) = releaseSlabSlots slots
 
 -- | Freeze decoded byte-array storage into a 'PackedText' column.
 freezeBytesStorage ::
-    Bool ->
-    Int ->
-    VB.Vector PageSlice ->
-    Maybe Bitmap ->
-    BytesStorage ->
-    IO Column
+    Bool -> Int -> VB.Vector PageSlice -> Maybe Bitmap -> BytesStorage -> IO Column
 freezeBytesStorage useParallel totalRows slices maybeBm bytesStorage =
     case bytesStorage of
-        DirectBytes directBuf -> do
-            overflowPtr <- VBM.read directBuf.overflowSlab 0
-            if overflowPtr == nullPtr
-                then do
+        DirectBytes directBuf ->
+            bracket (claimOverflow directBuf) (mapM_ releaseSlabSlots) $ \case
+                Just slots -> spliceByteSlabs False totalRows slices maybeBm slots
+                Nothing -> do
                     writtenBytes <-
                         fromIntegral <$> (readByteArray directBuf.offsets totalRows :: IO Int32)
                     when (writtenBytes < 0 || writtenBytes > directBuf.capacity) $
                         error ("DirectBytes terminal offset out of bounds: " <> show writtenBytes)
-                    shrinkMutableByteArray directBuf.bytes (max 1 writtenBytes)
-                    bytesBa <- unsafeFreezeByteArray directBuf.bytes
+                    bytesBa <-
+                        if directBuf.capacity >= 4096 && writtenBytes * 2 < directBuf.capacity
+                            then do
+                                dst <- newByteArray (max 1 writtenBytes)
+                                copyMutableByteArray dst 0 directBuf.bytes 0 writtenBytes
+                                unsafeFreezeByteArray dst
+                            else do
+                                shrinkMutableByteArray directBuf.bytes (max 1 writtenBytes)
+                                unsafeFreezeByteArray directBuf.bytes
                     offsBa <- unsafeFreezeByteArray directBuf.offsets
-                    pure
-                        ( freezePackedText
-                            Offsets32
-                            totalRows
-                            maybeBm
-                            bytesBa
-                            offsBa
-                        )
-                else
-                    spliceByteSlabs
-                        False
-                        totalRows
-                        slices
-                        maybeBm
-                        directBuf.overflowSlab
-        SlicedBytes slabVec ->
-            spliceByteSlabs useParallel totalRows slices maybeBm slabVec
+                    pure (freezePackedText Offsets32 totalRows maybeBm bytesBa offsBa)
+        SlicedBytes slots -> spliceByteSlabs useParallel totalRows slices maybeBm slots
+
+-- | Claim an overflow slab into a 1-slot 'SlabSlots'; call masked.
+claimOverflow :: DirectBytesBuffer -> IO (Maybe SlabSlots)
+claimOverflow directBuf =
+    atomicModifyIORef' directBuf.outcome (DirectOk,) >>= \case
+        DirectOk -> pure Nothing
+        DirectOverflowed slab ->
+            (newSlabSlots 1 >>= \s -> Just s <$ writeSlabSlot s 0 slab)
+                `onException` freeNonNullSlab slab
 
 spliceByteSlabs ::
-    Bool ->
-    Int ->
-    VB.Vector PageSlice ->
-    Maybe Bitmap ->
-    VBM.IOVector (Ptr ByteSlab) ->
-    IO Column
-spliceByteSlabs useParallel totalRows slices maybeBm slabVec
-    | nSlices /= VB.length slices =
-        error
-            ( "ByteSlab count mismatch: expected "
-                <> show (VB.length slices)
-                <> ", got "
-                <> show nSlices
-            )
-    | otherwise = doSplice `finally` cleanup
+    Bool -> Int -> VB.Vector PageSlice -> Maybe Bitmap -> SlabSlots -> IO Column
+spliceByteSlabs useParallel totalRows slices maybeBm slots@(SlabSlots slabVec) =
+    doSplice `finally` releaseSlabSlots slots
   where
     nSlices = VBM.length slabVec
 
-    cleanup = releaseSlabVector slabVec
-
     doSplice = do
+        when (nSlices /= VB.length slices) $
+            error
+                ( "ByteSlab count mismatch: expected "
+                    <> show (VB.length slices)
+                    <> ", got "
+                    <> show nSlices
+                )
         (sliceByteLens, totalBytes) <- measureSlabs slabVec
         let !width = chooseOffsetWidth totalBytes
             !byteOffsets = VU.prescanl' (+) 0 sliceByteLens
@@ -194,22 +217,23 @@ spliceByteSlabs useParallel totalRows slices maybeBm slabVec
         let spliceItems =
                 [ WorkItem
                     { weight = VU.unsafeIndex sliceByteLens s
-                    , run = \() -> do
-                        slab <- VBM.read slabVec s
-                        spliceByteSlab
-                            slab
-                            (VU.unsafeIndex byteOffsets s)
-                            (VB.unsafeIndex slices s).destinationRow
-                            dstBytesMba
-                            dstOffsMba
-                            (width == Offsets64)
-                        releaseSlabSlot slabVec s
+                    , run =
+                        bracket (takeSlabSlot slots s) freeNonNullSlab $ \slab -> do
+                            when (slab == nullPtr) $ error ("Missing ByteSlab for slice " <> show s)
+                            spliceByteSlab
+                                slab
+                                (VU.unsafeIndex byteOffsets s)
+                                (VB.unsafeIndex slices s).destinationRow
+                                dstBytesMba
+                                totalBytes
+                                dstOffsMba
+                                totalRows
+                                (width == Offsets64)
                     }
                 | s <- [0 .. nSlices - 1]
                 ]
-            useParSplice =
-                useParallel && totalBytes >= parallelSpliceThreshold && nSlices >= 4
-        runWorkQueue useParSplice ($ ()) spliceItems
+            useParSplice = useParallel && totalBytes >= parallelSpliceThreshold && nSlices >= 4
+        runWorkQueue useParSplice spliceItems
         bytesBa <- unsafeFreezeByteArray dstBytesMba
         offsBa <- unsafeFreezeByteArray dstOffsMba
         pure (freezePackedText width totalRows maybeBm bytesBa offsBa)
@@ -268,7 +292,7 @@ freezePackedText width totalRows maybeBm bytesBa offsBa = case width of
                 maybeBm
                 (PackedTextData bytesBa (Offs64 offs64) Nothing False)
 maxDirectBytes :: Int
-maxDirectBytes = fromIntegral (maxBound :: Int32) - 32
+maxDirectBytes = 16 * 1024 * 1024
 
 int32MaxVal :: Int
 int32MaxVal = fromIntegral (maxBound :: Int32)

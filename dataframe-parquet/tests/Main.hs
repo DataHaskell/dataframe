@@ -7,16 +7,18 @@
 -- | Tests for the writer-buffer logic in "DataFrame.IO.Utils.RandomAccess".
 module Main where
 
-import Control.Exception (SomeException, catch, evaluate, try)
+import Control.Exception (IOException, SomeException, catch, evaluate, try)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Builder as BB
+import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Unsafe as BSU
-import Data.List (sortOn)
+import Data.List (isInfixOf, mapAccumL, sortOn)
 import qualified System.Exit as Exit
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.HUnit
 
-import Control.Monad (unless)
+import Control.Monad (forM_, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.ST (stToIO)
 import Data.Foldable (toList)
@@ -26,6 +28,11 @@ import Data.Maybe (fromJust, listToMaybe)
 import qualified Data.Text as T
 import qualified Data.Text.Array as TA
 import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock (UTCTime (..), picosecondsToDiffTime)
+import qualified Data.Vector as VB
+import qualified Data.Vector.Storable as VS
+import qualified Data.Vector.Storable.Mutable as VSM
+import qualified Data.Vector.Unboxed as VU
 import DataFrame.Errors (DataFrameException (ColumnsNotFoundException))
 import DataFrame.IO.Parquet (
     ParquetReadOptions (..),
@@ -33,25 +40,39 @@ import DataFrame.IO.Parquet (
     readMetadataFromPath,
     readParquet,
     readParquetFiles,
+    readParquetFilesWithOpts,
     readParquetWithOpts,
     _readParquetWithOpts,
  )
+import qualified DataFrame.IO.Parquet.Levels as Levels
 import DataFrame.IO.Parquet.Metadata (leafOf)
 import DataFrame.IO.Parquet.Reader (readParquetFile)
 import DataFrame.IO.Parquet.Reader.Buffer (emptyColumnForLayout)
 import DataFrame.IO.Parquet.Reader.FFI (parsePageHeader)
 import DataFrame.IO.Parquet.Reader.Plan (buildReadPlan)
 import DataFrame.IO.Parquet.Reader.Pruning (rowGroupMayMatch)
+import DataFrame.IO.Parquet.Reader.Slice (
+    sliceTargetBytes,
+    splitLargeChunksAtPages,
+ )
 import qualified DataFrame.IO.Parquet.Reader.Types as Reader
+import qualified DataFrame.IO.Parquet.Schema as Schema
 import DataFrame.IO.Parquet.Thrift (unField)
 import qualified DataFrame.IO.Parquet.Thrift as Thrift
-import DataFrame.IO.Parquet.Time (dayToJulianDay, julianDayToDay)
+import DataFrame.IO.Parquet.Time (
+    dayToJulianDay,
+    int96ToUTCTime,
+    julianDayToDay,
+    timestampLogical,
+    utcTimeToInt96,
+ )
 import DataFrame.IO.Parquet.Writer (
     ParquetWriteOptions (..),
     defaultParquetWriteOptions,
     writeParquet,
     writeParquetWithOptions,
  )
+import qualified DataFrame.IO.Parquet.Writer.Metadata as WM
 import DataFrame.IO.Utils.RandomAccess
 import DataFrame.Internal.Column (Column (..), columnTypeString, fromList)
 import DataFrame.Internal.DataFrame (
@@ -60,15 +81,29 @@ import DataFrame.Internal.DataFrame (
     fromColumns,
     getColumn,
  )
-import DataFrame.Internal.Expression (getColumns)
-import DataFrame.Internal.Expression.Operators (col, lit, (.==.), (.||.))
+import DataFrame.Internal.Expression (Expr, getColumns)
+import DataFrame.Internal.Expression.Operators (
+    col,
+    lit,
+    (.&&.),
+    (./=.),
+    (.<.),
+    (.<=.),
+    (.==.),
+    (.>.),
+    (.>=.),
+    (.||.),
+ )
 import DataFrame.Operations.Subset (range, select)
+import qualified DataFrame.Operations.Subset as DS
 import qualified DataFrame.Typed.IO.Parquet as Typed
 import qualified DataFrame.Typed.Operations as DT
 import Foreign.Ptr (castPtr)
+import qualified GHC.Exts as Exts
 import Pinch (Enumeration (..), putField)
 import qualified Pinch
 import System.Directory (listDirectory)
+import System.IO.Error (ioeGetErrorString, isUserError)
 
 directWrites :: Test
 directWrites = TestCase $ do
@@ -333,7 +368,10 @@ modularReaderProjection = TestCase $ withSystemTempDirectory "dfpq-projection" $
     assertEqual
         "predicate leaf alias rewrites to canonical column name"
         (Just ["left.unique"])
-        (fmap getColumns predPlan.postDecode.predicate)
+        ( case predPlan.postDecode.residual of
+            Reader.OnFilteredRows e _ -> Just (getColumns e)
+            Reader.OnDecodedRows _ -> Nothing
+        )
     badPred <-
         try @DataFrameException $
             evaluate $
@@ -424,6 +462,124 @@ modularReaderDisjunction = TestCase $ withSystemTempDirectory "dfpq-disjunction"
                         , Thrift.stats_is_min_value_exact = putField Nothing
                         }
              in chunk{Thrift.cmd_statistics = putField (Just stats)}
+
+intComparisons ::
+    [ ( String
+      , Expr Int32 -> Expr Int32 -> Expr Bool
+      , Expr Int32 -> Expr Int32 -> Expr Bool
+      , Int32 -> Int32 -> Bool
+      )
+    ]
+intComparisons =
+    [ ("<", (.<.), (.>.), (<))
+    , ("<=", (.<=.), (.>=.), (<=))
+    , (">", (.>.), (.<.), (>))
+    , (">=", (.>=.), (.<=.), (>=))
+    , ("==", (.==.), (.==.), (==))
+    , ("/=", (./=.), (./=.), (/=))
+    ]
+
+strictBytes :: BB.Builder -> BS.ByteString
+strictBytes = BL.toStrict . BB.toLazyByteString
+
+setInt32Bounds ::
+    Int32 -> Int32 -> Thrift.ColumnMetaData -> Thrift.ColumnMetaData
+setInt32Bounds lo hi chunk = chunk{Thrift.cmd_statistics = putField (Just stats)}
+  where
+    stats =
+        Thrift.Statistics
+            { Thrift.stats_max = putField Nothing
+            , Thrift.stats_min = putField Nothing
+            , Thrift.stats_null_count = putField Nothing
+            , Thrift.stats_distinct_count = putField Nothing
+            , Thrift.stats_max_value = putField (Just (strictBytes (BB.int32LE hi)))
+            , Thrift.stats_min_value = putField (Just (strictBytes (BB.int32LE lo)))
+            , Thrift.stats_is_max_value_exact = putField (Just True)
+            , Thrift.stats_is_min_value_exact = putField (Just True)
+            }
+
+pruningBoundaries :: Test
+pruningBoundaries = TestCase $ withSystemTempDirectory "dfpq-bounds" $ \dir -> do
+    let out = dir </> "bounds.parquet"
+        x = col @Int32 "x"
+    writeParquet out (fromColumns [("x", fromList [0 :: Int32])])
+    original <- readMetadataFromPath out
+    forM_ [(-2, 2), (0, 0)] $ \(lo, hi) -> do
+        let metadata = mapChunkMetadata (setInt32Bounds lo hi) original
+            mayMatch expr = all (\rg -> rowGroupMayMatch metadata rg expr) (unField metadata.row_groups)
+        forM_ [lo - 1, lo, hi, hi + 1] $ \value ->
+            forM_ intComparisons $ \(op, forward, backward, cmp) -> do
+                let label = show ((lo, hi), op, value)
+                    expected = any (`cmp` value) [lo .. hi]
+                assertEqual
+                    (label <> " column first")
+                    expected
+                    (mayMatch (forward x (lit value)))
+                assertEqual
+                    (label <> " literal first")
+                    expected
+                    (mayMatch (backward (lit value) x))
+        let yes = x .==. lit lo
+            no = x .>. lit hi
+        forM_ [(yes, True), (no, False)] $ \(lhs, l) ->
+            forM_ [(yes, True), (no, False)] $ \(rhs, r) -> do
+                let label = show ((lo, hi), l, r)
+                assertEqual (label <> " AND") (l && r) (mayMatch (lhs .&&. rhs))
+                assertEqual (label <> " OR") (l || r) (mayMatch (lhs .||. rhs))
+
+pruningOracle :: Test
+pruningOracle = TestCase $ withSystemTempDirectory "dfpq-pruning" $ \dir -> do
+    let out = dir </> "stats.parquet"
+        values = concatMap (replicate 4) [-2, 0, 2 :: Int32]
+        x = col @Int32 "x"
+        comparisons = [(op, forward x (lit 0)) | (op, forward, _, _) <- intComparisons]
+        predicates =
+            comparisons
+                <> [ ("AND", (x .>=. lit 0) .&&. (lit 2 .>. x))
+                   , ("OR", (x .<. lit 0) .||. (x .>. lit 0))
+                   ]
+        addBounds remaining rg =
+            let (rows, rest) = splitAt (fromIntegral (unField rg.rg_num_rows)) remaining
+                patch cc =
+                    cc
+                        { Thrift.cc_meta_data =
+                            putField
+                                (setInt32Bounds (minimum rows) (maximum rows) <$> unField cc.cc_meta_data)
+                        }
+             in (rest, rg{Thrift.rg_columns = putField (map patch (unField rg.rg_columns))})
+    writeParquetWithOptions
+        tinyWriteOpts{rowGroupSize = 1}
+        out
+        (fromColumns [("x", fromList values)])
+    original <- readMetadataFromPath out
+    let (_, groups) = mapAccumL addBounds values (unField original.row_groups)
+        metadata = original{Thrift.row_groups = putField groups}
+        footer = Pinch.encode Pinch.compactProtocol metadata
+    assertEqual "three row groups" 3 (Prelude.length groups)
+    contents <- BS.readFile out
+    let trailerOffset = BS.length contents - 8
+        footerOffset =
+            trailerOffset
+                - BS.foldr
+                    (\byte rest -> fromIntegral byte + 256 * rest)
+                    0
+                    (BS.take 4 (BS.drop trailerOffset contents))
+    BS.writeFile
+        out
+        ( BS.take footerOffset contents
+            <> footer
+            <> strictBytes (BB.int32LE (fromIntegral (BS.length footer)))
+            <> WM.magic
+        )
+    full <- readParquet out
+    forM_ predicates $ \(label, predicate) -> do
+        let matching = map (\rg -> rowGroupMayMatch metadata rg predicate) groups
+        assertBool
+            (label <> " prunes some but not all groups")
+            (or matching && not (and matching))
+        got <-
+            readParquetWithOpts defaultParquetReadOptions{predicate = Just predicate} out
+        assertEqual label (DS.filter predicate full) got
 
 mapChunkMetadata ::
     (Thrift.ColumnMetaData -> Thrift.ColumnMetaData) ->
@@ -562,12 +718,60 @@ memoryBufferRejectsNegativePositions = TestCase $ do
         )
         [stToIO (writeWord32At buffer (-1) 0), stToIO (writeWord64At buffer (-1) 0)]
     let source = TA.run (TA.new 1)
-    negativeOffset <-
-        try @SomeException (stToIO (appendTextArraySlice buffer source (-1) 0))
-    assertBool "negative text array offset rejected" $
-        case negativeOffset of
-            Left _ -> True
-            Right _ -> False
+    forM_ [(-1, 0), (0, -1), (1, 1)] $ \(offset, count) -> do
+        result <-
+            try @IOException (stToIO (appendTextArraySlice buffer source offset count))
+        case result of
+            Left err -> assertBool "expected userError" (isUserError err)
+            Right _ -> assertFailure ("accepted text array slice " <> show (offset, count))
+
+emptySchemaTypes :: Test
+emptySchemaTypes = TestCase $ do
+    let i96 = Thrift.INT96 Pinch.enum
+        i32 = Thrift.INT32 Pinch.enum
+        i64 = Thrift.INT64 Pinch.enum
+        leaf name physical = WM.mkSchemaElem name physical False Nothing
+        decimal name physical scale =
+            leaf
+                name
+                physical
+                ( Just
+                    (Thrift.LT_DECIMAL (putField (Thrift.DecimalType (putField scale) (putField 4))))
+                )
+        leaves =
+            [ leaf "i96" i96 Nothing
+            , leaf "nullable" i96 Nothing
+            , leaf "timestamp" i64 (Just timestampLogical)
+            , decimal "decimal32" i32 2
+            , decimal "decimal64" i64 4
+            , decimal "invalid32" i32 5
+            , decimal "invalid64" i64 5
+            ]
+        df =
+            Schema.schemaToEmptyDataFrame
+                (Exts.fromList ["nullable"])
+                (WM.rootSchemaElement 7 : leaves)
+    assertEqual
+        "physical INT96"
+        (fromList @UTCTime [])
+        (Schema.emptyColumnForType (Just i96))
+    assertEqual
+        "nullable INT96"
+        (fromList @(Maybe UTCTime) [])
+        (Schema.emptyNullableColumnForType (Just i96))
+    assertEqual
+        "empty leaf column types"
+        ( fromColumns
+            [ ("i96", fromList @UTCTime [])
+            , ("nullable", fromList @(Maybe UTCTime) [])
+            , ("timestamp", fromList @UTCTime [])
+            , ("decimal32", fromList @Double [])
+            , ("decimal64", fromList @Double [])
+            , ("invalid32", fromList @Int32 [])
+            , ("invalid64", fromList @Int64 [])
+            ]
+        )
+        df
 
 julianDayRoundTrip :: Test
 julianDayRoundTrip = TestCase $ do
@@ -601,11 +805,14 @@ tests =
         , TestLabel
             "modular reader prunes signed integer disjunctions"
             modularReaderDisjunction
+        , TestLabel "statistics comparison boundaries" pruningBoundaries
+        , TestLabel "predicate pruning agrees with eager filtering" pruningOracle
         , TestLabel "ReaderIO applicative sequencing" readerIOApplicativeOrder
         , TestLabel "reader validates plans and ranges" readerValidation
         , TestLabel
             "empty columns use observed nullability"
             emptyColumnsUseObservedNullability
+        , TestLabel "empty schema uses physical and logical types" emptySchemaTypes
         , TestLabel
             "MemoryBuffer rejects negative positions"
             memoryBufferRejectsNegativePositions
@@ -672,8 +879,14 @@ tests =
         , TestLabel "modular reader: fixed columns end-to-end" testModularReaderFixed
         , TestLabel "modular reader: bytes columns end-to-end" testModularReaderBytes
         , TestLabel
-            "modular reader: full parity on tests/data/*.parquet"
-            testModularReaderAllDataFiles
+            "parallel and sequential reads agree on fixture files"
+            testParallelSequentialAllDataFiles
+        , TestLabel "selectedRows agrees with eager selection" selectedRowsOracle
+        , TestLabel "large single row group splits at pages" largeRowGroupSplits
+        , TestLabel "dictionary-encoded V2 chunk splits and decodes" dictionaryV2Splits
+        , TestLabel "INT96 preserves fractional seconds" int96FractionalSeconds
+        , TestLabel "legacy converted types resolve reader layouts" legacyConvertedLayouts
+        , TestLabel "list levels distinguish nulls and empty lists" listDefinitionLevels
         ]
 
 -- | A frame big enough for 'tinyWriteOpts' to split into many row groups.
@@ -954,9 +1167,9 @@ testModularReaderBytes = TestCase $ withSystemTempDirectory "dfpq-bytes" $ \dir 
     assertEqual "sliced bytes parallel" df gotMultiPar
     assertEqual "sliced bytes sequential" df gotMultiSeq
 
--- | Full parity between modular and legacy readers on all fixture files.
-testModularReaderAllDataFiles :: Test
-testModularReaderAllDataFiles = TestCase $ do
+-- | Compare parallel and sequential reads of the checked-in fixtures.
+testParallelSequentialAllDataFiles :: Test
+testParallelSequentialAllDataFiles = TestCase $ do
     let files =
             [ "alltypes_dictionary.parquet"
             , "alltypes_plain.parquet"
@@ -970,13 +1183,365 @@ testModularReaderAllDataFiles = TestCase $ do
     mapM_
         ( \name -> do
             let path = "tests/data" </> name
-            expected <- readParquet path
             gotPar <- readParquetFile defaultParquetReadOptions{parallel = True} path
             gotSeq <- readParquetFile defaultParquetReadOptions{parallel = False} path
-            assertEqual (name <> " (parallel)") expected gotPar
-            assertEqual (name <> " (sequential)") expected gotSeq
+            assertEqual name gotSeq gotPar
         )
         files
+
+selectedRowsOracle :: Test
+selectedRowsOracle = TestCase $ withManyRowGroups $ \out -> do
+    let shards = out <> "-part-*.parquet"
+    writeParquetWithOptions
+        tinyWriteOpts{maxRowsPerFile = Just 1000}
+        shards
+        manyRowGroupsFrame
+    metadata <- readMetadataFromPath out
+    assertBool
+        "fixture has multiple row groups"
+        (Prelude.length (unField metadata.row_groups) > 1)
+    let predicate = (col @Int "n" .==. lit (-3000)) .||. (col @Int "n" .==. lit 11000)
+        sources =
+            [ ("file", readParquetWithOpts, out)
+            , ("shards", readParquetFilesWithOpts, shards)
+            ]
+    forM_ sources $ \(source, readWith, path) -> do
+        full <- readWith defaultParquetReadOptions path
+        forM_ [True, False] $ \parallel -> do
+            let opts = defaultParquetReadOptions{parallel = parallel}
+                label = source <> " parallel=" <> show parallel <> ": "
+                check name options indices eager = do
+                    got <- readWith options{selectedRows = Just indices} path
+                    assertEqual (label <> name) (DS.selectRows (VU.toList indices) eager) got
+                ranged = opts{rowRange = Just (700, 2300)}
+                emptyRange = (100, 100)
+            check "unsorted duplicates" opts (VU.fromList [2501, 0, 1002, 2501]) full
+            check "empty selection" opts VU.empty full
+            check "empty range and selection" opts{rowRange = Just emptyRange} VU.empty full
+            check
+                "range then indices"
+                ranged
+                (VU.fromList [1450, 0, 1450])
+                (range (700, 2300) full)
+            check
+                "predicate then indices"
+                opts{predicate = Just predicate}
+                (VU.fromList [1, 0, 1])
+                (DS.filter predicate full)
+            when (source == "file") $ do
+                emptyProj <-
+                    readWith
+                        opts{selectedColumns = Just [], selectedRows = Just (VU.singleton 0)}
+                        path
+                assertEqual
+                    (label <> "0-col projection with selectedRows")
+                    (DS.select [] full)
+                    emptyProj
+            forM_ [(Nothing, 3000), (Just emptyRange, 0)] $ \(rowRange, nRows) ->
+                forM_ [-1, nRows] $ \i -> do
+                    let invalid = opts{rowRange = rowRange, selectedRows = Just (VU.singleton i)}
+                    result <- try @SomeException (readWith invalid path)
+                    case result of
+                        Left _ -> pure ()
+                        Right _ ->
+                            assertFailure (label <> "accepted index " <> show i <> " in " <> show rowRange)
+
+largeRowGroupSplits :: Test
+largeRowGroupSplits = TestCase $ withSystemTempDirectory "dfpq-split" $ \dir -> do
+    let out = dir </> "pages.parquet"
+        rows = [0 .. 559999 :: Int64]
+        df =
+            fromColumns
+                [ ("n", fromList rows)
+                , ("nullable", fromList [if i `mod` 32 == 0 then Nothing else Just i | i <- rows])
+                , ("flag", fromList (map even rows))
+                ]
+        opts = defaultParquetReadOptions
+    writeParquetWithOptions
+        defaultParquetWriteOptions
+            { pageSize = 256 * 1024
+            , compressionCodec = Thrift.UNCOMPRESSED Pinch.enum
+            }
+        out
+        df
+    metadata <- readMetadataFromPath out
+    assertEqual "one row group" 1 (Prelude.length (unField metadata.row_groups))
+    let plan = buildReadPlan opts metadata
+        isParsed slice = case Reader.pages slice of
+            Reader.ParsedSlice _ headers -> not (VB.null headers)
+            Reader.RawSlice _ _ -> False
+    withMMappedFile out $ \bytes -> do
+        split <- splitLargeChunksAtPages bytes plan
+        forM_ ["n", "nullable"] $ \name -> do
+            let parts = [col.slices | col <- VB.toList split.columnPlans, col.columnName == name]
+            assertBool
+                (T.unpack name <> " splits into parsed pages")
+                ( case parts of
+                    [slices] -> VB.length slices > 1 && VB.all isParsed slices
+                    _ -> False
+                )
+        case VB.toList (VB.head plan.columnPlans).slices of
+            [original] -> case original.pages of
+                Reader.RawSlice Nothing dataRange -> do
+                    let corrupt = VS.modify (\v -> VSM.write v (fromInteger dataRange.offset) 0) bytes
+                    fallback <- splitLargeChunksAtPages corrupt plan
+                    assertEqual
+                        "bad page header preserves the raw slice"
+                        [original.pages]
+                        (map Reader.pages (VB.toList (VB.head fallback.columnPlans).slices))
+                _ -> assertFailure "expected a raw chunk without a dictionary"
+            _ -> assertFailure "expected one unsplit chunk"
+    parallel <- readParquetFile opts{parallel = True} out
+    sequential <- readParquetFile opts{parallel = False} out
+    assertEqual "sequential vs original" df sequential
+    assertEqual "parallel vs sequential" sequential parallel
+
+dictionaryV2Splits :: Test
+dictionaryV2Splits = TestCase $ withSystemTempDirectory "dfpq-dict-v2" $ \dir -> do
+    let out = dir </> "pages.parquet"
+        corrupt = dir </> "trailing.parquet"
+        opts = defaultParquetReadOptions
+        slices :: Reader.ReadPlan -> VB.Vector Reader.PageSlice
+        slices plan = (VB.head plan.columnPlans).slices
+    expected <-
+        writeDictionaryV2Fixture out (BS.singleton 2) (BS.singleton 2) BS.empty
+    metadata <- readMetadataFromPath out
+    let plan = buildReadPlan opts metadata
+    withMMappedFile out $ \bytes -> do
+        split <- splitLargeChunksAtPages bytes plan
+        case VB.toList (slices split) of
+            [first, second] -> case (first.pages, second.pages) of
+                (Reader.ParsedSlice (Just dict) before, Reader.ParsedSlice later after) -> do
+                    assertEqual
+                        "first slice validates its unused dictionary"
+                        Reader.PageDictionary
+                        dict.pageKind
+                    assertEqual
+                        "first slice has two V2 pages"
+                        [Reader.PageDataV2, Reader.PageDataV2]
+                        (map Reader.pageKind (VB.toList before))
+                    assertEqual
+                        "second slice has a dictionary index page and a V2 page"
+                        [Reader.PageData, Reader.PageDataV2]
+                        (map Reader.pageKind (VB.toList after))
+                    assertEqual
+                        "second slice uses dictionary indices"
+                        Reader.EncDict
+                        (VB.head after).encoding
+                    assertEqual "dictionary carried into second slice" (Just dict) later
+                _ -> assertFailure "expected two parsed slices with a dictionary"
+            _ -> assertFailure "expected two page-aligned slices"
+    _ <- writeDictionaryV2Fixture corrupt BS.empty BS.empty (BS.singleton 0)
+    forM_ [True, False] $ \parallel -> do
+        let mode = "parallel=" <> show parallel
+        assertEqual mode expected =<< readParquetFile opts{parallel = parallel} out
+        result <- try @IOException (readParquetFile opts{parallel = parallel} corrupt)
+        case result of
+            Left err -> assertBool mode ("corrupt Parquet page" `isInfixOf` ioeGetErrorString err)
+            Right _ -> assertFailure (mode <> " accepted a malformed trailing page")
+    -- Bad width-0 V2 repetition/definition runs must be rejected.
+    let badLvl = dir </> "bad-v2-lvl.parquet"
+    forM_
+        [ (BS.pack [2, 0], BS.empty)
+        , (BS.singleton 4, BS.empty)
+        , (BS.empty, BS.pack [2, 0])
+        ]
+        $ \(repB, defB) -> do
+            _ <- writeDictionaryV2Fixture badLvl repB defB BS.empty
+            res <- try @IOException (readParquetFile opts badLvl)
+            case res of
+                Left err ->
+                    assertBool
+                        "bad v2 level"
+                        ("corrupt Parquet page" `isInfixOf` ioeGetErrorString err)
+                Right _ -> assertFailure "accepted malformed width-0 V2 level run"
+
+-- Four rows suffice to cross the byte threshold without a large row count.
+writeDictionaryV2Fixture ::
+    FilePath -> BS.ByteString -> BS.ByteString -> BS.ByteString -> IO DataFrame
+writeDictionaryV2Fixture out repLvl defLvl trailing = do
+    let half = sliceTargetBytes `div` 2
+        plain val = strictBytes (BB.int32LE (fromIntegral (BS.length val)) <> BB.byteString val)
+        page header payload = Pinch.encode Pinch.compactProtocol header <> payload
+        base rows payload = WM.mkDataPageHeader rows (BS.length payload) (BS.length payload)
+        v2With repB defB payload =
+            let full = repB <> defB <> payload
+             in page
+                    (base 1 full)
+                        { Thrift.ph_type = putField (Thrift.DATA_PAGE_V2 Pinch.enum)
+                        , Thrift.ph_data_page_header = putField Nothing
+                        , Thrift.ph_data_page_header_v2 =
+                            putField (Just (v2Header (BS.length defB) (BS.length repB)))
+                        }
+                    full
+        v2 = v2With BS.empty BS.empty
+        v2Header defLen repLen =
+            Thrift.DataPageHeaderV2
+                (putField 1)
+                (putField 0)
+                (putField 1)
+                (putField (Thrift.PLAIN Pinch.enum))
+                (putField (fromIntegral defLen))
+                (putField (fromIntegral repLen))
+                (putField (Just False))
+                (putField Nothing)
+        dictPayload = plain "unused" <> plain "chosen"
+        dict =
+            page
+                (base 2 dictPayload)
+                    { Thrift.ph_type = putField (Thrift.DICTIONARY_PAGE Pinch.enum)
+                    , Thrift.ph_data_page_header = putField Nothing
+                    , Thrift.ph_dictionary_page_header = putField (Just dictHeader)
+                    }
+                dictPayload
+        dictHeader =
+            Thrift.DictionaryPageHeader
+                (putField 2)
+                (putField (Thrift.PLAIN Pinch.enum))
+                (putField Nothing)
+        -- Bit width 1, one RLE index, dictionary entry 1.
+        indices = BS.pack [1, 2, 1]
+        dictEncoding = Thrift.RLE_DICTIONARY Pinch.enum
+        dictBase = base 1 indices
+        dictPage =
+            page
+                dictBase
+                    { Thrift.ph_data_page_header =
+                        putField (setEncoding <$> unField dictBase.ph_data_page_header)
+                    }
+                indices
+        setEncoding hdr = hdr{Thrift.dph_encoding = putField dictEncoding}
+        pages =
+            [ dict
+            , v2 (plain (BS.replicate half 97))
+            , v2 (plain (BS.replicate half 98))
+            , dictPage
+            , v2With repLvl defLvl (plain "end")
+            , trailing
+            ]
+        size = sum (map BS.length pages)
+        phys = Thrift.BYTE_ARRAY Pinch.enum
+        chunk =
+            WM.mkColumnChunk
+                (Thrift.UNCOMPRESSED Pinch.enum)
+                phys
+                "text"
+                4
+                size
+                (fromIntegral size)
+                4
+        patch cmd =
+            cmd
+                { Thrift.cmd_dictionary_page_offset = putField (Just 4)
+                , Thrift.cmd_data_page_offset = putField (4 + fromIntegral (BS.length dict))
+                , Thrift.cmd_encodings = putField (dictEncoding : unField cmd.cmd_encodings)
+                }
+        rowGroup =
+            WM.mkRowGroup
+                [chunk{Thrift.cc_meta_data = putField (patch <$> unField chunk.cc_meta_data)}]
+                (fromIntegral size)
+                (fromIntegral size)
+                4
+        schema =
+            [ WM.rootSchemaElement 1
+            , WM.mkSchemaElem "text" phys False (Just (Thrift.UTF8 Pinch.enum)) Nothing
+            ]
+    withWritableBinaryFile out $ \output -> do
+        buffer <- stToIO (mallocBuffer (4 + size))
+        mapM_ (writeByteString buffer) (WM.magic : pages)
+        flushBufferToFile output buffer
+        WM.writeFooter output schema 4 [rowGroup] []
+    pure
+        ( fromColumns
+            [ ("text", fromList [T.replicate half "a", T.replicate half "b", "chosen", "end"])
+            ]
+        )
+
+int96FractionalSeconds :: Test
+int96FractionalSeconds = TestCase $ do
+    let time = UTCTime (fromGregorian 2024 2 29) (picosecondsToDiffTime 86399123456789000)
+    assertEqual "123456789 ns" time (int96ToUTCTime (utcTimeToInt96 time))
+
+legacyConvertedLayouts :: Test
+legacyConvertedLayouts = TestCase $ do
+    let schemaElement name =
+            Thrift.SchemaElement
+                (putField Nothing)
+                (putField Nothing)
+                (putField Nothing)
+                (putField name)
+                (putField Nothing)
+                (putField Nothing)
+                (putField Nothing)
+                (putField Nothing)
+                (putField Nothing)
+                (putField Nothing)
+        leaf name physical converted scale precision =
+            (schemaElement name)
+                { Thrift.schematype = putField (Just physical)
+                , Thrift.repetition_type = putField (Just (Thrift.REQUIRED Pinch.enum))
+                , Thrift.converted_type = putField (Just converted)
+                , Thrift.scale = putField scale
+                , Thrift.precision = putField precision
+                }
+        i32 = Thrift.INT32 Pinch.enum
+        i64 = Thrift.INT64 Pinch.enum
+        decimal = Thrift.DECIMAL Pinch.enum
+        schema =
+            [ (schemaElement "schema"){Thrift.num_children = putField (Just 4)}
+            , leaf "decimal32" i32 decimal (Just 2) (Just 9)
+            , leaf "decimal64" i64 decimal Nothing (Just 18)
+            , leaf "millis" i64 (Thrift.TIMESTAMP_MILLIS Pinch.enum) Nothing Nothing
+            , leaf "micros" i64 (Thrift.TIMESTAMP_MICROS Pinch.enum) Nothing Nothing
+            ]
+        metadata =
+            Thrift.FileMetadata
+                (putField 1)
+                (putField schema)
+                (putField 0)
+                (putField [])
+                (putField Nothing)
+                (putField Nothing)
+                (putField Nothing)
+                (putField Nothing)
+                (putField Nothing)
+        plan = buildReadPlan defaultParquetReadOptions metadata
+    case map Reader.layout (VB.toList plan.columnPlans) of
+        [ Reader.FixedColumn (Reader.FixedDecimal32 scale32)
+            , Reader.FixedColumn (Reader.FixedDecimal64 scale64)
+            , Reader.FixedColumn (Reader.FixedTimestamp millis millisPs)
+            , Reader.FixedColumn (Reader.FixedTimestamp micros microsPs)
+            ] -> do
+                assertEqual "explicit decimal divisor" 100 scale32
+                assertEqual "omitted decimal scale defaults to zero" 1 scale64
+                assertEqual "millisecond units" (1000, 1000000000) (millis, millisPs)
+                assertEqual "microsecond units" (1000000, 1000000) (micros, microsPs)
+        _ -> assertFailure "expected decimal32, decimal64, and two timestamp layouts"
+
+listDefinitionLevels :: Test
+listDefinitionLevels = TestCase $ do
+    let single def1 maxDef defs = Levels.stitchList def1 maxDef (reps defs) (VU.fromList defs) values
+        nested def1 def2 maxDef defs = Levels.stitchList2 def1 def2 maxDef (reps defs) (VU.fromList defs) values
+        reps defs = VU.replicate (Prelude.length defs) 0
+        values = VB.singleton (42 :: Int)
+        required = [Just [], Just [Nothing], Just [Just 42]]
+        requiredNested =
+            [ Just []
+            , Just [Nothing]
+            , Just [Just []]
+            , Just [Just [Nothing]]
+            , Just [Just [Just 42]]
+            ]
+    assertEqual "optional list" (Nothing : required) (single 2 3 [0 .. 3])
+    assertEqual "required list cannot be null" required (single 1 2 [0 .. 2])
+    assertEqual
+        "optional outer list"
+        (Nothing : requiredNested)
+        (nested 2 4 5 [0 .. 5])
+    assertEqual
+        "required outer list cannot be null"
+        requiredNested
+        (nested 1 3 4 [0 .. 4])
 
 main :: IO ()
 main = do

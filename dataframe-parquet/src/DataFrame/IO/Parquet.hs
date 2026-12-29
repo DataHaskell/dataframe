@@ -53,7 +53,7 @@ module DataFrame.IO.Parquet (
 ) where
 
 import Control.Exception (evaluate)
-import Control.Monad (filterM, (>=>))
+import Control.Monad (filterM)
 import Control.Monad.IO.Class (MonadIO (..))
 import qualified Data.ByteString as BS
 import Data.ByteString.Internal (toForeignPtr)
@@ -64,6 +64,7 @@ import DataFrame.IO.Parquet.Metadata (
     parseFileMetadata,
  )
 import DataFrame.IO.Parquet.Reader (decodeParquet, readParquetFile)
+import DataFrame.IO.Parquet.Reader.Buffer (forceFrameSpine)
 import DataFrame.IO.Parquet.Reader.Options (
     ParquetReadOptions (..),
     applyPredicate,
@@ -73,6 +74,10 @@ import DataFrame.IO.Parquet.Reader.Options (
     applySelectedColumns,
     applySelectedRows,
     defaultParquetReadOptions,
+ )
+import DataFrame.IO.Parquet.Reader.Types (
+    checkedNonNegInt,
+    checkedNonNegInteger,
  )
 import DataFrame.IO.Parquet.Seeking (
     FileBufferedOrSeekable,
@@ -124,7 +129,7 @@ _readParquetWithOpts ::
 _readParquetWithOpts (Just True) opts path = do
     bytes <- bsToVector <$> BS.readFile path
     metadata <- runReaderIO parseFileMetadata bytes
-    decodeParquet opts metadata bytes >>= evaluate
+    decodeParquet opts metadata bytes
 _readParquetWithOpts _ opts path = readParquetFile opts path
 
 -- | Read a Parquet file whose footer has already been parsed.
@@ -136,9 +141,9 @@ readParquetWithMetadata ::
     IO DataFrame
 readParquetWithMetadata (Just True) metadata opts path = do
     bytes <- bsToVector <$> BS.readFile path
-    decodeParquet opts metadata bytes >>= evaluate
+    decodeParquet opts metadata bytes
 readParquetWithMetadata _ metadata opts path =
-    withMMappedFile path (decodeParquet opts metadata >=> evaluate)
+    withMMappedFile path (decodeParquet opts metadata)
 
 -- | Read Parquet files from a directory or glob path.
 readParquetFiles :: FilePath -> IO DataFrame
@@ -156,7 +161,8 @@ readParquetFilesWithOpts opts path = do
         _ -> do
             let optsPerFile = opts{rowRange = Nothing, selectedRows = Nothing}
             dfs <- mapM (readParquetWithOpts optsPerFile) files
-            pure (applySelectedRows opts (applyRowRange opts (mconcat dfs)))
+            evaluate . forceFrameSpine $
+                applySelectedRows opts (applyRowRange opts (mconcat dfs))
 
 -- | Parse a Parquet file via the 'RandomAccess' handle.
 parseParquetWithOpts ::
@@ -176,18 +182,27 @@ parseParquetWithOpts opts = do
     bytes <-
         if maxEnd <= 0
             then pure VS.empty
-            else bsToVector <$> readBytes (Range 0 maxEnd)
-    liftIO (decodeParquet opts metadata bytes >>= evaluate)
+            else bsToVector <$> readBytes (Range 0 (checkedNonNegInt "file extent" maxEnd))
+    liftIO (decodeParquet opts metadata bytes)
   where
-    chunkEnd :: ColumnChunk -> Int
+    chunkEnd :: ColumnChunk -> Integer
     chunkEnd chunk = case unField chunk.cc_meta_data of
         Nothing -> 0
         Just meta ->
-            let dataOff = fromIntegral (unField meta.cmd_data_page_offset)
-                dictOff = maybe dataOff fromIntegral (unField meta.cmd_dictionary_page_offset)
-                startOff = if dictOff > 0 && dictOff < dataOff then dictOff else dataOff
-                compSize = fromIntegral (unField meta.cmd_total_compressed_size)
-             in max 0 (startOff + compSize)
+            let dataOff =
+                    checkedNonNegInteger
+                        "data page offset"
+                        (toInteger (unField meta.cmd_data_page_offset))
+                dictOff = maybe dataOff toInteger (unField meta.cmd_dictionary_page_offset)
+                compSize =
+                    checkedNonNegInteger
+                        "chunk compressed size"
+                        (toInteger (unField meta.cmd_total_compressed_size))
+                startOff =
+                    if dictOff >= 4 && dictOff < dataOff && dataOff - dictOff <= compSize
+                        then dictOff
+                        else dataOff
+             in startOff + compSize
 
 -- | Read the file metadata from a Parquet file at the given path.
 readMetadataFromPath :: FilePath -> IO FileMetadata

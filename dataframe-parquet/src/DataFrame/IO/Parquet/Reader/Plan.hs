@@ -22,34 +22,9 @@ import DataFrame.IO.Parquet.Metadata (
     buildColumnCatalog,
  )
 import DataFrame.IO.Parquet.Reader.Options (ParquetReadOptions (..))
-import DataFrame.IO.Parquet.Reader.Pruning (pruneRowGroups)
-import DataFrame.IO.Parquet.Reader.Types (
-    BytesLayout (..),
-    ColumnLayout (..),
-    ColumnPlan (..),
-    FixedColumnSpec (..),
-    NullIntPolicy (..),
-    PageSlice (..),
-    PostDecodePlan (..),
-    ReadPlan (..),
-    RepeatedLayout (..),
-    SlicePages (..),
-    ValidatedRowGroup (..),
-    checkedNonNegInt,
-    checkedNonNegInteger,
- )
-import DataFrame.IO.Parquet.Thrift (
-    ColumnChunk (..),
-    ColumnMetaData (..),
-    DecimalType (..),
-    Encoding (..),
-    FileMetadata (..),
-    LogicalType (..),
-    RowGroup (..),
-    ThriftType (..),
-    TimestampType (..),
-    unField,
- )
+import DataFrame.IO.Parquet.Reader.Pruning (PruningResult (..), pruneRowGroups)
+import DataFrame.IO.Parquet.Reader.Types
+import DataFrame.IO.Parquet.Thrift
 import DataFrame.IO.Parquet.Time (timestampUnitScale)
 import DataFrame.IO.Parquet.Utils (ColumnDescription (..))
 import DataFrame.IO.Utils.RandomAccess (Range (Range))
@@ -78,15 +53,12 @@ buildReadPlan opts metadata =
                 (ColumnsNotFoundException missing "readParquetWithOpts" catalog.knownNames)
         Right selection ->
             let rowGroups = validateRowGroups nDescs (unField metadata.row_groups)
-                (keptGroups, residualRange, residualRows) =
-                    pruneRowGroups opts catalog rowGroups
-                (totalRows, keptRowGroups) = accumulateKeptRows keptGroups
+                pruned = pruneRowGroups opts selection.predicate catalog rowGroups
+                (totalRows, keptRowGroups) = accumulateKeptRows pruned.keptGroups
                 postPlan =
                     PostDecodePlan
-                        { predicate = selection.predicate
-                        , selectedColumns = selection.selectedColumns
-                        , rowRange = residualRange
-                        , selectedRows = residualRows
+                        { selectedColumns = selection.selectedColumns
+                        , residual = pruned.residualSelection
                         , safeRead = opts.safeColumns
                         }
              in ReadPlan
@@ -268,6 +240,7 @@ resolveLayout :: Bool -> NativeTypeHint -> ColumnDescription -> ColumnLayout
 resolveLayout widen hint desc
     | maxRep > 0 = resolveRepeatedLayout maxRep maxDef desc
     | otherwise = case (desc.colElementType, desc.colLogicalType) of
+        -- Read timestamps as raw instants even if isAdjustedToUTC is false.
         (Just (INT64 _), Just (LT_TIMESTAMP f)) ->
             let (tps, ps) = timestampUnitScale (unField (unField f).timestamp_unit)
              in FixedColumn (FixedTimestamp tps ps)
@@ -275,12 +248,16 @@ resolveLayout widen hint desc
             FixedColumn FixedInt96Timestamp
         (Just (INT32 _), Just (LT_DECIMAL f))
             | let dt = unField f
-            , unField dt.decimal_precision <= 9 ->
+            , let p = unField dt.decimal_precision
+            , let s = unField dt.decimal_scale
+            , p >= 1 && p <= 9 && s >= 0 && s <= p ->
                 let divisor = 10 ** fromIntegral (unField dt.decimal_scale)
                  in FixedColumn (FixedDecimal32 divisor)
         (Just (INT64 _), Just (LT_DECIMAL f))
             | let dt = unField f
-            , unField dt.decimal_precision <= 18 ->
+            , let p = unField dt.decimal_precision
+            , let s = unField dt.decimal_scale
+            , p >= 1 && p <= 18 && s >= 0 && s <= p ->
                 let divisor = 10 ** fromIntegral (unField dt.decimal_scale)
                  in FixedColumn (FixedDecimal64 divisor)
         (Just (INT32 _), _)
@@ -322,9 +299,11 @@ resolveRepeatedLayout maxRep maxDef desc
         Nothing -> error "Column has no Parquet type"
         Just phys@(FIXED_LEN_BYTE_ARRAY _) ->
             RepeatedColumn
-                (RepeatedLayout phys (requireFixedByteLength desc) maxRep maxDef)
+                (RepeatedLayout phys (requireFixedByteLength desc) maxRep maxDef levels)
         Just phys ->
-            RepeatedColumn (RepeatedLayout phys 0 maxRep maxDef)
+            RepeatedColumn (RepeatedLayout phys 0 maxRep maxDef levels)
+  where
+    levels = desc.repeatedDefLevels
 
 requireFixedByteLength :: ColumnDescription -> Int
 requireFixedByteLength desc = case desc.typeLength of

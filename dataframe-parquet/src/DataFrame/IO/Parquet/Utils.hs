@@ -5,20 +5,16 @@ module DataFrame.IO.Parquet.Utils (
     ColumnDescription (..),
     generateColumnDescriptions,
     getColumnNames,
+    semanticType,
 ) where
 
+import Control.Applicative ((<|>))
 import Data.Int (Int32)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
-import DataFrame.IO.Parquet.Thrift (
-    ConvertedType (..),
-    FieldRepetitionType (..),
-    LogicalType (..),
-    SchemaElement (..),
-    ThriftType,
-    unField,
- )
+import DataFrame.IO.Parquet.Thrift
+import Pinch (putField)
 
 data ColumnDescription = ColumnDescription
     { colElementType :: !(Maybe ThriftType)
@@ -27,6 +23,8 @@ data ColumnDescription = ColumnDescription
     , colLogicalType :: !(Maybe LogicalType)
     , colConvertedType :: !(Maybe ConvertedType)
     , typeLength :: !(Maybe Int32)
+    , repeatedDefLevels :: ![Int]
+    -- ^ Definition level at each repeated ancestor, outermost first.
     }
     deriving (Show, Eq)
 
@@ -61,11 +59,13 @@ buildChildren n xs =
         (siblings, rest'') = buildChildren (n - 1) rest'
      in (child : siblings, rest'')
 
-collectLeaves :: Int -> Int -> SchemaTree -> [ColumnDescription]
-collectLeaves defAcc repAcc (SchemaTree se children) =
+collectLeaves :: Int -> Int -> [Int] -> SchemaTree -> [ColumnDescription]
+collectLeaves defAcc repAcc repDefs (SchemaTree se children) =
     let (dInc, rInc) = levelContribution (unField (repetition_type se))
         defLevel = defAcc + dInc
         repLevel = repAcc + rInc
+        -- Definition level reached at each repeated ancestor (innermost first).
+        repDefs' = [defLevel | rInc > 0] ++ repDefs
      in case children of
             [] ->
                 -- leaf: emit a description
@@ -74,52 +74,64 @@ collectLeaves defAcc repAcc (SchemaTree se children) =
                         pType
                         (fromIntegral defLevel)
                         (fromIntegral repLevel)
-                        (unField (logicalType se))
+                        (semanticType se)
                         (unField (converted_type se))
                         (unField (type_length se))
+                        (reverse repDefs')
                     ]
             _ ->
                 -- internal node: recurse into children
-                concatMap (collectLeaves defLevel repLevel) children
+                concatMap (collectLeaves defLevel repLevel repDefs') children
+
+-- | Resolve logical types, falling back to legacy decimal and UTC timestamps.
+semanticType :: SchemaElement -> Maybe LogicalType
+semanticType se = unField (logicalType se) <|> legacy
+  where
+    legacy = case unField (converted_type se) of
+        Just (DECIMAL _) -> do
+            let s = fromMaybe 0 (unField (scale se))
+            p <- unField (precision se)
+            if p >= 1 && s >= 0 && s <= p
+                then Just (LT_DECIMAL (putField (DecimalType (putField s) (putField p))))
+                else Nothing
+        Just (TIMESTAMP_MILLIS _) -> timestamp (MILLIS (putField MilliSeconds))
+        Just (TIMESTAMP_MICROS _) -> timestamp (MICROS (putField MicroSeconds))
+        _ -> Nothing
+    timestamp unit =
+        Just (LT_TIMESTAMP (putField (TimestampType (putField True) (putField unit))))
 
 generateColumnDescriptions :: [SchemaElement] -> [ColumnDescription]
 generateColumnDescriptions [] = []
 generateColumnDescriptions (_ : rest) =
     -- drop schema root
     let (forest, _) = buildForest rest
-     in concatMap (collectLeaves 0 0) forest
+     in concatMap (collectLeaves 0 0 []) forest
 
+-- | Return leaf paths, eliding LIST wrappers and their sole children.
 getColumnNames :: [SchemaElement] -> [Text]
-getColumnNames [] = []
-getColumnNames schemaElements =
-    let (forest, _) = buildForest schemaElements
-     in go forest [] False
+getColumnNames = go [] False False . fst . buildForest
   where
+    go :: [Text] -> Bool -> Bool -> [SchemaTree] -> [Text]
+    go path skipName inList = concatMap node
+      where
+        node (SchemaTree se children)
+            | null children =
+                [ T.intercalate "." $
+                    if (skipName || (inList && isRepeated se)) && not (null path)
+                        then path
+                        else path ++ [nameOf se]
+                ]
+            | inList && isRepeated se =
+                if isList se
+                    then go path False True children
+                    else go path (length children == 1) False children
+            | skipName = go path False (isList se) children
+            | otherwise = go (path ++ [nameOf se]) False (isList se) children
+    nameOf = unField . name
     isRepeated se = case unField (repetition_type se) of
         Just (REPEATED _) -> True
         _ -> False
-
-    go [] _ _ = []
-    go (SchemaTree se children : rest) path skipThis =
-        case children of
-            -- Leaf node
-            [] ->
-                let newPath = if skipThis then path else path ++ [unField (name se)]
-                    fullName = T.intercalate "." newPath
-                 in fullName : go rest path skipThis
-            -- REPEATED intermediate: skip this name; skip single child too
-            _
-                | isRepeated se ->
-                    let skipChildren = length children == 1
-                        childLeaves = go children path skipChildren
-                     in childLeaves ++ go rest path skipThis
-            -- Name-skipped intermediate: recurse with skip cleared
-            _
-                | skipThis ->
-                    let childLeaves = go children path False
-                     in childLeaves ++ go rest path skipThis
-            -- Normal intermediate: add name to path, recurse
-            _ ->
-                let subPath = path ++ [unField (name se)]
-                    childLeaves = go children subPath False
-                 in childLeaves ++ go rest path skipThis
+    isList se = case (unField (converted_type se), unField (logicalType se)) of
+        (Just (LIST _), _) -> True
+        (_, Just (LT_LIST _)) -> True
+        _ -> False

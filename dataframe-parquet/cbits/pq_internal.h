@@ -3,6 +3,7 @@
 
 #include "pq_types.h"
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -105,7 +106,7 @@ static inline bool pq_read_uvarint32(
 }
 
 /* RLE/bit-packed hybrid decoders (implemented in pq_rle.c).
- * Pass max_val = UINT32_MAX to skip range validation. */
+ * Values above max_val are rejected only when max_val can be exceeded by bit_width bits. */
 int32_t pq_rle_decode_hybrid(
     const uint8_t *src,
     size_t         src_len,
@@ -117,23 +118,25 @@ int32_t pq_rle_decode_hybrid(
     size_t        *out_eq_max
 );
 
+/* Sets *out_is_uniform when a single RLE run covers `count` values (value in *out_val). */
 int32_t pq_rle_probe_uniform(
     const uint8_t *src,
     size_t         src_len,
     int32_t        bit_width,
     uint32_t       max_val,
     size_t         count,
-    uint32_t      *out_val
+    uint32_t      *out_val,
+    int           *out_is_uniform
 );
 
+/* Length-prefixed (v1) levels; max_level <= 0 zero-fills out. */
 int32_t pq_rle_decode_v1_levels(
     const uint8_t *src,
     size_t         src_len,
     int32_t        max_level,
     uint32_t      *out,
     size_t         count,
-    size_t        *out_consumed,
-    size_t        *out_eq_max
+    size_t        *out_consumed
 );
 
 /* Unified page iterator, decompression, and shared dictionary helpers (pq_decompress.c). */
@@ -142,6 +145,7 @@ typedef struct {
     size_t                   pos;
     size_t                   end;
     size_t                   page_idx;
+    int                      in_dict;
     int                      yielded_dict;
 } pq_page_iter_t;
 
@@ -155,7 +159,8 @@ typedef struct {
 } pq_data_page_view_t;
 
 int32_t pq_page_iter_init(pq_page_iter_t *it, const pq_slice_source_t *src);
-int32_t pq_page_iter_next(pq_page_iter_t *it, pq_page_header_t *out_hdr);
+/* Yields the next non-skippable page; *out_has_page == 0 once exhausted. */
+int32_t pq_page_iter_next(pq_page_iter_t *it, pq_page_header_t *out_hdr, int *out_has_page);
 
 int32_t pq_decompress_dict_page(
     const pq_slice_source_t *src,
@@ -212,5 +217,48 @@ void pq_bitmap_write_defs(
     size_t                   count,
     size_t                   n_present
 );
+
+/* True when n values (bit-packed if is_bool, else `stride` bytes each) fit in avail bytes. */
+static inline bool pq_values_fit(bool is_bool, size_t n, size_t stride, size_t avail) {
+    return is_bool ? (n + 7u) / 8u <= avail : n <= avail / stride;
+}
+
+/* Present byte-array values of one page (PLAIN fixed/var or dict-backed), shared by
+ * pq_bytes.c and pq_repeated.c. Open validates and sizes; next yields each value. */
+typedef struct {
+    const uint8_t      *plain;
+    size_t              plain_len;
+    size_t              pos;
+    size_t              flen;      /* PLAIN fixed-length stride; 0 = length-prefixed */
+    const pq_str_ref_t *dict;      /* non-NULL = dict-backed */
+    const uint32_t     *indices;
+    size_t              i;
+    size_t              max_bytes; /* upper bound on total value bytes */
+} pq_byte_src_t;
+
+int32_t pq_byte_src_open(
+    pq_byte_src_t *s, int32_t phys_type, int32_t fixed_byte_len, int32_t encoding,
+    const pq_data_page_view_t *view, int has_dict, pq_scratch_t *scratch
+);
+
+static inline int32_t pq_byte_src_next(pq_byte_src_t *s, const uint8_t **ptr, size_t *len) {
+    if (s->dict != NULL) {
+        const pq_str_ref_t ref = s->dict[s->indices[s->i++]];
+        *ptr = ref.ptr;
+        *len = ref.len;
+        return PQ_OK;
+    }
+    if (s->flen == 0) {
+        if (4u > s->plain_len - s->pos) return PQ_ERR_CORRUPT;
+        *len = pq_load_u32_le(s->plain + s->pos);
+        s->pos += 4u;
+        if (*len > s->plain_len - s->pos) return PQ_ERR_CORRUPT;
+    } else {
+        *len = s->flen;
+    }
+    *ptr = s->plain + s->pos;
+    s->pos += *len;
+    return PQ_OK;
+}
 
 #endif /* DATAFRAME_PARQUET_INTERNAL_H */

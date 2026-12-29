@@ -120,20 +120,22 @@ int32_t pq_rle_probe_uniform(
     int32_t        bit_width,
     uint32_t       max_val,
     size_t         count,
-    uint32_t      *out_val
+    uint32_t      *out_val,
+    int           *out_is_uniform
 ) {
+    *out_is_uniform = 0;
     if (bit_width <= 0 || bit_width > 32 || count == 0 || src == NULL) {
-        return 0;
+        return PQ_OK;
     }
     size_t pos = 0;
     uint32_t header = 0;
     if (!pq_read_uvarint32(src, src_len, &pos, &header) || (header & 1u) != 0u) {
-        return 0;
+        return PQ_OK;
     }
     const size_t run_len = (size_t)(header >> 1);
     const size_t val_bytes = (size_t)(bit_width + 7) / 8u;
     if (run_len < count || val_bytes > src_len - pos) {
-        return 0;
+        return PQ_OK;
     }
     uint32_t val = 0;
     memcpy(&val, src + pos, val_bytes);
@@ -142,7 +144,8 @@ int32_t pq_rle_probe_uniform(
         return PQ_ERR_CORRUPT;
     }
     *out_val = val;
-    return 1;
+    *out_is_uniform = 1;
+    return PQ_OK;
 }
 
 int32_t pq_rle_decode_hybrid(
@@ -176,6 +179,7 @@ int32_t pq_rle_decode_hybrid(
     const size_t ubw = (size_t)bit_width;
     const size_t val_bytes = (size_t)(bit_width + 7) / 8u;
     const uint32_t mask = bw_mask(bit_width);
+    const bool check_max = max_val < mask; /* otherwise every bit_width-bit value is in range */
     size_t pos = 0;
     size_t written = 0;
     size_t eq_max = 0;
@@ -193,15 +197,15 @@ int32_t pq_rle_decode_hybrid(
             if (num_groups == 0) {
                 continue;
             }
-            const size_t run_values = num_groups * 8u;
-            const size_t to_emit = (run_values < remaining) ? run_values : remaining;
-            const size_t needed_groups = (to_emit + 7u) / 8u;
-            if (needed_groups > (src_len - pos) / ubw) {
-                return PQ_ERR_CORRUPT;
-            }
-
+            const size_t to_emit =
+                (num_groups > remaining / 8u) ? remaining : num_groups * 8u;
             const size_t full_groups = to_emit / 8u;
             const size_t tail = to_emit % 8u;
+            /* The run must be physically complete: num_groups * bit_width bytes. */
+            const size_t tail_bytes = (tail * ubw + 7u) / 8u;
+            if (num_groups > SIZE_MAX / ubw || num_groups * ubw > src_len - pos) {
+                return PQ_ERR_CORRUPT;
+            }
             uint32_t *dst = out + written;
 
             if (full_groups > 0) {
@@ -209,11 +213,11 @@ int32_t pq_rle_decode_hybrid(
             }
             if (tail > 0) {
                 unpack_bits_generic(
-                    src + pos + full_groups * ubw, ubw, bit_width,
+                    src + pos + full_groups * ubw, tail_bytes, bit_width,
                     dst + full_groups * 8u, tail
                 );
             }
-            if (max_val < mask || out_eq_max != NULL) {
+            if (check_max || out_eq_max != NULL) {
                 for (size_t i = 0; i < to_emit; i++) {
                     if (dst[i] > max_val) {
                         return PQ_ERR_CORRUPT;
@@ -221,10 +225,7 @@ int32_t pq_rle_decode_hybrid(
                     eq_max += (size_t)(dst[i] == max_val);
                 }
             }
-            const size_t avail_bytes = src_len - pos;
-            const size_t advance =
-                (num_groups <= avail_bytes / ubw) ? (num_groups * ubw) : avail_bytes;
-            pos += advance;
+            pos += num_groups * ubw;
             written += to_emit;
         } else {
             /* RLE run: (header >> 1) copies of one little-endian value. */
@@ -264,12 +265,11 @@ int32_t pq_rle_decode_v1_levels(
     int32_t        max_level,
     uint32_t      *out,
     size_t         count,
-    size_t        *out_consumed,
-    size_t        *out_eq_max
+    size_t        *out_consumed
 ) {
     if (max_level <= 0 || count == 0) {
+        if (max_level <= 0 && out != NULL && count > 0) memset(out, 0, count * sizeof(*out));
         if (out_consumed != NULL) *out_consumed = 0;
-        if (out_eq_max != NULL) *out_eq_max = count;
         return PQ_OK;
     }
     if (src == NULL || src_len < 4u) {
@@ -281,7 +281,7 @@ int32_t pq_rle_decode_v1_levels(
     }
     int32_t rc = pq_rle_decode_hybrid(
         src + 4u, (size_t)block_len, pq_bit_width(max_level),
-        (uint32_t)max_level, out, count, NULL, out_eq_max
+        (uint32_t)max_level, out, count, NULL, NULL
     );
     if (rc != PQ_OK) {
         return rc;

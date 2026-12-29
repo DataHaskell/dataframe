@@ -14,7 +14,7 @@ typedef struct {
     uint8_t dst_stride;
 } fixed_spec_t;
 
-static const fixed_spec_t FIXED_SPECS[7] = {
+static const fixed_spec_t FIXED_SPECS[] = {
     [PQ_OUT_RAW32]         = { PQ_TYPE_INT32,   PQ_TYPE_FLOAT,  4,  4 },
     [PQ_OUT_RAW64]         = { PQ_TYPE_INT64,   PQ_TYPE_DOUBLE, 8,  8 },
     [PQ_OUT_RAW96]         = { PQ_TYPE_INT96,   PQ_TYPE_INT96,  12, 12 },
@@ -23,6 +23,10 @@ static const fixed_spec_t FIXED_SPECS[7] = {
     [PQ_OUT_DEC32_F64]     = { PQ_TYPE_INT32,   PQ_TYPE_INT32,  4,  8 },
     [PQ_OUT_DEC64_F64]     = { PQ_TYPE_INT64,   PQ_TYPE_INT64,  8,  8 },
 };
+_Static_assert(
+    sizeof(FIXED_SPECS) / sizeof(FIXED_SPECS[0]) == PQ_OUT_COUNT,
+    "FIXED_SPECS must cover every PQ_OUT_* kind"
+);
 
 void pq_unpack_bools(const uint8_t *src, uint8_t *dst, size_t count) {
     size_t i = 0;
@@ -52,16 +56,11 @@ int32_t pq_decode_rle_bools(
     const uint8_t *src, size_t src_len, uint8_t *dst, size_t count, pq_scratch_t *scratch
 ) {
     if (count == 0) return PQ_OK;
-    if (src == NULL || src_len < 4u) return PQ_ERR_CORRUPT;
-    const uint32_t rle_len = pq_load_u32_le(src);
-    if ((size_t)rle_len > src_len - 4u) return PQ_ERR_CORRUPT;
     int32_t rc = pq_grow(
         (void **)&scratch->idx_buf, &scratch->idx_cap, count, sizeof(uint32_t), 1024u
     );
     if (rc != PQ_OK) return rc;
-    rc = pq_rle_decode_hybrid(
-        src + 4u, (size_t)rle_len, 1, 1u, scratch->idx_buf, count, NULL, NULL
-    );
+    rc = pq_rle_decode_v1_levels(src, src_len, 1, scratch->idx_buf, count, NULL);
     if (rc != PQ_OK) return rc;
     for (size_t i = 0; i < count; i++) {
         dst[i] = (uint8_t)(scratch->idx_buf[i] & 1u);
@@ -94,6 +93,7 @@ void pq_gather_dict(
             memcpy(dst + i * 12u, dict + (size_t)indices[i] * 12u, 12u);
         break;
     default:
+        assert(0 && "unexpected stride");
         break;
     }
 }
@@ -140,6 +140,7 @@ static void spread_by_defs(
     uint8_t *dst, size_t stride, const uint32_t *defs,
     size_t num_values, size_t n_present, uint32_t max_def
 ) {
+    assert(defs != NULL || n_present == 0 || n_present == num_values);
     size_t src_i = n_present;
     for (size_t i = num_values; i > 0; i--) {
         const size_t dst_i = i - 1u;
@@ -168,9 +169,7 @@ static int32_t load_fixed_dict(
     if (rc != PQ_OK) return rc;
 
     const size_t n = (size_t)scratch->dict_num_values;
-    if (out_kind == PQ_OUT_BOOL_U8) {
-        if ((n + 7u) / 8u > scratch->dict_raw_len) return PQ_ERR_CORRUPT;
-    } else if (n > scratch->dict_raw_len / src_stride) {
+    if (!pq_values_fit(out_kind == PQ_OUT_BOOL_U8, n, src_stride, scratch->dict_raw_len)) {
         return PQ_ERR_CORRUPT;
     }
 
@@ -199,7 +198,7 @@ int32_t pq_decode_fixed_slice(
         (dst->expected_rows > 0 && dst->values == NULL)) {
         return PQ_ERR_CORRUPT;
     }
-    if (dst->out_kind < 0 || dst->out_kind >= 7) {
+    if (dst->out_kind < 0 || dst->out_kind >= PQ_OUT_COUNT) {
         return PQ_ERR_UNSUPPORTED;
     }
     const fixed_spec_t spec = FIXED_SPECS[dst->out_kind];
@@ -211,11 +210,12 @@ int32_t pq_decode_fixed_slice(
     const size_t dst_stride = spec.dst_stride;
     const int32_t max_def = (valid != NULL && valid->max_def > 0) ? valid->max_def : 0;
     const size_t expected_rows = (size_t)dst->expected_rows;
-    uint8_t *base_dst = dst->values + (size_t)dst->dst_row_offset * dst_stride;
+    uint8_t *base_dst =
+        (dst->values != NULL) ? dst->values + (size_t)dst->dst_row_offset * dst_stride : NULL;
 
     pq_scratch_reset_dict(scratch);
     const uint8_t *dict_ptr = NULL;
-    int has_dict = 0;
+    int has_dict = 0, seen_data = 0;
 
     pq_page_iter_t iter;
     int32_t rc = pq_page_iter_init(&iter, src);
@@ -224,9 +224,10 @@ int32_t pq_decode_fixed_slice(
     size_t rows_written = 0;
     pq_page_header_t hdr;
     int32_t next_rc;
-    while ((next_rc = pq_page_iter_next(&iter, &hdr)) > 0) {
+    int has_page;
+    while ((next_rc = pq_page_iter_next(&iter, &hdr, &has_page)) == PQ_OK && has_page) {
         if (hdr.page_kind == PQ_PAGE_DICTIONARY) {
-            if (has_dict) return PQ_ERR_CORRUPT;
+            if (has_dict || seen_data) return PQ_ERR_CORRUPT;
             rc = load_fixed_dict(
                 src, &hdr, dst->out_kind, dst->decimal_divisor,
                 src_stride, dst_stride, scratch, &dict_ptr
@@ -235,9 +236,8 @@ int32_t pq_decode_fixed_slice(
             has_dict = 1;
             continue;
         }
-        if ((size_t)hdr.num_values > expected_rows - rows_written) {
-            return PQ_ERR_CORRUPT;
-        }
+        seen_data = 1;
+        if ((size_t)hdr.num_values > expected_rows - rows_written) return PQ_ERR_CORRUPT;
 
         pq_data_page_view_t view;
         rc = pq_prepare_data_page(src, &hdr, 0, max_def, scratch, &view);
@@ -247,18 +247,19 @@ int32_t pq_decode_fixed_slice(
             valid, rows_written, view.def_levels, view.num_values, view.n_present
         );
 
-        uint8_t *page_dst = base_dst + rows_written * dst_stride;
         if (view.n_present == 0) {
-            if (view.num_values > 0) memset(page_dst, 0, view.num_values * dst_stride);
+            if (view.num_values > 0) {
+                memset(base_dst + rows_written * dst_stride, 0, view.num_values * dst_stride);
+            }
             rows_written += view.num_values;
-            if (rows_written == expected_rows) break;
             continue;
         }
+        uint8_t *page_dst = base_dst + rows_written * dst_stride;
 
         if (hdr.encoding == PQ_ENC_PLAIN) {
-            if (dst->out_kind == PQ_OUT_BOOL_U8) {
-                if ((view.n_present + 7u) / 8u > view.values_len) return PQ_ERR_CORRUPT;
-            } else if (view.n_present > view.values_len / src_stride) {
+            if (!pq_values_fit(
+                    dst->out_kind == PQ_OUT_BOOL_U8, view.n_present, src_stride, view.values_len
+                )) {
                 return PQ_ERR_CORRUPT;
             }
             convert_plain_dense(
@@ -286,9 +287,8 @@ int32_t pq_decode_fixed_slice(
             );
         }
         rows_written += view.num_values;
-        if (rows_written == expected_rows) break;
     }
 
-    if (next_rc < 0) return next_rc;
+    if (next_rc != PQ_OK) return next_rc;
     return (rows_written == expected_rows) ? PQ_OK : PQ_ERR_CORRUPT;
 }

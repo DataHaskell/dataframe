@@ -76,26 +76,44 @@ tinyPagesLast10 =
         , "timestamp_col"
             =: ( [ UTCTime
                     { utctDay = fromGregorian 2010 9 10
-                    , utctDayTime = secondsToDiffTime 85384
+                    , utctDayTime = picosecondsToDiffTime 85384530000000000
                     }
                  , UTCTime
                     { utctDay = fromGregorian 2010 9 10
-                    , utctDayTime = secondsToDiffTime 85324
+                    , utctDayTime = picosecondsToDiffTime 85324510000000000
                     }
                  , UTCTime
                     { utctDay = fromGregorian 2010 9 10
-                    , utctDayTime = secondsToDiffTime 85264
+                    , utctDayTime = picosecondsToDiffTime 85264500000000000
                     }
                  , UTCTime
                     { utctDay = fromGregorian 2010 9 10
-                    , utctDayTime = secondsToDiffTime 85204
+                    , utctDayTime = picosecondsToDiffTime 85204500000000000
                     }
-                 , UTCTime{utctDay = fromGregorian 2010 9 9, utctDayTime = secondsToDiffTime 85144}
-                 , UTCTime{utctDay = fromGregorian 2010 9 9, utctDayTime = secondsToDiffTime 85084}
-                 , UTCTime{utctDay = fromGregorian 2010 9 9, utctDayTime = secondsToDiffTime 85024}
-                 , UTCTime{utctDay = fromGregorian 2010 9 9, utctDayTime = secondsToDiffTime 84964}
-                 , UTCTime{utctDay = fromGregorian 2010 9 9, utctDayTime = secondsToDiffTime 84904}
-                 , UTCTime{utctDay = fromGregorian 2010 9 9, utctDayTime = secondsToDiffTime 84844}
+                 , UTCTime
+                    { utctDay = fromGregorian 2010 9 9
+                    , utctDayTime = picosecondsToDiffTime 85144410000000000
+                    }
+                 , UTCTime
+                    { utctDay = fromGregorian 2010 9 9
+                    , utctDayTime = picosecondsToDiffTime 85084330000000000
+                    }
+                 , UTCTime
+                    { utctDay = fromGregorian 2010 9 9
+                    , utctDayTime = picosecondsToDiffTime 85024260000000000
+                    }
+                 , UTCTime
+                    { utctDay = fromGregorian 2010 9 9
+                    , utctDayTime = picosecondsToDiffTime 84964200000000000
+                    }
+                 , UTCTime
+                    { utctDay = fromGregorian 2010 9 9
+                    , utctDayTime = picosecondsToDiffTime 84904150000000000
+                    }
+                 , UTCTime
+                    { utctDay = fromGregorian 2010 9 9
+                    , utctDayTime = picosecondsToDiffTime 84844110000000000
+                    }
                  ] ::
                     [UTCTime]
                )

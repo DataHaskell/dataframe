@@ -55,8 +55,7 @@ int96ToUTCTime bytes
 julianDayAndNanosToUTCTime :: Integer -> Word64 -> UTCTime
 julianDayAndNanosToUTCTime julianDay nanosSinceMidnight =
     let day = julianDayToDay julianDay
-        secondsSinceMidnight = fromIntegral nanosSinceMidnight / (1_000_000_000 :: Double)
-        diffTime = secondsToDiffTime (floor secondsSinceMidnight)
+        diffTime = picosecondsToDiffTime (toInteger nanosSinceMidnight * 1_000)
      in UTCTime day diffTime
 
 julianDayToDay :: Integer -> Day

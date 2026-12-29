@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define PQ_MAX_REPEATED_LEVELS (128u * 1024u * 1024u)
+#define PQ_MAX_REPEATED_BYTES  (512u * 1024u * 1024u)
+
 typedef struct {
     pq_repeated_slab_t *slab;
     size_t              rep_cap;
@@ -38,13 +41,13 @@ static int32_t load_repeated_fixed_dict(
 
     const size_t n = (size_t)scratch->dict_num_values;
     if (phys_type == PQ_TYPE_BOOLEAN) {
-        if ((n + 7u) / 8u > scratch->dict_raw_len) return PQ_ERR_CORRUPT;
+        if (!pq_values_fit(true, n, 1u, scratch->dict_raw_len)) return PQ_ERR_CORRUPT;
         rc = pq_grow((void **)&scratch->dict_conv, &scratch->dict_conv_cap, n, 1u, 1024u);
         if (rc != PQ_OK) return rc;
         pq_unpack_bools(scratch->dict_raw, scratch->dict_conv, n);
         return PQ_OK;
     }
-    return (n <= scratch->dict_raw_len / stride) ? PQ_OK : PQ_ERR_CORRUPT;
+    return pq_values_fit(false, n, stride, scratch->dict_raw_len) ? PQ_OK : PQ_ERR_CORRUPT;
 }
 
 static int32_t append_fixed_values(
@@ -53,7 +56,7 @@ static int32_t append_fixed_values(
 ) {
     const size_t n = view->n_present;
     if (n == 0) return PQ_OK;
-    if (n > SIZE_MAX / stride || n * stride > SIZE_MAX - b->val_bytes_len) return PQ_ERR_OOM;
+    if (n > ((size_t)PQ_MAX_REPEATED_BYTES - b->val_bytes_len) / stride) return PQ_ERR_OOM;
 
     const size_t add_bytes = n * stride;
     int32_t rc = pq_grow(
@@ -64,10 +67,10 @@ static int32_t append_fixed_values(
 
     if (encoding == PQ_ENC_PLAIN) {
         if (phys_type == PQ_TYPE_BOOLEAN) {
-            if ((n + 7u) / 8u > view->values_len) return PQ_ERR_CORRUPT;
+            if (!pq_values_fit(true, n, 1u, view->values_len)) return PQ_ERR_CORRUPT;
             pq_unpack_bools(view->values, dst, n);
         } else {
-            if (n > view->values_len / stride) return PQ_ERR_CORRUPT;
+            if (!pq_values_fit(false, n, stride, view->values_len)) return PQ_ERR_CORRUPT;
             memcpy(dst, view->values, add_bytes);
         }
     } else if (encoding == PQ_ENC_DICT) {
@@ -103,63 +106,26 @@ static int32_t append_bytes_values(
     );
     if (rc != PQ_OK) return rc;
 
+    pq_byte_src_t s;
+    rc = pq_byte_src_open(&s, phys_type, fixed_byte_len, encoding, view, has_dict, scratch);
+    if (rc == PQ_ERR_OVERFLOW) rc = PQ_ERR_OOM; /* dict length sum overflowed size_t */
+    if (rc != PQ_OK) return rc;
     size_t cur = b->val_bytes_len;
-    int64_t *offs = b->slab->value_offsets + b->slab->n_values + 1u;
+    if (s.max_bytes > (size_t)PQ_MAX_REPEATED_BYTES - cur) return PQ_ERR_OOM;
+    rc = pq_grow((void **)&b->slab->values, &b->val_bytes_cap, cur + s.max_bytes, 1u, 1024u);
+    if (rc != PQ_OK) return rc;
 
-    if (encoding == PQ_ENC_PLAIN && phys_type == PQ_TYPE_FIXED_LEN_BYTE_ARRAY) {
-        const size_t flen = (size_t)fixed_byte_len;
-        if (n > view->values_len / flen) return PQ_ERR_CORRUPT;
-        const size_t add = n * flen;
-        if (add > SIZE_MAX - cur) return PQ_ERR_OOM;
-        rc = pq_grow((void **)&b->slab->values, &b->val_bytes_cap, cur + add, 1u, 1024u);
+    int64_t *offs = b->slab->value_offsets + b->slab->n_values + 1u;
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t *ptr = NULL;
+        size_t len = 0;
+        rc = pq_byte_src_next(&s, &ptr, &len);
         if (rc != PQ_OK) return rc;
-        memcpy(b->slab->values + cur, view->values, add);
-        for (size_t i = 0; i < n; i++) {
-            cur += flen;
-            offs[i] = (int64_t)cur;
+        if (len > 0) {
+            memcpy(b->slab->values + cur, ptr, len);
+            cur += len;
         }
-    } else if (encoding == PQ_ENC_PLAIN) {
-        if (n > view->values_len / 4u) return PQ_ERR_CORRUPT;
-        const size_t max_add = view->values_len - n * 4u;
-        if (max_add > SIZE_MAX - cur) return PQ_ERR_OOM;
-        rc = pq_grow((void **)&b->slab->values, &b->val_bytes_cap, cur + max_add, 1u, 1024u);
-        if (rc != PQ_OK) return rc;
-        size_t pos = 0;
-        for (size_t i = 0; i < n; i++) {
-            if (4u > view->values_len - pos) return PQ_ERR_CORRUPT;
-            const uint32_t slen = pq_load_u32_le(view->values + pos);
-            pos += 4u;
-            if ((size_t)slen > view->values_len - pos) return PQ_ERR_CORRUPT;
-            if (slen > 0) {
-                memcpy(b->slab->values + cur, view->values + pos, (size_t)slen);
-                cur += (size_t)slen;
-                pos += (size_t)slen;
-            }
-            offs[i] = (int64_t)cur;
-        }
-    } else if (encoding == PQ_ENC_DICT) {
-        uint32_t *indices = NULL;
-        rc = pq_decode_dict_indices(view, has_dict, scratch, &indices);
-        if (rc != PQ_OK) return rc;
-        const pq_str_ref_t *dict = scratch->dict_strs;
-        size_t add = 0;
-        for (size_t i = 0; i < n; i++) {
-            if ((size_t)dict[indices[i]].len > SIZE_MAX - add) return PQ_ERR_OOM;
-            add += (size_t)dict[indices[i]].len;
-        }
-        if (add > SIZE_MAX - cur) return PQ_ERR_OOM;
-        rc = pq_grow((void **)&b->slab->values, &b->val_bytes_cap, cur + add, 1u, 1024u);
-        if (rc != PQ_OK) return rc;
-        for (size_t i = 0; i < n; i++) {
-            const pq_str_ref_t ref = dict[indices[i]];
-            if (ref.len > 0) {
-                memcpy(b->slab->values + cur, ref.ptr, (size_t)ref.len);
-                cur += (size_t)ref.len;
-            }
-            offs[i] = (int64_t)cur;
-        }
-    } else {
-        return PQ_ERR_UNSUPPORTED;
+        offs[i] = (int64_t)cur;
     }
 
     b->val_bytes_len = cur;
@@ -201,7 +167,7 @@ int32_t pq_decode_repeated_slice(
     }
 
     pq_scratch_reset_dict(scratch);
-    int has_dict = 0;
+    int has_dict = 0, seen_data = 0;
 
     pq_page_iter_t iter;
     rc = pq_page_iter_init(&iter, src);
@@ -209,9 +175,10 @@ int32_t pq_decode_repeated_slice(
 
     pq_page_header_t hdr;
     int32_t next_rc;
-    while ((next_rc = pq_page_iter_next(&iter, &hdr)) > 0) {
+    int has_page;
+    while ((next_rc = pq_page_iter_next(&iter, &hdr, &has_page)) == PQ_OK && has_page) {
         if (hdr.page_kind == PQ_PAGE_DICTIONARY) {
-            if (has_dict) { rc = PQ_ERR_CORRUPT; goto fail; }
+            if (has_dict || seen_data) { rc = PQ_ERR_CORRUPT; goto fail; }
             rc = is_bytes
                 ? pq_load_bytes_dict(src, &hdr, phys_type, fixed_byte_len, scratch)
                 : load_repeated_fixed_dict(src, &hdr, phys_type, fixed_stride, scratch);
@@ -219,13 +186,16 @@ int32_t pq_decode_repeated_slice(
             has_dict = 1;
             continue;
         }
-
+        seen_data = 1;
         pq_data_page_view_t view;
         rc = pq_prepare_data_page(src, &hdr, max_rep, max_def, scratch, &view);
         if (rc != PQ_OK) goto fail;
 
         if (view.num_values > 0) {
-            if (view.num_values > SIZE_MAX - out_slab->n_levels) { rc = PQ_ERR_OOM; goto fail; }
+            if (view.num_values > (size_t)PQ_MAX_REPEATED_LEVELS - out_slab->n_levels) {
+                rc = PQ_ERR_OOM;
+                goto fail;
+            }
             const size_t new_n = out_slab->n_levels + view.num_values;
             rc = pq_grow((void **)&out_slab->rep_levels, &b.rep_cap, new_n, sizeof(int32_t), 256u);
             if (rc != PQ_OK) goto fail;
@@ -251,7 +221,7 @@ int32_t pq_decode_repeated_slice(
         if (rc != PQ_OK) goto fail;
     }
 
-    if (next_rc < 0) { rc = next_rc; goto fail; }
+    if (next_rc != PQ_OK) { rc = next_rc; goto fail; }
     return PQ_OK;
 
 fail:

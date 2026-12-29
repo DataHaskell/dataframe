@@ -41,6 +41,8 @@ void pq_bitmap_write_defs(
         count == 0 || n_present == count) {
         return;
     }
+    /* Missing def levels are only valid for all-null or all-present pages. */
+    assert(def_levels != NULL || n_present == 0 || n_present == count);
 
     if (valid->out_has_null != NULL) {
         *valid->out_has_null = 1u;

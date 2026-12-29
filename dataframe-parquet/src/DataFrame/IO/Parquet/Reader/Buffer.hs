@@ -13,13 +13,15 @@ module DataFrame.IO.Parquet.Reader.Buffer (
     decodeSliceInto,
     freezeIntoColumn,
     emptyColumnForLayout,
+    forceFrameSpine,
 ) where
 
-import Control.Exception (bracket)
+import Control.Exception (bracket, evaluate)
 import Control.Monad (forM, unless, when)
 import Control.Monad.ST (RealWorld, ST, runST)
-import Data.Bits (shiftL, shiftR, (.&.))
+import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.Int (Int32, Int64)
+import qualified Data.Map.Strict as M
 import Data.Primitive.ByteArray (
     ByteArray,
     MutableByteArray,
@@ -42,7 +44,9 @@ import DataFrame.IO.Parquet.Reader.BytesBuffer (
     DirectBytesBuffer (..),
     allocateBytesStorage,
     freezeBytesStorage,
+    recordDirectOverflow,
     releaseBytesStorage,
+    writeSlabSlot,
  )
 import DataFrame.IO.Parquet.Reader.FFI (
     ValidityTarget (..),
@@ -51,36 +55,11 @@ import DataFrame.IO.Parquet.Reader.FFI (
     decodeFixedSlice,
     decodeRepeatedSlice,
  )
-import DataFrame.IO.Parquet.Reader.Types (
-    BytesLayout,
-    ColumnLayout (..),
-    ColumnPlan (..),
-    FixedColumnSpec (..),
-    FixedDecodeSpec (..),
-    NullIntPolicy (..),
-    PageSlice (..),
-    ReadPlan (..),
-    RepeatedLayout (..),
-    WorkerScratch,
-    checkedAdd,
-    checkedMul,
-    elementByteWidth,
-    fixedDecodeSpec,
-    is64BitInt,
-    isBitmapAligned,
- )
+import DataFrame.IO.Parquet.Reader.Types
 import DataFrame.IO.Parquet.Schema (emptyRepeatedColumn)
-import DataFrame.IO.Parquet.Time (
-    epochToUTCTime,
-    int96At,
-    unixEpoch,
- )
+import DataFrame.IO.Parquet.Time (epochToUTCTime, int96At, unixEpoch)
 import DataFrame.IO.Parquet.Utils (ColumnDescription (..))
-import DataFrame.Internal.Column (
-    Column (..),
-    Columnable,
-    columnLength,
- )
+import DataFrame.Internal.Column (Column (..), Columnable, columnLength)
 import DataFrame.Internal.Column.Bitmap (
     Bitmap,
     Validity (..),
@@ -88,37 +67,33 @@ import DataFrame.Internal.Column.Bitmap (
     concatValidity,
  )
 import DataFrame.Internal.Column.Builder (concatColumns)
-import DataFrame.Internal.Data.PackedText (mkPackedContiguous32)
+import DataFrame.Internal.Data.PackedText (
+    PackedTextData (..),
+    mkPackedContiguous32,
+ )
+import DataFrame.Internal.DataFrame (DataFrame (..))
 import Foreign.Ptr (Ptr)
 
 -- | Validity bits are either shared by aligned slices or private per slice.
 data ValidityStorage
     = DirectValidity !(MutableByteArray RealWorld)
-    | SlicedValidity !(VB.Vector (MutableByteArray RealWorld))
+    | SlicedValidity !(VB.Vector (MutableByteArray RealWorld)) !(VU.Vector Int)
 
 -- | Per-slice null flags avoid races while decoding in parallel.
 data ValidityBuffer = ValidityBuffer
     { storage :: !ValidityStorage
     , sliceHasNull :: !(MutableByteArray RealWorld)
-    , sliceRowCounts :: !(VU.Vector Int)
+    , sliceCount :: !Int
     }
 
--- | Pre-allocated mutable buffer paired with its resolved 'ColumnLayout'.
+-- | Pre-allocated mutable buffer for a planned column.
 data ColumnBuffer
     = FixedBuffer
-        { spec :: !FixedColumnSpec
-        , values :: !(MutableByteArray RealWorld) -- pinned
-        , validity :: !(Maybe ValidityBuffer)
-        }
-    | BytesBuffer
-        { bytesLayout :: !BytesLayout
-        , validity :: !(Maybe ValidityBuffer)
-        , storage :: !BytesStorage
-        }
-    | RepeatedBuffer
-        { repeatedLayout :: !RepeatedLayout
-        , sliceColumns :: !(VBM.IOVector Column)
-        }
+        !(Maybe ValidityBuffer)
+        !FixedColumnSpec
+        !(MutableByteArray RealWorld)
+    | BytesBuffer !(Maybe ValidityBuffer) !BytesStorage
+    | RepeatedBuffer !(VBM.IOVector Column)
 
 -- | Allocate column buffers and guarantee release of any C slabs on exit.
 withColumnBuffers :: ReadPlan -> (VB.Vector ColumnBuffer -> IO a) -> IO a
@@ -134,7 +109,7 @@ releaseColumnBuffers :: VB.Vector ColumnBuffer -> IO ()
 releaseColumnBuffers = VB.mapM_ releaseColumnBuffer
 
 releaseColumnBuffer :: ColumnBuffer -> IO ()
-releaseColumnBuffer (BytesBuffer _ _ bytesStorage) =
+releaseColumnBuffer (BytesBuffer _ bytesStorage) =
     releaseBytesStorage bytesStorage
 releaseColumnBuffer _ = pure ()
 
@@ -146,23 +121,13 @@ allocateColumnBuffer totalRows colPlan = case colPlan.layout of
             !allocBytes = max 8 (checkedMul "fixed buffer bytes" totalRows elemBytes)
         valuesMba <- newPinnedByteArray allocBytes
         validityBuf <- allocateValidityIfNullable totalRows colPlan
-        pure
-            FixedBuffer
-                { spec = spec
-                , values = valuesMba
-                , validity = validityBuf
-                }
+        pure (FixedBuffer validityBuf spec valuesMba)
     BytesColumn layout -> do
         validityBuf <- allocateValidityIfNullable totalRows colPlan
         bytesStorage <- allocateBytesStorage totalRows layout colPlan.slices
-        pure
-            BytesBuffer
-                { bytesLayout = layout
-                , validity = validityBuf
-                , storage = bytesStorage
-                }
-    RepeatedColumn layout ->
-        RepeatedBuffer layout <$> VBM.new (VB.length colPlan.slices)
+        pure (BytesBuffer validityBuf bytesStorage)
+    RepeatedColumn _ ->
+        RepeatedBuffer <$> VBM.new (VB.length colPlan.slices)
 
 allocateValidityIfNullable :: Int -> ColumnPlan -> IO (Maybe ValidityBuffer)
 allocateValidityIfNullable totalRows colPlan
@@ -173,36 +138,49 @@ allocateValidityIfNullable totalRows colPlan
 allocateValidity :: Int -> VB.Vector PageSlice -> IO ValidityBuffer
 allocateValidity totalRows slices = do
     let nSlices = VB.length slices
-        rowCounts = VU.convert (VB.map (.rowCount) slices)
         aligned = VB.all (isBitmapAligned . (.destinationRow)) slices
     nullFlags <- newPinnedByteArray (max 1 nSlices)
     fillByteArray nullFlags 0 (max 1 nSlices) 0
     storage <-
         if aligned
             then DirectValidity <$> allocateBitmap totalRows
-            else SlicedValidity <$> VB.mapM (allocateBitmap . (.rowCount)) slices
-    pure
-        ValidityBuffer
-            { storage = storage
-            , sliceHasNull = nullFlags
-            , sliceRowCounts = rowCounts
-            }
+            else do
+                mbas <- VB.mapM (allocateBitmap . (.rowCount)) slices
+                pure (SlicedValidity mbas (VU.convert (VB.map (.rowCount) slices)))
+    pure (ValidityBuffer storage nullFlags nSlices)
 
 allocateBitmap :: Int -> IO (MutableByteArray RealWorld)
 allocateBitmap rowCount = do
     let nBytes = checkedAdd "validity bitmap rows" rowCount 7 `shiftR` 3
-    mba <- newPinnedByteArray (max 1 nBytes)
-    initBitmapBytes mba rowCount
+        allocBytes = max 1 nBytes
+    mba <- newPinnedByteArray allocBytes
+    writeByteArray mba (allocBytes - 1) (0 :: Word8)
+    setBitmapOnes mba 0 rowCount
     pure mba
 
-initBitmapBytes :: MutableByteArray RealWorld -> Int -> IO ()
-initBitmapBytes mba rowCount = do
-    let nBytes = checkedAdd "validity bitmap rows" rowCount 7 `shiftR` 3
-        lastBits = rowCount .&. 7
-        lastByte = if lastBits == 0 then 0xFF else (1 `shiftL` lastBits) - 1 :: Word8
-    when (nBytes > 0) $ do
-        fillByteArray mba 0 nBytes 0xFF
-        when (lastBits /= 0) $ writeByteArray mba (nBytes - 1) lastByte
+setBitmapOnes :: MutableByteArray RealWorld -> Int -> Int -> IO ()
+setBitmapOnes mba bitStart count
+    | count <= 0 = pure ()
+    | otherwise = do
+        let shift = bitStart .&. 7
+        (bitPos, remBits) <-
+            if shift == 0
+                then pure (bitStart, count)
+                else do
+                    let takeBits = min count (8 - shift)
+                        mask = (((1 :: Word8) `shiftL` takeBits) - 1) `shiftL` shift
+                    orByte (bitStart `shiftR` 3) mask
+                    pure (bitStart + takeBits, count - takeBits)
+        let fullBytes = remBits `shiftR` 3
+        when (fullBytes > 0) $
+            fillByteArray mba (bitPos `shiftR` 3) fullBytes 0xFF
+        let tailBits = remBits .&. 7
+        when (tailBits > 0) $
+            orByte ((bitPos `shiftR` 3) + fullBytes) (((1 :: Word8) `shiftL` tailBits) - 1)
+  where
+    orByte idx mask = do
+        b <- readByteArray mba idx :: IO Word8
+        writeByteArray mba idx (b .|. mask)
 
 decodeSliceInto ::
     VS.Vector Word8 ->
@@ -214,17 +192,18 @@ decodeSliceInto ::
 decodeSliceInto bytes scratch colPlan buffer sliceIdx =
     let slice = colPlan.slices VB.! sliceIdx
         maxDef = fromIntegral colPlan.description.maxDefinitionLevel
-     in case buffer of
-            FixedBuffer spec valuesMba validityBuf ->
+        target = validityTargetFor maxDef slice sliceIdx
+     in case (colPlan.layout, buffer) of
+            (FixedColumn _, FixedBuffer validityBuf spec valuesMba) ->
                 decodeFixedSlice
                     bytes
                     scratch
                     slice
                     (fixedDecodeSpec spec)
                     valuesMba
-                    (validityTargetFor maxDef slice sliceIdx validityBuf)
-            BytesBuffer layout validityBuf storage -> do
-                let mValid = validityTargetFor maxDef slice sliceIdx validityBuf
+                    (target validityBuf)
+            (BytesColumn layout, BytesBuffer validityBuf storage) -> do
+                let mValid = target validityBuf
                 case storage of
                     DirectBytes directBuf -> do
                         ok <-
@@ -238,27 +217,26 @@ decodeSliceInto bytes scratch colPlan buffer sliceIdx =
                                 directBuf.offsets
                                 mValid
                         unless ok $ do
-                            resetValidityForSlice slice.rowCount sliceIdx validityBuf
+                            resetValidityForSlice slice.rowCount mValid
                             decodeBytesSlabInto
                                 bytes
                                 scratch
                                 slice
                                 layout
                                 mValid
-                                directBuf.overflowSlab
-                                0
-                    SlicedBytes slabVec ->
+                                (recordDirectOverflow directBuf)
+                    SlicedBytes slots ->
                         decodeBytesSlabInto
                             bytes
                             scratch
                             slice
                             layout
                             mValid
-                            slabVec
-                            sliceIdx
-            RepeatedBuffer layout sliceCols -> do
+                            (writeSlabSlot slots sliceIdx)
+            (RepeatedColumn layout, RepeatedBuffer sliceCols) -> do
                 col <- decodeRepeatedSlice bytes scratch slice layout
                 VBM.write sliceCols sliceIdx col
+            _ -> error "decodeSliceInto: column buffer does not match plan layout"
 
 validityTargetFor ::
     Int -> PageSlice -> Int -> Maybe ValidityBuffer -> Maybe ValidityTarget
@@ -266,39 +244,57 @@ validityTargetFor _ _ _ Nothing = Nothing
 validityTargetFor maxDef slice sliceIdx (Just vb) =
     let (bmMba, rowOff) = case vb.storage of
             DirectValidity mba -> (mba, slice.destinationRow)
-            SlicedValidity mbas -> (mbas VB.! sliceIdx, 0)
-     in Just
-            ValidityTarget
-                { bitmap = bmMba
-                , rowOffset = rowOff
-                , sliceHasNull = vb.sliceHasNull
-                , sliceIndex = sliceIdx
-                , maxDef = maxDef
-                }
+            SlicedValidity mbas _ -> (mbas VB.! sliceIdx, 0)
+     in Just (ValidityTarget bmMba rowOff vb.sliceHasNull sliceIdx maxDef)
 
-resetValidityForSlice :: Int -> Int -> Maybe ValidityBuffer -> IO ()
-resetValidityForSlice _ _ Nothing = pure ()
-resetValidityForSlice rowCount sliceIdx (Just vb) = do
-    writeByteArray vb.sliceHasNull sliceIdx (0 :: Word8)
-    let bmMba = case vb.storage of
-            DirectValidity mba -> mba
-            SlicedValidity mbas -> mbas VB.! sliceIdx
-    initBitmapBytes bmMba rowCount
+resetValidityForSlice :: Int -> Maybe ValidityTarget -> IO ()
+resetValidityForSlice _ Nothing = pure ()
+resetValidityForSlice rowCount (Just vt) = do
+    writeByteArray vt.sliceHasNull vt.sliceIndex (0 :: Word8)
+    setBitmapOnes vt.bitmap vt.rowOffset rowCount
 
 -- | Freeze a decoded 'ColumnBuffer' into its final immutable 'Column'.
 freezeIntoColumn :: Bool -> Int -> ColumnPlan -> ColumnBuffer -> IO Column
 freezeIntoColumn useParallel totalRows colPlan buffer = case buffer of
-    FixedBuffer spec valuesMba validityBuf ->
-        freezeFixedColumn
-            totalRows
-            spec
-            valuesMba
-            validityBuf
-    BytesBuffer _ validityBuf bytesStorage -> do
+    FixedBuffer validityBuf spec valuesMba ->
+        freezeFixedColumn totalRows spec valuesMba validityBuf >>= forceCol
+    BytesBuffer validityBuf bytesStorage -> do
         maybeBm <- freezeValidity totalRows validityBuf
         freezeBytesStorage useParallel totalRows colPlan.slices maybeBm bytesStorage
-    RepeatedBuffer _ sliceCols ->
-        freezeRepeatedColumn totalRows sliceCols
+            >>= forceCol
+    RepeatedBuffer sliceCols ->
+        freezeRepeatedColumn totalRows sliceCols >>= forceCol
+  where
+    forceCol col = evaluate (forceColumnSpine col) >> pure col
+
+forceMaybe :: Maybe a -> ()
+forceMaybe (Just !_) = ()
+forceMaybe Nothing = ()
+
+-- | Force every spine so no pinned buffer hides in a thunk.
+forceColumnSpine :: Column -> ()
+forceColumnSpine col = case col of
+    BoxedColumn Nothing !v -> VB.foldl' (\() !_ -> ()) () v
+    BoxedColumn (Just !bm) !v ->
+        let !n = VB.length v
+            go !i
+                | i >= n = ()
+                | bitmapTestBit bm i = VB.unsafeIndex v i `seq` go (i + 1)
+                | otherwise = go (i + 1)
+         in go 0
+    UnboxedColumn bm !v -> forceMaybe bm `seq` v `seq` ()
+    PackedText bm (PackedTextData !arr !offs sel _) ->
+        forceMaybe bm `seq` forceMaybe sel `seq` arr `seq` offs `seq` ()
+    MergedColumn a b -> forceColumnSpine a `seq` forceColumnSpine b
+
+-- | Force dimensions, column spines and both maps; return the frame.
+forceFrameSpine :: DataFrame -> DataFrame
+forceFrameSpine df =
+    let !(!_, !_) = dataframeDimensions df
+     in VB.foldl' (\() c -> forceColumnSpine c) () (columns df) `seq`
+            M.foldl' (\() !_ -> ()) () (columnIndices df) `seq`
+                M.foldl' (\() !_ -> ()) () (derivingExpressions df) `seq`
+                    df
 
 -- | Build a 0-row 'Column' matching a resolved 'ColumnLayout'.
 emptyColumnForLayout :: ColumnLayout -> Column
@@ -314,24 +310,26 @@ emptyByteArray = runST (newByteArray 0 >>= unsafeFreezeByteArray)
 
 freezeValidity :: Int -> Maybe ValidityBuffer -> IO (Maybe Bitmap)
 freezeValidity _ Nothing = pure Nothing
-freezeValidity totalRows (Just validityBuf) = do
-    let nSlices = VU.length validityBuf.sliceRowCounts
-    nullFlags <- forM [0 .. nSlices - 1] $ readByteArray validityBuf.sliceHasNull
+freezeValidity totalRows (Just vb) = do
+    nullFlags <- forM [0 .. vb.sliceCount - 1] $ readByteArray vb.sliceHasNull
     if all (== (0 :: Word8)) nullFlags
         then pure Nothing
-        else case validityBuf.storage of
+        else case vb.storage of
             DirectValidity mba -> do
                 ba <- unsafeFreezeByteArray mba
                 let nBytes = (totalRows + 7) `shiftR` 3
-                pure (Just (VUB.V_Word8 (VP.Vector 0 nBytes ba)))
-            SlicedValidity mbas -> do
-                parts <- forM [0 .. nSlices - 1] $ \i -> do
+                let !bm = VUB.V_Word8 (VP.Vector 0 nBytes ba)
+                pure (Just bm)
+            SlicedValidity mbas rowCounts -> do
+                parts <- forM [0 .. VB.length mbas - 1] $ \i -> do
                     ba <- unsafeFreezeByteArray (mbas VB.! i)
-                    let rowCount = validityBuf.sliceRowCounts VU.! i
+                    let rowCount = rowCounts VU.! i
                         nBytes = (rowCount + 7) `shiftR` 3
                         bitmap = VUB.V_Word8 (VP.Vector 0 nBytes ba)
                     pure (Validity (Just bitmap) rowCount)
-                pure (concatValidity parts)
+                case concatValidity parts of
+                    Nothing -> pure Nothing
+                    Just !bm -> pure (Just bm)
 
 freezeFixedColumn ::
     Int ->
@@ -403,22 +401,13 @@ freezeRepeatedColumn totalRows sliceCols = do
     pure col
 
 buildBoxedStrict ::
-    (Columnable a) =>
-    Int ->
-    Maybe Bitmap ->
-    a ->
-    (Int -> a) ->
-    ST s Column
+    (Columnable a) => Int -> Maybe Bitmap -> a -> (Int -> a) -> ST s Column
 buildBoxedStrict totalRows maybeBm defVal atRow = do
     mv <- VBM.unsafeNew totalRows
-    let go !i
-            | i >= totalRows = pure ()
-            | maybe True (`bitmapTestBit` i) maybeBm = do
-                let !v = atRow i
-                VBM.unsafeWrite mv i v
-                go (i + 1)
-            | otherwise = do
-                VBM.unsafeWrite mv i defVal
-                go (i + 1)
+    let go !i = when (i < totalRows) $ do
+            if maybe True (`bitmapTestBit` i) maybeBm
+                then let !v = atRow i in VBM.unsafeWrite mv i v
+                else VBM.unsafeWrite mv i defVal
+            go (i + 1)
     go 0
     BoxedColumn maybeBm <$> VB.unsafeFreeze mv

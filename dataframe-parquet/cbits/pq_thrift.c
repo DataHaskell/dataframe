@@ -200,180 +200,162 @@ static bool read_enc_field(tc_cursor_t *c, int32_t *out) {
     return true;
 }
 
+/* Table-driven struct reader: every target is an int32_t in parsed_hdr_t, so
+ * DataPageHeader / DictionaryPageHeader / DataPageHeaderV2 parse in place. */
+enum { K_I32, K_ENC, K_BOOL, K_SUB };
+
+/* Required-field bits, tracked separately per struct level. */
+enum {
+    SEEN_NUM_VALUES = 1, SEEN_ENCODING = 2, SEEN_DEF_LEN = 4, SEEN_REP_LEN = 8,
+    SEEN_NUM_NULLS = 16, SEEN_NUM_ROWS = 32,                                   /* sub-header */
+    SEEN_TYPE = 1, SEEN_UNCOMP = 2, SEEN_COMP = 4,                             /* page header */
+    SEEN_V1 = 8, SEEN_DICT = 16, SEEN_V2 = 32
+};
+
 typedef struct {
-    int32_t num_values;
-    int32_t encoding;
-    int32_t def_encoding;
-    int32_t rep_encoding;
-    int32_t def_byte_len;
-    int32_t rep_byte_len;
-    int32_t is_compressed;
-} sub_header_t;
+    pq_page_header_t h;
+    int32_t          num_nulls;
+    int32_t          num_rows;
+} parsed_hdr_t;
 
-/* Parses both DataPageHeader (fields 1..4) and DictionaryPageHeader (fields 1..2;
- * field 3 is a bool and naturally skipped by the TC_I32 check). */
-static bool parse_v1_or_dict(tc_cursor_t *c, sub_header_t *sub) {
-    memset(sub, 0, sizeof(*sub));
-    sub->encoding = sub->def_encoding = sub->rep_encoding = PQ_ENC_OTHER;
-    sub->is_compressed = 1;
+typedef struct struct_spec struct_spec_t;
+typedef struct {
+    int16_t              id;
+    uint8_t              kind;
+    uint16_t             off;
+    unsigned             seen;
+    const struct_spec_t *sub;
+} field_spec_t;
+
+struct struct_spec {
+    const field_spec_t *fields;
+    size_t              n;
+    unsigned            required;
+    int32_t             level_enc; /* default def/rep level encoding */
+};
+
+#define FIELD(ID, KIND, MEMBER, SEEN) { ID, KIND, offsetof(parsed_hdr_t, MEMBER), SEEN, NULL }
+#define SUBSTRUCT(ID, SEEN, SPEC)     { ID, K_SUB, 0, SEEN, &(SPEC) }
+#define SPEC_OF(FIELDS, REQ, ENC)     { FIELDS, sizeof(FIELDS) / sizeof((FIELDS)[0]), REQ, ENC }
+
+/* DataPageHeader and DictionaryPageHeader share ids 1..2 (dict field 3 is a bool, skipped). */
+static const field_spec_t V1_FIELDS[] = {
+    FIELD(1, K_I32, h.num_values, SEEN_NUM_VALUES),
+    FIELD(2, K_ENC, h.encoding, SEEN_ENCODING),
+    FIELD(3, K_ENC, h.def_encoding, 0),
+    FIELD(4, K_ENC, h.rep_encoding, 0),
+};
+static const struct_spec_t V1_SPEC =
+    SPEC_OF(V1_FIELDS, SEEN_NUM_VALUES | SEEN_ENCODING, PQ_ENC_OTHER);
+
+static const field_spec_t V2_FIELDS[] = {
+    FIELD(1, K_I32, h.num_values, SEEN_NUM_VALUES),
+    FIELD(2, K_I32, num_nulls, SEEN_NUM_NULLS),
+    FIELD(3, K_I32, num_rows, SEEN_NUM_ROWS),
+    FIELD(4, K_ENC, h.encoding, SEEN_ENCODING),
+    FIELD(5, K_I32, h.def_byte_len, SEEN_DEF_LEN),
+    FIELD(6, K_I32, h.rep_byte_len, SEEN_REP_LEN),
+    FIELD(7, K_BOOL, h.is_compressed, 0),
+};
+static const struct_spec_t V2_SPEC = SPEC_OF(
+    V2_FIELDS,
+    SEEN_NUM_VALUES | SEEN_NUM_NULLS | SEEN_NUM_ROWS | SEEN_ENCODING | SEEN_DEF_LEN | SEEN_REP_LEN,
+    PQ_ENC_RLE
+);
+
+/* page_kind temporarily holds the raw Thrift PageType until pq_parse_page_header maps it. */
+static const field_spec_t PAGE_FIELDS[] = {
+    FIELD(1, K_I32, h.page_kind, SEEN_TYPE),
+    FIELD(2, K_I32, h.uncompressed_bytes, SEEN_UNCOMP),
+    FIELD(3, K_I32, h.compressed_bytes, SEEN_COMP),
+    SUBSTRUCT(5, SEEN_V1, V1_SPEC),
+    SUBSTRUCT(7, SEEN_DICT, V1_SPEC),
+    SUBSTRUCT(8, SEEN_V2, V2_SPEC),
+};
+static const struct_spec_t PAGE_SPEC =
+    SPEC_OF(PAGE_FIELDS, SEEN_TYPE | SEEN_UNCOMP | SEEN_COMP, PQ_ENC_OTHER);
+
+static bool wire_matches(uint8_t kind, uint8_t wire_type) {
+    switch (kind) {
+    case K_BOOL: return wire_type == TC_BOOL_TRUE || wire_type == TC_BOOL_FALSE;
+    case K_SUB:  return wire_type == TC_STRUCT;
+    default:     return wire_type == TC_I32;
+    }
+}
+
+static bool parse_struct(
+    tc_cursor_t *c, const struct_spec_t *sp, parsed_hdr_t *out, unsigned *out_seen
+) {
+    out->h.def_encoding = out->h.rep_encoding = sp->level_enc;
     int16_t last_id = 0;
     unsigned seen = 0;
 
     for (;;) {
         int16_t fid = 0;
         uint8_t ftype = 0;
-        if (!read_field_header(c, &last_id, &fid, &ftype)) {
-            return false;
+        if (!read_field_header(c, &last_id, &fid, &ftype)) return false;
+        if (ftype == TC_STOP) break;
+        const field_spec_t *f = NULL;
+        for (size_t k = 0; k < sp->n && f == NULL; k++) {
+            if (sp->fields[k].id == fid && wire_matches(sp->fields[k].kind, ftype)) {
+                f = &sp->fields[k];
+            }
         }
-        if (ftype == TC_STOP) {
-            break;
+        if (f == NULL) {
+            if (!skip_value(c, ftype, false, 1)) return false;
+            continue;
         }
-        if (fid == 1 && ftype == TC_I32) {
-            if (!read_zigzag32(c, &sub->num_values)) return false;
-            seen |= 1u;
-        } else if (fid == 2 && ftype == TC_I32) {
-            if (!read_enc_field(c, &sub->encoding)) return false;
-            seen |= 2u;
-        } else if (fid == 3 && ftype == TC_I32) {
-            if (!read_enc_field(c, &sub->def_encoding)) return false;
-        } else if (fid == 4 && ftype == TC_I32) {
-            if (!read_enc_field(c, &sub->rep_encoding)) return false;
-        } else if (!skip_value(c, ftype, false, 1)) {
-            return false;
+        int32_t *dst = (int32_t *)((uint8_t *)out + f->off);
+        bool ok = true;
+        unsigned sub_seen = 0;
+        if (f->kind == K_SUB && (seen & f->seen)) return false; /* duplicate sub-header */
+        switch (f->kind) {
+        case K_I32:  ok = read_zigzag32(c, dst); break;
+        case K_ENC:  ok = read_enc_field(c, dst); break;
+        case K_BOOL: *dst = (ftype == TC_BOOL_TRUE); break;
+        default:     ok = parse_struct(c, f->sub, out, &sub_seen); break;
         }
+        if (!ok) return false;
+        seen |= f->seen;
     }
-    return (seen == 3u) && sub->num_values >= 0;
-}
-
-static bool parse_data_page_v2(tc_cursor_t *c, sub_header_t *sub) {
-    memset(sub, 0, sizeof(*sub));
-    /* Parquet spec: DataPageHeaderV2.is_compressed defaults to true. */
-    sub->is_compressed = 1;
-    sub->encoding = PQ_ENC_OTHER;
-    sub->def_encoding = sub->rep_encoding = PQ_ENC_RLE;
-    int16_t last_id = 0;
-    unsigned seen = 0;
-
-    for (;;) {
-        int16_t fid = 0;
-        uint8_t ftype = 0;
-        if (!read_field_header(c, &last_id, &fid, &ftype)) {
-            return false;
-        }
-        if (ftype == TC_STOP) {
-            break;
-        }
-        if (fid == 1 && ftype == TC_I32) {
-            if (!read_zigzag32(c, &sub->num_values)) return false;
-            seen |= 1u;
-        } else if (fid == 4 && ftype == TC_I32) {
-            if (!read_enc_field(c, &sub->encoding)) return false;
-            seen |= 2u;
-        } else if (fid == 5 && ftype == TC_I32) {
-            if (!read_zigzag32(c, &sub->def_byte_len)) return false;
-            seen |= 4u;
-        } else if (fid == 6 && ftype == TC_I32) {
-            if (!read_zigzag32(c, &sub->rep_byte_len)) return false;
-            seen |= 8u;
-        } else if (fid == 7 && (ftype == TC_BOOL_TRUE || ftype == TC_BOOL_FALSE)) {
-            sub->is_compressed = (ftype == TC_BOOL_TRUE) ? 1 : 0;
-        } else if (!skip_value(c, ftype, false, 1)) {
-            return false;
-        }
-    }
-    return (seen == 15u) && sub->num_values >= 0 &&
-           sub->def_byte_len >= 0 && sub->rep_byte_len >= 0;
-}
-
-static void apply_sub_header(pq_page_header_t *out, const sub_header_t *sub) {
-    out->num_values = sub->num_values;
-    out->encoding = sub->encoding;
-    out->def_encoding = sub->def_encoding;
-    out->rep_encoding = sub->rep_encoding;
-    out->def_byte_len = sub->def_byte_len;
-    out->rep_byte_len = sub->rep_byte_len;
-    out->is_compressed = sub->is_compressed;
+    *out_seen = seen;
+    return (seen & sp->required) == sp->required;
 }
 
 int32_t pq_parse_page_header(
     const uint8_t *buf, size_t len, pq_page_header_t *out
 ) {
-    if (buf == NULL || out == NULL || len == 0) {
-        return PQ_ERR_CORRUPT;
-    }
-    memset(out, 0, sizeof(*out));
-    out->is_compressed = 1;
-    out->encoding = out->def_encoding = out->rep_encoding = PQ_ENC_OTHER;
+    if (buf == NULL || out == NULL || len == 0) return PQ_ERR_CORRUPT;
+    parsed_hdr_t p;
+    memset(&p, 0, sizeof(p));
+    p.h.is_compressed = 1; /* Parquet spec: DataPageHeaderV2.is_compressed defaults to true */
+    p.h.encoding = PQ_ENC_OTHER;
 
     tc_cursor_t cur = { .buf = buf, .len = len, .pos = 0 };
-    int16_t last_id = 0;
-    int32_t raw_type = -1;
     unsigned seen = 0;
-    sub_header_t sub_v1, sub_dict, sub_v2;
-
-    for (;;) {
-        int16_t fid = 0;
-        uint8_t ftype = 0;
-        if (!read_field_header(&cur, &last_id, &fid, &ftype)) {
-            return PQ_ERR_CORRUPT;
-        }
-        if (ftype == TC_STOP) {
-            break;
-        }
-        if (fid == 1 && ftype == TC_I32) {
-            if (!read_zigzag32(&cur, &raw_type)) return PQ_ERR_CORRUPT;
-            seen |= 1u;
-        } else if (fid == 2 && ftype == TC_I32) {
-            if (!read_zigzag32(&cur, &out->uncompressed_bytes)) return PQ_ERR_CORRUPT;
-            seen |= 2u;
-        } else if (fid == 3 && ftype == TC_I32) {
-            if (!read_zigzag32(&cur, &out->compressed_bytes)) return PQ_ERR_CORRUPT;
-            seen |= 4u;
-        } else if (fid == 5 && ftype == TC_STRUCT) {
-            if (!parse_v1_or_dict(&cur, &sub_v1)) return PQ_ERR_CORRUPT;
-            seen |= 8u;
-        } else if (fid == 7 && ftype == TC_STRUCT) {
-            if (!parse_v1_or_dict(&cur, &sub_dict)) return PQ_ERR_CORRUPT;
-            seen |= 16u;
-        } else if (fid == 8 && ftype == TC_STRUCT) {
-            if (!parse_data_page_v2(&cur, &sub_v2)) return PQ_ERR_CORRUPT;
-            seen |= 32u;
-        } else if (!skip_value(&cur, ftype, false, 0)) {
-            return PQ_ERR_CORRUPT;
-        }
-    }
-
-    if ((seen & 7u) != 7u || out->uncompressed_bytes < 0 ||
-        out->compressed_bytes < 0 || cur.pos > (size_t)INT32_MAX) {
+    if (!parse_struct(&cur, &PAGE_SPEC, &p, &seen) ||
+        p.h.uncompressed_bytes < 0 || p.h.compressed_bytes < 0 || p.h.num_values < 0 ||
+        p.num_nulls < 0 || p.num_rows < 0 || p.num_nulls > p.h.num_values ||
+        (p.h.num_values == 0 && p.num_rows > 0) ||
+        p.h.def_byte_len < 0 || p.h.rep_byte_len < 0 || cur.pos > (size_t)INT32_MAX) {
         return PQ_ERR_CORRUPT;
     }
 
-    switch (raw_type) {
-    case 0:
-        if ((seen & 8u) == 0u) return PQ_ERR_CORRUPT;
-        out->page_kind = PQ_PAGE_DATA;
-        apply_sub_header(out, &sub_v1);
-        break;
-    case 1:
-        out->page_kind = PQ_PAGE_INDEX;
-        break;
-    case 2:
-        if ((seen & 16u) == 0u) return PQ_ERR_CORRUPT;
-        out->page_kind = PQ_PAGE_DICTIONARY;
-        apply_sub_header(out, &sub_dict);
-        break;
-    case 3:
-        if ((seen & 32u) == 0u) return PQ_ERR_CORRUPT;
-        out->page_kind = PQ_PAGE_DATA_V2;
-        apply_sub_header(out, &sub_v2);
-        break;
+    unsigned want = 0; /* exactly one sub-header must accompany a data/dictionary page */
+    switch (p.h.page_kind) {
+    case 0: p.h.page_kind = PQ_PAGE_DATA; want = SEEN_V1; break;
+    case 1: p.h.page_kind = PQ_PAGE_INDEX; break;
+    case 2: p.h.page_kind = PQ_PAGE_DICTIONARY; want = SEEN_DICT; break;
+    case 3: p.h.page_kind = PQ_PAGE_DATA_V2; want = SEEN_V2; break;
     default:
         /* Parquet spec: skip unknown future page types rather than failing. */
-        if (raw_type < 0) return PQ_ERR_CORRUPT;
-        out->page_kind = PQ_PAGE_INDEX;
+        if (p.h.page_kind < 0) return PQ_ERR_CORRUPT;
+        p.h.page_kind = PQ_PAGE_SKIP;
         break;
     }
+    if (want != 0 && (seen & (SEEN_V1 | SEEN_DICT | SEEN_V2)) != want) return PQ_ERR_CORRUPT;
 
-    out->header_bytes = (int32_t)cur.pos;
+    p.h.header_bytes = (int32_t)cur.pos;
+    *out = p.h;
     return PQ_OK;
 }
