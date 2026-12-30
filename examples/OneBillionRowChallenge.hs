@@ -1,6 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE Strict #-}
-{-# LANGUAGE TemplateHaskell #-}
 
 module OneBillionRowChallenge (run) where
 
@@ -11,27 +10,21 @@ import qualified DataFrame.Lazy as L
 import Data.Time
 import DataFrame.Expression.Operators
 
--- The full 1brc file is not checked in; use a small sample for the schema.
-$( D.deriveSchemaValuesFromCsvFile
-    "measurement"
-    "../data/measurements_sample.csv"
- )
-
 run :: IO ()
 run = do
     startCalculation <- getCurrentTime
+    let names = F.text "names"
+        temperature = F.double "temperature"
     df <-
-        L.scanCsvStreaming
-            measurementSchema
-            "../../1brc/measurements.csv"
-            |> L.groupBy [F.name measurementNames]
+        L.scanCsvStreaming "../../1brc/measurements.csv"
+            |> L.groupBy [F.name names]
             |> L.aggregate
-                [ F.minimum measurementTemperature `as` "minimum"
-                , F.mean measurementTemperature `as` "mean"
-                , F.maximum measurementTemperature `as` "maximum"
+                [ F.minimum temperature `as` "minimum"
+                , F.mean temperature `as` "mean"
+                , F.maximum temperature `as` "maximum"
                 ]
             |> L.run
-    print $ D.sortBy [D.Asc measurementNames] df
+    print $ D.sortBy [D.asc names] df
     endCalculation <- getCurrentTime
     let calculationTime = diffUTCTime endCalculation startCalculation
     putStrLn $ "Calculation Time: " ++ show calculationTime

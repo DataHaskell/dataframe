@@ -231,7 +231,7 @@ import DataFrame.Schema as Schema (
     schemaType,
  )
 #ifdef WITH_TH
-import DataFrame.Typed.TH.Records as SchemaTH (deriveSchemaFromType, deriveSchemaValues)
+import DataFrame.Typed.TH.Records as SchemaTH (deriveSchemaFromType)
 #endif
 #ifdef WITH_LAZY
 -- Re-export only the lazy types and sources; its operators clash with eager.
@@ -247,6 +247,7 @@ import DataFrame.Lazy as Lazy (
     scanParquetWithMetadata,
     scanSeparated,
     scanSeparatedWith,
+    withScanSchema,
  )
 #endif
 import DataFrame.Operations.Aggregation as Aggregation (
@@ -273,6 +274,8 @@ import DataFrame.Operations.SetOps as SetOps (
  )
 import DataFrame.Operations.Permutation as Permutation (
     SortOrder (..),
+    asc,
+    desc,
     shuffle,
     sortBy,
     topBy,
@@ -358,16 +361,12 @@ import DataFrame.TH as TH (
 #ifdef WITH_CSV_TH
     declareColumnsFromCsvFile,
     declareColumnsFromCsvWithOpts,
-    deriveSchemaValuesFromCsvFile,
-    deriveSchemaValuesFromCsvWithOpts,
 #endif
 #ifdef WITH_PARQUET_TH
     declareColumnsFromParquetFile,
-    deriveSchemaValuesFromParquetFile,
 #endif
     declareColumnsWithPrefix,
     declareColumnsWithPrefix',
-    declareSchemaValues,
  )
 #endif
 import DataFrame.Typed.Record as Record (

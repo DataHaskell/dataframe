@@ -15,19 +15,13 @@
 module Operations.Record where
 
 import Data.Int (Int64)
-import qualified Data.Map.Strict as M
 import qualified Data.Text as T
-import qualified Data.Text.IO.Utf8 as TIO
 import GHC.Generics (Generic)
 
 import DataFrame ((=:))
 import qualified DataFrame as D
-import DataFrame.Expression.Operators
-import qualified DataFrame.Functions as F
-import qualified DataFrame.Schema as IS
 import DataFrame.Typed (Schema)
 import qualified DataFrame.Typed as DT
-import System.Directory (getTemporaryDirectory)
 
 import Test.HUnit
 
@@ -40,14 +34,6 @@ data Order = Order
     deriving (Show, Eq)
 
 $(DT.deriveSchemaFromType ''Order)
-$(D.deriveSchemaValues ''Order)
-
-$(D.deriveSchemaValuesFromCsvFile "housing" "./tests/data/housing.csv")
-
-$( D.deriveSchemaValuesFromParquetFile
-    "alltypes"
-    "./tests/data/alltypes_plain.parquet"
- )
 
 -- Nullable (Maybe Text -> RNullableBoxed, Maybe Int -> RNullableUnboxed).
 data User = User
@@ -58,7 +44,6 @@ data User = User
     deriving (Show, Eq)
 
 $(DT.deriveSchemaFromType ''User)
-$(D.deriveSchemaValues ''User)
 
 -- Identity-cased: keep the record selector names verbatim.
 data Account = Account
@@ -98,7 +83,6 @@ data Wide = Wide
     deriving (Show, Eq)
 
 $(DT.deriveSchemaFromType ''Wide)
-$(D.deriveSchemaValues ''Wide)
 
 -- Polymorphic record with a single type parameter.
 data Box a = Box
@@ -274,118 +258,6 @@ genericColumnNames = TestCase $ do
         ["foo_id", "foo_name", "foo_value"]
         (D.columnNames df)
 
-deriveSchemaSplice :: Test
-deriveSchemaSplice = TestCase $ do
-    assertEqual
-        "orderSchema column names"
-        ["amount", "order_id", "region"]
-        (M.keys (IS.elements orderSchema))
-    assertEqual
-        "order_id is Int64"
-        (Just (IS.schemaType @Int64))
-        (M.lookup "order_id" (IS.elements orderSchema))
-    assertEqual
-        "region is Text"
-        (Just (IS.schemaType @T.Text))
-        (M.lookup "region" (IS.elements orderSchema))
-    assertEqual
-        "amount is Double"
-        (Just (IS.schemaType @Double))
-        (M.lookup "amount" (IS.elements orderSchema))
-
-deriveSchemaNullable :: Test
-deriveSchemaNullable = TestCase $ do
-    assertEqual
-        "userSchema column names"
-        ["user_age", "user_id", "user_name"]
-        (M.keys (IS.elements userSchema))
-    assertEqual
-        "user_id is Int64"
-        (Just (IS.schemaType @Int64))
-        (M.lookup "user_id" (IS.elements userSchema))
-    assertEqual
-        "user_name is Maybe Text"
-        (Just (IS.schemaType @(Maybe T.Text)))
-        (M.lookup "user_name" (IS.elements userSchema))
-    assertEqual
-        "user_age is Maybe Int"
-        (Just (IS.schemaType @(Maybe Int)))
-        (M.lookup "user_age" (IS.elements userSchema))
-
-deriveSchemaWide :: Test
-deriveSchemaWide = TestCase $ do
-    assertEqual
-        "wideSchema has 8 keys"
-        8
-        (M.size (IS.elements wideSchema))
-    assertEqual
-        "f1 is Int"
-        (Just (IS.schemaType @Int))
-        (M.lookup "f1" (IS.elements wideSchema))
-    assertEqual
-        "f8 is Int"
-        (Just (IS.schemaType @Int))
-        (M.lookup "f8" (IS.elements wideSchema))
-
-deriveSchemaReadsCsv :: Test
-deriveSchemaReadsCsv = TestCase $ do
-    let csv =
-            T.unlines
-                [ "order_id,region,amount"
-                , "1,us,10.0"
-                , "2,eu,20.5"
-                , "3,ap,30.0"
-                ]
-    tmpDir <- getTemporaryDirectory
-    let tmp = tmpDir <> "/dataframe_test_deriveSchema.csv"
-    TIO.writeFile tmp csv
-    df <- D.readCsvWithSchema orderSchema tmp
-    assertEqual
-        "deriveSchema-driven readCsvWithSchema column names"
-        ["order_id", "region", "amount"]
-        (D.columnNames df)
-    case D.toRecords df :: Either T.Text [Order] of
-        Left e -> assertFailure (T.unpack e)
-        Right xs ->
-            assertEqual
-                "deriveSchema-driven CSV parses back to records"
-                [Order 1 "us" 10.0, Order 2 "eu" 20.5, Order 3 "ap" 30.0]
-                xs
-
-deriveSchemaAccessorFilter :: Test
-deriveSchemaAccessorFilter = TestCase $ do
-    let df =
-            D.fromRecords
-                [ Order 1 "us" 20.0
-                , Order 2 "eu" 20.5
-                , Order 3 "ap" 30.0
-                , Order 4 "us" 25.0
-                ]
-        big =
-            D.filter
-                (orderAmount .>. F.lit @Double 15.0 .&&. orderRegion .==. F.lit @T.Text "us")
-                df
-    case D.toRecords big :: Either T.Text [Order] of
-        Left e -> assertFailure (T.unpack e)
-        Right xs ->
-            assertEqual
-                "accessor drives D.filter (amount > 15.0 && region == \"us\")"
-                [Order 1 "us" 20.0, Order 4 "us" 25.0]
-                xs
-
-deriveSchemaAccessorDerive :: Test
-deriveSchemaAccessorDerive = TestCase $ do
-    let df =
-            D.fromRecords
-                [ Order 1 "us" 10.0
-                , Order 2 "eu" 20.0
-                ]
-        df' = D.derive "double_amount" (orderAmount + orderAmount) df
-    assertEqual
-        "accessor composes in derive expression"
-        [20.0, 40.0]
-        (D.columnAsList (D.double "double_amount") df')
-
 labelColumnFilter :: Test
 labelColumnFilter = TestCase $ do
     let df :: DT.TypedDataFrame OrderSchema
@@ -398,77 +270,6 @@ labelColumnFilter = TestCase $ do
                 "#region OverloadedLabel resolves to col @\"region\""
                 [Order 1 "us" 10.0]
                 xs
-
-deriveSchemaValuesFromCsv :: Test
-deriveSchemaValuesFromCsv = TestCase $ do
-    assertEqual
-        "csv-derived schema column names"
-        [ "households"
-        , "housing_median_age"
-        , "latitude"
-        , "longitude"
-        , "median_house_value"
-        , "median_income"
-        , "ocean_proximity"
-        , "population"
-        , "total_bedrooms"
-        , "total_rooms"
-        ]
-        (M.keys (IS.elements housingSchema))
-    assertEqual
-        "csv-derived schema infers Double"
-        (Just (IS.schemaType @Double))
-        (M.lookup "median_income" (IS.elements housingSchema))
-    assertEqual
-        "csv-derived schema infers Text"
-        (Just (IS.schemaType @T.Text))
-        (M.lookup "ocean_proximity" (IS.elements housingSchema))
-
-deriveSchemaValuesFromCsvAccessors :: Test
-deriveSchemaValuesFromCsvAccessors = TestCase $ do
-    df <- D.readCsvWithSchema housingSchema "./tests/data/housing.csv"
-    assertEqual
-        "prefixed accessor reads its column"
-        [8.3252, 8.3014]
-        (take 2 (D.columnAsList housingMedianIncome df))
-    assertEqual
-        "snake_case column becomes a camelCased accessor"
-        ["NEAR BAY", "NEAR BAY"]
-        (take 2 (D.columnAsList housingOceanProximity df))
-
-deriveSchemaValuesFromParquet :: Test
-deriveSchemaValuesFromParquet = TestCase $ do
-    assertEqual
-        "parquet-derived schema column names"
-        [ "bigint_col"
-        , "bool_col"
-        , "date_string_col"
-        , "double_col"
-        , "float_col"
-        , "id"
-        , "int_col"
-        , "smallint_col"
-        , "string_col"
-        , "timestamp_col"
-        , "tinyint_col"
-        ]
-        (M.keys (IS.elements alltypesSchema))
-    assertEqual
-        "parquet-derived schema infers Double"
-        (Just (IS.schemaType @Double))
-        (M.lookup "double_col" (IS.elements alltypesSchema))
-
-deriveSchemaValuesFromParquetAccessors :: Test
-deriveSchemaValuesFromParquetAccessors = TestCase $ do
-    df <- D.readParquet "./tests/data/alltypes_plain.parquet"
-    assertEqual
-        "prefixed accessor reads its parquet column"
-        (D.columnAsList (D.double "double_col") df)
-        (D.columnAsList alltypesDoubleCol df)
-    assertEqual
-        "snake_case parquet column becomes a camelCased accessor"
-        (D.columnAsList (D.text "date_string_col") df)
-        (D.columnAsList alltypesDateStringCol df)
 
 polyBoxRoundTrip :: Test
 polyBoxRoundTrip = TestCase $ do
@@ -532,20 +333,6 @@ tests =
     , TestLabel "wideRoundTrip" wideRoundTrip
     , TestLabel "genericRoundTrip" genericRoundTrip
     , TestLabel "genericColumnNames" genericColumnNames
-    , TestLabel "deriveSchemaSplice" deriveSchemaSplice
-    , TestLabel "deriveSchemaNullable" deriveSchemaNullable
-    , TestLabel "deriveSchemaWide" deriveSchemaWide
-    , TestLabel "deriveSchemaReadsCsv" deriveSchemaReadsCsv
-    , TestLabel "deriveSchemaAccessorFilter" deriveSchemaAccessorFilter
-    , TestLabel "deriveSchemaAccessorDerive" deriveSchemaAccessorDerive
-    , TestLabel "deriveSchemaValuesFromCsv" deriveSchemaValuesFromCsv
-    , TestLabel
-        "deriveSchemaValuesFromCsvAccessors"
-        deriveSchemaValuesFromCsvAccessors
-    , TestLabel "deriveSchemaValuesFromParquet" deriveSchemaValuesFromParquet
-    , TestLabel
-        "deriveSchemaValuesFromParquetAccessors"
-        deriveSchemaValuesFromParquetAccessors
     , TestLabel "polyBoxRoundTrip" polyBoxRoundTrip
     , TestLabel "polyNestedFieldRoundTrip" polyNestedFieldRoundTrip
     , TestLabel "polyMultiParamRoundTrip" polyMultiParamRoundTrip

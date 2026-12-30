@@ -3,7 +3,6 @@
 -- | Splices that derive column bindings from Parquet files.
 module DataFrame.TH.Parquet (
     declareColumnsFromParquetFile,
-    deriveSchemaValuesFromParquetFile,
 ) where
 
 import Control.Monad (filterM)
@@ -31,17 +30,13 @@ import DataFrame.IO.Parquet.Thrift (
     unField,
  )
 import qualified DataFrame.Internal.DataFrame as DI
-import DataFrame.TH.Records (declareColumns, declareSchemaValues)
+import DataFrame.TH.Records (declareColumns)
 import Prelude as P
 
 -- | Splice a binding for every column of a parquet file or directory.
 declareColumnsFromParquetFile :: String -> DecsQ
 declareColumnsFromParquetFile path =
     liftIO (emptyFrameFromParquet path) >>= declareColumns
-
-deriveSchemaValuesFromParquetFile :: String -> String -> DecsQ
-deriveSchemaValuesFromParquetFile prefix path =
-    liftIO (emptyFrameFromParquet path) >>= declareSchemaValues prefix
 
 emptyFrameFromParquet :: String -> IO DI.DataFrame
 emptyFrameFromParquet path = do

@@ -11,14 +11,10 @@ module DataFrame.TH.Records (
     declareColumnsWithPrefix,
     declareColumnsWithPrefix',
 
-    -- * Declare a runtime schema alongside the column bindings
-    declareSchemaValues,
-
     -- * Type-string parser (exposed for testing)
     typeFromString,
 ) where
 
-import qualified Data.Char as Char
 import Data.Function (on)
 import Data.Functor ((<&>))
 import Data.Int (Int16, Int32, Int64, Int8)
@@ -47,8 +43,6 @@ import DataFrame.Internal.DataFrame (
     unsafeGetColumn,
  )
 import DataFrame.Internal.Expression (Expr)
-import DataFrame.Internal.Schema.TH (schemaTypeE)
-import DataFrame.Schema (Schema, makeSchema)
 import DataFrame.TH.Identifier (sanitize)
 import Prelude as P
 
@@ -142,57 +136,3 @@ declareColumnsWithPrefix' prefix df = do
         sig <- sigD n [t|Expr $(pure ty)|]
         val <- valD (varP n) (normalB [|col $(TH.lift raw)|]) []
         pure [sig, val]
-
--- | Splice a runtime 'Schema' for @df@ along with per-column 'Expr' refs.
-declareSchemaValues :: String -> DataFrame -> DecsQ
-declareSchemaValues prefix df = do
-    validatePrefix prefix
-    specs <- columnSpecs df
-    let n = mkName (prefix ++ "Schema")
-        entry (raw, ty) =
-            TupE
-                [ Just (AppE (VarE 'T.pack) (LitE (StringL (T.unpack raw))))
-                , Just (schemaTypeE ty)
-                ]
-    sig <- sigD n [t|Schema|]
-    val <-
-        valD
-            (varP n)
-            (normalB (pure (AppE (VarE 'makeSchema) (ListE (map entry specs)))))
-            []
-    accessors <- fmap concat $ forM specs $ \(raw, ty) -> do
-        let an = mkName (accessorName prefix raw)
-        asig <- sigD an [t|Expr $(pure ty)|]
-        aval <- valD (varP an) (normalB [|col $(TH.lift raw)|]) []
-        pure [asig, aval]
-    pure (sig : val : accessors)
-
-validatePrefix :: String -> Q ()
-validatePrefix prefix = case prefix of
-    (c : _) | Char.isLower c || c == '_' -> pure ()
-    _ ->
-        fail $
-            "declareSchemaValues: prefix "
-                ++ show prefix
-                ++ " must start with a lowercase letter or underscore"
-
-accessorName :: String -> T.Text -> String
-accessorName prefix raw =
-    prefix ++ upperFirst (camelCase (T.unpack (sanitize raw)))
-
-camelCase :: String -> String
-camelCase s = case P.filter (P.not . P.null) (splitOn '_' s) of
-    [] -> s
-    (w : ws) -> w ++ P.concatMap upperFirst ws
-
-splitOn :: Char -> String -> [String]
-splitOn c = P.foldr step [[]]
-  where
-    step _ [] = []
-    step x acc@(cur : rest)
-        | x == c = [] : acc
-        | otherwise = (x : cur) : rest
-
-upperFirst :: String -> String
-upperFirst [] = []
-upperFirst (c : cs) = Char.toUpper c : cs

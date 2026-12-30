@@ -13,7 +13,6 @@ module DataFrame.Typed.TH.Records (
     -- * ADT-based schema derivation
     deriveSchemaFromType,
     deriveSchemaFromTypeWith,
-    deriveSchemaValues,
     SchemaOptions (..),
     defaultSchemaOptions,
     camelToSnake,
@@ -38,7 +37,6 @@ import Language.Haskell.TH
 
 import qualified DataFrame.Internal.Column as C
 import qualified DataFrame.Internal.DataFrame as D
-import qualified DataFrame.Internal.Schema.TH as SchemaTH
 import DataFrame.Typed.Record (
     HasSchema,
     Schema,
@@ -48,10 +46,6 @@ import DataFrame.Typed.Record (
  )
 import DataFrame.Typed.Types (TypedDataFrame)
 import DataFrame.Typed.Util (camelToSnake)
-
--- | Derive an untyped 'Schema' value and per-column accessors from a record.
-deriveSchemaValues :: Name -> DecsQ
-deriveSchemaValues = SchemaTH.deriveSchema
 
 deriveSchema :: String -> D.DataFrame -> DecsQ
 deriveSchema typeName df = do
