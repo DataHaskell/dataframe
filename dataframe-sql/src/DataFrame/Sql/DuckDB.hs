@@ -131,8 +131,8 @@ import qualified DataFrame.Typed.Freeze as DT
 import DataFrame.Typed.Schema (KnownSchema)
 import DataFrame.Typed.Types (TypedDataFrame)
 
-import DataFrame.Sql (SqlBackend (..), SqlException (..))
-import qualified DataFrame.Sql as Sql
+import DataFrame.Sql.Internal.Backend (SqlBackend (..), SqlException (..))
+import qualified DataFrame.Sql.Internal.Backend as Sql
 import DataFrame.Sql.Internal.DuckDB (readAndDestroyError)
 import DataFrame.Sql.Query (
     SqlFragment (..),

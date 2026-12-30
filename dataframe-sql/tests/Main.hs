@@ -48,6 +48,7 @@ import DataFrame.Sql.Internal.Interpolate (
     splitInterpolations,
  )
 import DataFrame.Sql.Query (SqlFragment (..), SqlPart (..), ident, sqlLit)
+import PushdownTests (pushdownTests)
 
 type MockAdbcCols =
     '[ '("id", Int64)
@@ -81,6 +82,7 @@ main = do
                 , TestLabel "GenericSqlAndADBC" adbcAndBackendTests
                 , TestLabel "ADBCStreamingPolicyAndFailures" adbcDesignTests
                 , TestLabel "DuckDBHardening" duckdbHardeningTests
+                , TestLabel "MultiTargetPushdownAndSinks" pushdownTests
                 ]
     when (errors counts + failures counts > 0) exitFailure
 

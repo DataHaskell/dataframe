@@ -9,6 +9,7 @@ module DataFrame.Sql.ADBC (
     Connection,
     ParamStyle (..),
     defaultParamStyle,
+    driverDialect,
     open,
     openWithStyle,
     close,
@@ -39,6 +40,13 @@ module DataFrame.Sql.ADBC (
     execWith,
     execOn,
 
+    -- * LazyDataFrame pushdown execution
+    runWith,
+    runWithConfig,
+    runWithTyped,
+    runOn,
+    runOnTyped,
+
     -- * Import Policies (re-exported from @dataframe-arrow-bridge@)
     DataFrameArrow.ImportPolicy (..),
     DataFrameArrow.DecimalPolicy (..),
@@ -48,6 +56,8 @@ module DataFrame.Sql.ADBC (
 
     -- * Bulk Ingestion
     ingestWith,
+    toSqlTableRef,
+    fromSqlTableRef,
 
     -- * Typed ADBC Drivers & Options (re-exported from @adbc-drivers@ and
     Drivers.Driver (..),
@@ -120,11 +130,21 @@ import qualified Database.ADBC.Drivers as Drivers
 import qualified DataFrame.IO.Arrow as DataFrameArrow
 import qualified DataFrame.Internal.Column as C
 import DataFrame.Internal.DataFrame (DataFrame, empty, insertColumn)
+import DataFrame.Lazy.Internal.DataFrame (LazyDataFrame)
+import DataFrame.Lazy.Internal.LogicalPlan (SqlTableRef (..))
+import DataFrame.Typed.Lazy (TypedLazyDataFrame)
 import DataFrame.Typed.Schema (KnownSchema)
 import DataFrame.Typed.Types (TypedDataFrame)
 
-import DataFrame.Sql (SqlBackend (..), SqlException (..))
-import qualified DataFrame.Sql as Sql
+import DataFrame.Sql.Compiler (DialectId (..))
+import DataFrame.Sql.Internal.Backend (SqlBackend (..), SqlException (..))
+import qualified DataFrame.Sql.Internal.Backend as Sql
+import DataFrame.Sql.Pushdown (
+    HybridConfig,
+    defaultHybridConfig,
+    runSqlTypedWith,
+    runSqlWith,
+ )
 import DataFrame.Sql.Query (
     SqlFragment (..),
     SqlParam (..),
@@ -155,6 +175,7 @@ data Connection = Connection
     { adbcConn :: !ADBC.Connection
     , adbcOwnedDb :: !(Maybe ADBC.Database)
     , adbcParamStyle :: !ParamStyle
+    , adbcDialect :: !(Maybe DialectId)
     }
 
 -- | Default SQL parameter placeholder syntax for each typed 'Drivers.Driver'.
@@ -167,6 +188,16 @@ defaultParamStyle (Drivers.Snowflake _) = PositionalQuestion
 defaultParamStyle (Drivers.FlightSQL _) = PositionalQuestion
 defaultParamStyle (Drivers.Custom _) = PositionalQuestion
 
+-- | Infer the SQL compiler 'DialectId' from a typed 'Drivers.Driver'.
+driverDialect :: Drivers.Driver -> Maybe DialectId
+driverDialect (Drivers.BigQuery _) = Just DialectBigQuery
+driverDialect (Drivers.DuckDB _) = Just DialectDuckDB
+driverDialect (Drivers.PostgreSQL _) = Just DialectPostgres
+driverDialect (Drivers.SQLite _) = Just DialectSQLite
+driverDialect (Drivers.Snowflake _) = Just DialectSnowflake
+driverDialect (Drivers.FlightSQL _) = Nothing
+driverDialect (Drivers.Custom _) = Nothing
+
 -- | Open a standalone ADBC 'Connection' using 'defaultParamStyle' for the
 open :: Drivers.Driver -> IO Connection
 open drv = openWithStyle drv (defaultParamStyle drv)
@@ -178,7 +209,7 @@ openWithStyle drv style = do
     conn <-
         ADBC.openConnection db ADBC.defaultConnectionConfig
             `onException` ADBC.closeDatabase db
-    pure (Connection conn (Just db) style)
+    pure (Connection conn (Just db) style (driverDialect drv))
 
 -- | Close an ADBC 'Connection' (and its owned 'ADBC.Database', if any).
 close :: Connection -> IO ()
@@ -199,7 +230,7 @@ withConnectionStyle drv style = bracket (openWithStyle drv style) close
 openOn :: ADBC.Database -> ADBC.ConnectionConfig -> ParamStyle -> IO Connection
 openOn db cfg style = do
     conn <- ADBC.openConnection db cfg
-    pure (Connection conn Nothing style)
+    pure (Connection conn Nothing style Nothing)
 
 -- | Bracketed 'openOn'.
 withConnectionOn ::
@@ -212,7 +243,7 @@ withConnectionOn db cfg style = bracket (openOn db cfg style) close
 
 -- | Wrap an existing @adbc@ 'ADBC.Connection' without taking ownership of its
 wrapConnection :: ADBC.Connection -> ParamStyle -> Connection
-wrapConnection conn = Connection conn Nothing
+wrapConnection conn style = Connection conn Nothing style Nothing
 
 -- | Access the underlying @adbc@ 'ADBC.Connection'.
 rawConnection :: Connection -> ADBC.Connection
@@ -239,6 +270,45 @@ query = Sql.query
 -- | One-shot query on a fresh scoped ADBC 'Connection' for the given
 queryOn :: Drivers.Driver -> SqlQuery -> IO DataFrame
 queryOn drv q = withConnection drv (`queryWith` q)
+
+-- * LazyDataFrame Pushdown Execution
+
+requireConnectionDialect :: Connection -> IO DialectId
+requireConnectionDialect conn = case adbcDialect conn of
+    Just d -> pure d
+    Nothing ->
+        fail
+            "DataFrame.Sql.ADBC.runWith: unknown SQL dialect for this connection; use DataFrame.Sql.runSql with an explicit DialectId."
+
+-- | Execute a 'LazyDataFrame' on an open ADBC 'Connection' (infers dialect).
+runWith :: Connection -> LazyDataFrame -> IO DataFrame
+runWith = runWithConfig defaultHybridConfig
+
+-- | Like 'runWith', with an explicit 'HybridConfig'.
+runWithConfig :: HybridConfig -> Connection -> LazyDataFrame -> IO DataFrame
+runWithConfig cfg conn ldf = do
+    d <- requireConnectionDialect conn
+    runSqlWith cfg d conn ldf
+
+-- | Typed variant of 'runWith'.
+runWithTyped ::
+    forall cols.
+    (KnownSchema cols) =>
+    Connection -> TypedLazyDataFrame cols -> IO (TypedDataFrame cols)
+runWithTyped conn tld = do
+    d <- requireConnectionDialect conn
+    runSqlTypedWith defaultHybridConfig d conn tld
+
+-- | One-shot pushdown execution of a 'LazyDataFrame' on a scoped ADBC conn.
+runOn :: Drivers.Driver -> LazyDataFrame -> IO DataFrame
+runOn drv ldf = withConnection drv (`runWith` ldf)
+
+-- | Typed variant of 'runOn'.
+runOnTyped ::
+    forall cols.
+    (KnownSchema cols) =>
+    Drivers.Driver -> TypedLazyDataFrame cols -> IO (TypedDataFrame cols)
+runOnTyped drv tld = withConnection drv (`runWithTyped` tld)
 
 -- | Execute a 'SqlQuery' on the configured default connection and validate
 queryTyped ::
@@ -338,6 +408,24 @@ ingestWith conn target mode df =
     DataFrameArrow.withArrowStream [df] $ \streamPtr ->
         ADBC.ingestStream (adbcConn conn) target mode streamPtr
 
+-- | Convert an 'ADBC.TableRef' into a backend-agnostic 'SqlTableRef'.
+toSqlTableRef :: ADBC.TableRef -> SqlTableRef
+toSqlTableRef r =
+    SqlTableRef
+        { sqlTableCatalog = ADBC.tableCatalog r
+        , sqlTableSchema = ADBC.tableSchema r
+        , sqlTableName = ADBC.tableName r
+        }
+
+-- | Convert a backend-agnostic 'SqlTableRef' into an 'ADBC.TableRef'.
+fromSqlTableRef :: SqlTableRef -> ADBC.TableRef
+fromSqlTableRef r =
+    ADBC.TableRef
+        { ADBC.tableCatalog = sqlTableCatalog r
+        , ADBC.tableSchema = sqlTableSchema r
+        , ADBC.tableName = sqlTableName r
+        }
+
 instance SqlBackend Connection where
     backendQuery = queryWith
     backendForBatches = forQueryBatches
@@ -414,7 +502,14 @@ renderInlineLiteral (ParamWord64 w) = T.pack (show w)
 renderInlineLiteral (ParamDouble d)
     | isNaN d || isInfinite d = "NULL"
     | otherwise = T.pack (show d)
-renderInlineLiteral (ParamText t) = "'" <> T.replace "'" "''" t <> "'"
+renderInlineLiteral (ParamText t) =
+    let esc =
+            T.replace "\0" ""
+                . T.replace "\r" "\\r"
+                . T.replace "\n" "\\n"
+                . T.replace "'" "''"
+                . T.replace "\\" "\\\\"
+     in "'" <> esc t <> "'"
 renderInlineLiteral (ParamBytes bs) =
     "X'" <> T.concat (map toHexByte (BS.unpack bs)) <> "'"
   where
