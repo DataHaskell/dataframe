@@ -8,6 +8,7 @@ module DataFrame.Internal.Data.PackedText.Regex (
     regexMatch,
     regexMatchAll,
     regexMatchSpans,
+    regexCapture,
     regexReplace,
     packedRegexReplace,
 ) where
@@ -907,6 +908,29 @@ replaceAllBytes prog !nGroups parts arr !off !len = go off
                     !ge = VU.unsafeIndex caps (2 * g + 1)
                  in [(arr, gs, ge - gs) | gs >= 0 && ge > gs]
             | otherwise -> []
+
+-- | Extract capture group @groupIdx@ (0 = full, 1..n = group) of first match.
+regexCapture :: T.Text -> Int -> T.Text -> Maybe T.Text
+regexCapture !pat !groupIdx =
+    let (re, !nGroups) = case parseRegex (T.unpack pat) of
+            Left err -> error err
+            Right x -> x
+        !prog = compile re
+     in \(Text arr off len) ->
+            case findFirstUtf8Bytes prog nGroups arr off len off of
+                Nothing -> Nothing
+                Just (mStart, mEnd, caps)
+                    | groupIdx == 0 ->
+                        if mEnd >= mStart
+                            then Just (Text arr mStart (mEnd - mStart))
+                            else Nothing
+                    | groupIdx > 0 && 2 * groupIdx + 1 < VU.length caps ->
+                        let !gs = VU.unsafeIndex caps (2 * groupIdx)
+                            !ge = VU.unsafeIndex caps (2 * groupIdx + 1)
+                         in if gs >= 0 && ge >= gs
+                                then Just (Text arr gs (ge - gs))
+                                else Nothing
+                    | otherwise -> Nothing
 
 -- | Replace all non-overlapping regex matches in scalar text.
 regexReplace :: T.Text -> T.Text -> T.Text -> T.Text

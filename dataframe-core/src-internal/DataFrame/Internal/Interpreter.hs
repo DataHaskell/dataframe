@@ -1359,6 +1359,21 @@ evalWith isSafe ctx expr@(If cond l r) = addContext expr $ do
     lv <- evalWith @a isSafe ctx l
     rv <- evalWith @a isSafe ctx r
     branchValue c lv rv
+evalWith _ (FlatCtx df) RowNumber =
+    Right
+        ( Flat
+            (fromUnboxedVector (VU.enumFromN (0 :: Int) (fst (dataframeDimensions df))))
+        )
+evalWith _ (GroupCtx _ layout) RowNumber =
+    let nGroups = glGroupCount layout
+        offsets = glGroupOffsets layout
+     in if nGroups == 0
+            then Right (Flat (fromUnboxedVector (VU.empty :: VU.Vector Int)))
+            else Right $
+                Group $
+                    V.generate nGroups $ \g ->
+                        let len = offsets VU.! (g + 1) - offsets VU.! g
+                         in fromUnboxedVector (VU.enumFromN (0 :: Int) len)
 evalWith isSafe (FlatCtx df) expr@(Over keys inner) = addContext expr $ do
     let gdf = G.groupBy keys df
         layout = G.materializeGroupLayout gdf

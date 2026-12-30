@@ -723,6 +723,7 @@ lowerExpr expr = case expr of
                 pure (AnyExpr (Over keys x'))
             _ -> Nothing
         pure (Fix (EOpaque (SomeTypeRep (typeRep @a)) oid [cx]))
+    RowNumber -> lowerOpaque0 RowNumber
 
 lowerOpaque0 :: forall a. (Typeable a) => Expr a -> Lower (Fix ExprF)
 lowerOpaque0 expr = do

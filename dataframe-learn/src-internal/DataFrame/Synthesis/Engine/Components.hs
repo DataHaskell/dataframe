@@ -97,6 +97,7 @@ typeableOf e k = case e of
     If{} -> k
     Agg{} -> k
     Over{} -> k
+    RowNumber -> k
     Var{} -> k
     Lam{} -> k
     App{} -> k

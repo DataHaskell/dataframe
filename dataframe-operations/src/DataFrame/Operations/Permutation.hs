@@ -10,6 +10,8 @@
 module DataFrame.Operations.Permutation (
     -- * Sorting
     SortOrder (..),
+    asc,
+    desc,
     sortOrderColumns,
     sortBy,
     topBy,

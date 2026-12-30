@@ -57,6 +57,14 @@ module DataFrame.Typed.Expr.Extra (
     splitOn,
     match,
     matchAll,
+    regexCapture,
+    regexReplace,
+    jsonExtractText,
+    jsonExtractTyped,
+    md5Hex,
+    sha256Hex,
+    urlDecode,
+    arrayAggDistinct,
     parseDate,
     daysBetween,
     bind,
@@ -72,6 +80,7 @@ import Prelude hiding (and, div, length, max, min, mod, or)
 import qualified DataFrame.Functions as F
 import DataFrame.Internal.Column (Columnable)
 import DataFrame.Internal.Expression.Operators.Nullable (BaseType)
+import qualified DataFrame.JSON as JSON
 import DataFrame.Typed.Schema (AssertPresent)
 import DataFrame.Typed.Types (TExpr (..))
 
@@ -323,6 +332,42 @@ match regex (TExpr e) = TExpr (F.match regex e)
 -- | All regex matches.
 matchAll :: T.Text -> TExpr cols T.Text -> TExpr cols [T.Text]
 matchAll regex (TExpr e) = TExpr (F.matchAll regex e)
+
+-- | Extract regex capture group @groupIdx@ (0 = full match, 1+ = group).
+regexCapture :: T.Text -> Int -> TExpr cols T.Text -> TExpr cols (Maybe T.Text)
+regexCapture regex grp (TExpr e) = TExpr (F.regexCapture regex grp e)
+
+-- | Replace disjoint regex matches using captures.
+regexReplace :: T.Text -> T.Text -> TExpr cols T.Text -> TExpr cols T.Text
+regexReplace regex repl (TExpr e) = TExpr (F.regexReplace regex repl e)
+
+-- | Extract a value at a JSONPath as 'Text'.
+jsonExtractText :: T.Text -> TExpr cols T.Text -> TExpr cols (Maybe T.Text)
+jsonExtractText path (TExpr e) = TExpr (F.jsonExtractText path e)
+
+-- | Extract and decode a typed value at a JSONPath.
+jsonExtractTyped ::
+    forall a cols.
+    (JSON.FromJSON a, Columnable a) =>
+    T.Text -> TExpr cols T.Text -> TExpr cols (Maybe a)
+jsonExtractTyped path (TExpr e) = TExpr (F.jsonExtractTyped @a path e)
+
+-- | Lowercase hexadecimal MD5 digest of UTF-8 text.
+md5Hex :: TExpr cols T.Text -> TExpr cols T.Text
+md5Hex (TExpr e) = TExpr (F.md5Hex e)
+
+-- | Lowercase hexadecimal SHA-256 digest of UTF-8 text.
+sha256Hex :: TExpr cols T.Text -> TExpr cols T.Text
+sha256Hex (TExpr e) = TExpr (F.sha256Hex e)
+
+-- | RFC 3986 percent-decoding of UTF-8 URL text.
+urlDecode :: TExpr cols T.Text -> TExpr cols T.Text
+urlDecode (TExpr e) = TExpr (F.urlDecode e)
+
+-- | Collect distinct values per group as a list (aggregation).
+arrayAggDistinct ::
+    (Columnable a, Ord a) => TExpr cols a -> TExpr cols [a]
+arrayAggDistinct (TExpr e) = TExpr (F.arrayAggDistinct e)
 
 -- | Parse text into a time value with the given format.
 parseDate ::

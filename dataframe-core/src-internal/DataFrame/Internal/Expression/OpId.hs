@@ -125,6 +125,15 @@ data UnOpId
     | UListReverse
     | UListNub
     | UListLength
+    | -- | JSONPath string extraction, e.g. @$.user.name@.
+      UJsonExtractText !T.Text
+    | -- | JSONPath typed extraction: path and target type tag.
+      UJsonExtractTyped !T.Text !T.Text
+    | UMd5Hex
+    | USha256Hex
+    | -- | Regex pattern and capture group index (0 = full match, 1+ = group).
+      URegexCapture !T.Text !Int
+    | UUrlDecode
     deriving (Eq, Ord, Show)
 
 -- | Which regex match a position refers to; 'Nth' counts from zero.
@@ -195,6 +204,7 @@ data AggId
     | APercentile !Int
     | ATopK !Int
     | ABottomK !Int
+    | AArrayAggDistinct
     deriving (Eq, Ord, Show)
 
 -- | Display and wire name of a unary builtin.
@@ -283,6 +293,14 @@ unOpName op = case op of
     UListReverse -> "listReverse"
     UListNub -> "listNub"
     UListLength -> "listLength"
+    UJsonExtractText p -> "jsonExtractText " <> T.pack (show p)
+    UJsonExtractTyped p ty ->
+        "jsonExtractTyped " <> T.pack (show p) <> " " <> T.pack (show ty)
+    UMd5Hex -> "md5Hex"
+    USha256Hex -> "sha256Hex"
+    URegexCapture pat grp ->
+        "regexCapture " <> T.pack (show pat) <> " " <> T.pack (show grp)
+    UUrlDecode -> "urlDecode"
 
 -- | Display and wire name of a binary builtin.
 binOpName :: BinOpId -> T.Text
@@ -343,6 +361,7 @@ aggName op = case op of
     APercentile n -> "percentile " <> T.pack (show n)
     ATopK k -> "topK_" <> T.pack (show k)
     ABottomK k -> "bottomK_" <> T.pack (show k)
+    AArrayAggDistinct -> "arrayAggDistinct"
 
 -- | Library casts; a default value is shown so different defaults differ.
 data CastId

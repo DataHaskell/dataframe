@@ -163,6 +163,7 @@ data Expr a where
     If :: (Columnable a) => Expr Bool -> Expr a -> Expr a -> Expr a
     Agg :: (Columnable a, Columnable b) => AggStrategy a b -> Expr b -> Expr a
     Over :: (Columnable a) => [T.Text] -> Expr a -> Expr a
+    RowNumber :: Expr Int
     -- Higher-order/n-ary nodes evaluated via row-wise closures.
     Var :: (Typeable a) => Int -> Expr a
     Lam :: (Typeable a, Typeable b) => Expr b -> Expr (a -> b)
@@ -371,6 +372,7 @@ instance Show (Expr a) where
     show (Agg strat expr) =
         "(" ++ T.unpack (aggStrategyName strat) ++ " " ++ show expr ++ ")"
     show (Over keys inner) = "(over " ++ show keys ++ " " ++ show inner ++ ")"
+    show RowNumber = "rowNumber"
     show (Var k) = "(var @" ++ show (typeRep @a) ++ " " ++ show k ++ ")"
     show (Lam body) = "(lam @(" ++ show (typeRep @a) ++ ") " ++ show body ++ ")"
     show (App f x) = "(app " ++ show f ++ " " ++ show x ++ ")"
@@ -393,6 +395,7 @@ exprTypeRep expr = case expr of
     If{} -> typeRep
     Agg{} -> typeRep
     Over{} -> typeRep
+    RowNumber -> typeRep
     Var{} -> typeRep
     Lam{} -> typeRep
     App{} -> typeRep
@@ -411,6 +414,7 @@ overChildren f d expr = case expr of
     If c l r -> If (f d c) (f d l) (f d r)
     Agg strat e -> Agg strat (f d e)
     Over keys e -> Over keys (f d e)
+    RowNumber -> expr
     Var{} -> expr
     Lam body -> Lam (f (d + 1) body)
     App g x -> App (f d g) (f d x)
@@ -428,6 +432,7 @@ foldChildren f expr = case expr of
     If c l r -> f c <> f l <> f r
     Agg _ e -> f e
     Over _ e -> f e
+    RowNumber -> mempty
     Var{} -> mempty
     Lam body -> f body
     App g x -> f g <> f x
@@ -477,6 +482,7 @@ trySubst s = go 0
         If c l r -> If <$> go d c <*> go d l <*> go d r
         Agg strat inner -> Agg strat <$> go d inner
         Over keys inner -> Over keys <$> go d inner
+        RowNumber -> Right e
         Lam body -> Lam <$> go (d + 1) body
         App g x -> App <$> go d g <*> go d x
         Prim{} -> Right e
@@ -562,6 +568,7 @@ normalize expr = case expr of
         | otherwise -> Binary op (normalize e1) (normalize e2)
     Agg strat e -> Agg strat (normalize e)
     Over keys inner -> Over keys (normalize inner)
+    RowNumber -> expr
     Var{} -> expr
     Lam body -> Lam (normalize body)
     -- Beta: an applied lambda is replaced by its body when well-typed.
@@ -587,6 +594,7 @@ compareExpr e1 e2 = compare (exprKey e1) (exprKey e2)
         "4:" ++ idKey (binaryId op) ++ exprKey e1' ++ exprKey e2'
     exprKey (Agg strat e) = "5:" ++ idKey (aggStrategyId strat) ++ exprKey e
     exprKey (Over keys e) = "6:over:" ++ show keys ++ exprKey e
+    exprKey RowNumber = "6R:rowNumber"
     exprKey (Var k) = "8:" ++ show k
     exprKey (Lam body) = "9:" ++ exprKey body
     exprKey (App f x) = "A:" ++ exprKey f ++ exprKey x
@@ -613,6 +621,7 @@ structuralKey = go . normalize
         Agg strat inner ->
             idKey (aggStrategyId strat) >>= \k -> wrap ("agg" ++ k) [go inner]
         Over keys inner -> wrap ("over" ++ show keys) [go inner]
+        RowNumber -> Just "rowNumber"
         Var k -> Just ("v" ++ show k ++ "@" ++ show (typeRep @x))
         -- The argument type is part of the key: bodies alone can coincide.
         Lam body -> wrap ("lam@" ++ show (typeRep @x)) [go body]
@@ -652,6 +661,7 @@ eqNormalized = go
             && sameOp (aggStrategyId s1) (aggStrategyId s2)
             && e1 `sub` e2
     go (Over k1 e1) (Over k2 e2) = k1 == k2 && go e1 e2
+    go RowNumber RowNumber = True
     go (Var k1) (Var k2) = k1 == k2
     go (Lam b1) (Lam b2) = go b1 b2
     go (App f1 x1) (App f2 x2) = f1 `sub` f2 && x1 `sub` x2
@@ -705,6 +715,7 @@ eSize (Unary _ e) = 1 + eSize e
 eSize (Binary _ l r) = 1 + eSize l + eSize r
 eSize (Agg _strategy expr) = eSize expr + 1
 eSize (Over _ inner) = 1 + eSize inner
+eSize RowNumber = 1
 eSize (Var _) = 1
 eSize (Lam body) = 1 + eSize body
 eSize (App f x) = eSize f + eSize x
@@ -720,6 +731,7 @@ getColumns (Unary _op value) = getColumns value
 getColumns (Binary _op l r) = getColumns l <> getColumns r
 getColumns (Agg _strategy expr) = getColumns expr
 getColumns (Over keys inner) = keys <> getColumns inner
+getColumns RowNumber = []
 getColumns (Var _) = []
 getColumns (Lam body) = getColumns body
 getColumns (App f x) = getColumns f <> getColumns x
@@ -753,6 +765,7 @@ prettyPrintWidth width = P.render width . toDoc 0 0
             P.text (T.unpack (aggStrategyName strat)) <> P.parens (toDoc d 0 arg)
         Over keys inner ->
             toDoc d 0 inner <> P.text (".over(" ++ show (map T.unpack keys) ++ ")")
+        RowNumber -> P.text "rowNumber"
         -- A variable is named after its binder, counted from the outside.
         Var k
             | k >= 0 && k < d -> P.text ("x" ++ show (d - 1 - k))

@@ -164,6 +164,7 @@ compile mode env leaves expr = case expr of
     CastExprWith{} -> columnOnly
     Agg{} -> columnOnly
     Over{} -> columnOnly
+    RowNumber -> columnOnly
     Unary op x
         | canHoist -> leaf
         | otherwise -> do
@@ -291,6 +292,7 @@ compileSafe mode env leaves expr shape = case expr of
     CastExprWith{} -> columnOnlySafe
     Agg{} -> columnOnlySafe
     Over{} -> columnOnlySafe
+    RowNumber -> columnOnlySafe
     Unary op (x :: Expr b)
         | canHoist -> leafSafe
         | otherwise -> case asBase shape of

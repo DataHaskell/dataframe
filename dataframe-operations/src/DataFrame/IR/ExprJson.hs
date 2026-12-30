@@ -350,6 +350,12 @@ encodeExpr expr = case expr of
                 , "partition_by" .= names
                 , "arg" .= innerEnc
                 ]
+    RowNumber ->
+        Right $
+            object
+                [ "node" .= ("row_number" :: T.Text)
+                , "out_type" .= ("int" :: T.Text)
+                ]
 
 requireTypeTag :: forall x. (Typeable x) => Either String T.Text
 requireTypeTag = case typeTagOf @x of
@@ -640,6 +646,18 @@ recognizeUnary ident = case ident of
                 ( "regexReplace"
                 , ["params" .= object ["regex" .= pat, "replacement" .= repl]]
                 )
+        URegexCapture pat grp ->
+            Right
+                ( "regexCapture"
+                , ["params" .= object ["regex" .= pat, "group" .= grp]]
+                )
+        UJsonExtractText p ->
+            Right ("jsonExtractText", ["params" .= object ["path" .= p]])
+        UJsonExtractTyped p ty ->
+            Right
+                ( "jsonExtractTyped"
+                , ["params" .= object ["path" .= p, "target_type" .= ty]]
+                )
         UListMaximumOr d ->
             Right ("listMaximumOr", ["params" .= object ["default" .= d]])
         UFromMaybe d ->
@@ -696,6 +714,9 @@ recognizeUnary ident = case ident of
         , UListReverse
         , UListNub
         , UListLength
+        , UMd5Hex
+        , USha256Hex
+        , UUrlDecode
         ]
 
 -- | Decode a JSON value into a 'SomeExpr' using the root @out_type@.
@@ -767,6 +788,9 @@ parseSomeExpr = JSON.withObject "Expr" $ \o -> do
             withTypeTag outType $ \(_ :: Proxy a) -> do
                 inner <- parseExprAt @a rawArg
                 return $ SomeExpr (F.over names inner)
+        "row_number" -> do
+            requireTag outType "int"
+            return $ SomeExpr F.rowNumber
         other -> fail $ "DataFrame.IR.ExprJson: unknown node kind: " <> T.unpack other
 
 parsePrimApp :: JSON.Object -> T.Text -> JSON.Parser SomeExpr
@@ -1070,6 +1094,39 @@ parseUnary o op outType argType rawArg = case op of
     "asinh" -> floatingUnary outType argType rawArg asinh
     "acosh" -> floatingUnary outType argType rawArg acosh
     "atanh" -> floatingUnary outType argType rawArg atanh
+    "md5Hex" -> textUnary outType argType rawArg F.md5Hex
+    "sha256Hex" -> textUnary outType argType rawArg F.sha256Hex
+    "urlDecode" -> textUnary outType argType rawArg F.urlDecode
+    "regexCapture" -> do
+        requireTag outType "maybe_text"
+        requireTag argType "text"
+        ps <- o .: "params"
+        (pat, grp) <-
+            JSON.withObject
+                "regexCapture params"
+                (\po -> (,) <$> (po .: "regex") <*> (po .: "group"))
+                ps
+        SomeExpr . F.regexCapture pat grp <$> parseExprAt @T.Text rawArg
+    "jsonExtractText" -> do
+        requireTag outType "maybe_text"
+        requireTag argType "text"
+        ps <- o .: "params"
+        path <- JSON.withObject "jsonExtractText params" (.: "path") ps
+        SomeExpr . F.jsonExtractText path <$> parseExprAt @T.Text rawArg
+    "jsonExtractTyped" -> do
+        requireTag argType "text"
+        ps <- o .: "params"
+        path <- JSON.withObject "jsonExtractTyped params" (.: "path") ps
+        arg <- parseExprAt @T.Text rawArg
+        case outType of
+            "maybe_int" -> return $ SomeExpr (F.jsonExtractTyped @Int path arg)
+            "maybe_double" -> return $ SomeExpr (F.jsonExtractTyped @Double path arg)
+            "maybe_bool" -> return $ SomeExpr (F.jsonExtractTyped @Bool path arg)
+            "maybe_text" -> return $ SomeExpr (F.jsonExtractTyped @T.Text path arg)
+            _ ->
+                fail $
+                    "DataFrame.IR.ExprJson: unsupported jsonExtractTyped out_type: "
+                        <> T.unpack outType
     other -> fail $ "DataFrame.IR.ExprJson: unsupported unary op: " <> T.unpack other
 
 parseOcc :: JSON.Object -> JSON.Parser Occurrence
@@ -1286,6 +1343,11 @@ parseAgg aggTag outType argType rawArg = case aggTag of
         withOrdTypeTag argType $ \(_ :: Proxy a) -> do
             arg <- parseExprAt @a rawArg
             return $ SomeExpr (F.countDistinct arg)
+    "arrayAggDistinct" -> do
+        withOrdTypeTag argType $ \(_ :: Proxy a) -> do
+            requireTag outType ("[" <> argType <> "]")
+            arg <- parseExprAt @a rawArg
+            return $ SomeExpr (F.arrayAggDistinct arg)
     "collect" ->
         fail "DataFrame.IR.ExprJson: 'collect' is not supported in the wire format"
     other -> fail $ "DataFrame.IR.ExprJson: unsupported aggregation: " <> T.unpack other

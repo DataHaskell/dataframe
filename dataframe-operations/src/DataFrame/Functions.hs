@@ -22,9 +22,17 @@ module DataFrame.Functions (
     prettyPrint,
 ) where
 
+import DataFrame.Internal.Algorithms.CryptoHash (
+    jsonExtractTextVal,
+    jsonExtractTypedVal,
+    md5HexText,
+    sha256HexText,
+    urlDecodeText,
+ )
 import DataFrame.Internal.Column
 import DataFrame.Internal.Expression
 import DataFrame.Internal.Statistics
+import qualified DataFrame.JSON as JSON
 
 import Control.Applicative
 import Data.Bits (Bits)
@@ -263,6 +271,19 @@ collect = Agg (FoldAgg (Builtin ACollect) (Just []) (flip (:)))
 {-# SPECIALIZE collect :: Expr Float -> Expr [Float] #-}
 {-# SPECIALIZE collect :: Expr Int -> Expr [Int] #-}
 {-# INLINEABLE collect #-}
+
+-- | Collect distinct values per group in sorted order (SQL ARRAY_AGG DISTINCT).
+arrayAggDistinct :: forall a. (Columnable a, Ord a) => Expr a -> Expr [a]
+arrayAggDistinct =
+    Agg
+        ( MergeAgg
+            (Builtin AArrayAggDistinct)
+            (S.empty :: S.Set a)
+            (flip S.insert)
+            S.union
+            S.toList
+        )
+{-# INLINEABLE arrayAggDistinct #-}
 
 mode :: (Ord a, Columnable a, Eq a) => Expr a -> Expr a
 mode =
@@ -678,6 +699,50 @@ regexReplace regex repl
                 (Builtin (URegexReplace regex repl))
                 Nothing
             )
+
+-- | Extract regex capture group @groupIdx@ (0 = full match, 1+ = group).
+regexCapture :: T.Text -> Int -> Expr T.Text -> Expr (Maybe T.Text)
+regexCapture regex groupIdx
+    | regexValid regex =
+        liftBuiltin
+            (URegexCapture regex groupIdx)
+            (Regex.regexCapture regex groupIdx)
+            Nothing
+    | otherwise =
+        Unary
+            ( MkPartialUnaryOp
+                (Regex.regexCapture regex groupIdx)
+                (const Nothing)
+                (Builtin (URegexCapture regex groupIdx))
+                Nothing
+            )
+
+-- | Extract a value at a JSONPath (e.g. @$.user.name@) as 'Text'.
+jsonExtractText :: T.Text -> Expr T.Text -> Expr (Maybe T.Text)
+jsonExtractText path =
+    liftBuiltin (UJsonExtractText path) (jsonExtractTextVal path) Nothing
+
+-- | Extract and decode a typed value at a JSONPath (e.g. @$.count@).
+jsonExtractTyped ::
+    forall a.
+    (JSON.FromJSON a, Columnable a) => T.Text -> Expr T.Text -> Expr (Maybe a)
+jsonExtractTyped path =
+    liftBuiltin
+        (UJsonExtractTyped path (T.pack (show (typeRep @a))))
+        (jsonExtractTypedVal path)
+        Nothing
+
+-- | Lowercase 32-character hexadecimal MD5 digest of UTF-8 text.
+md5Hex :: Expr T.Text -> Expr T.Text
+md5Hex = liftBuiltin UMd5Hex md5HexText Nothing
+
+-- | Lowercase 64-character hexadecimal SHA-256 digest of UTF-8 text.
+sha256Hex :: Expr T.Text -> Expr T.Text
+sha256Hex = liftBuiltin USha256Hex sha256HexText Nothing
+
+-- | RFC 3986 percent-decoding (@%XX@) of UTF-8 URL text.
+urlDecode :: Expr T.Text -> Expr T.Text
+urlDecode = liftBuiltin UUrlDecode urlDecodeText Nothing
 
 parseDate ::
     (ParseTime t, Columnable t) => T.Text -> Expr T.Text -> Expr (Maybe t)
@@ -1189,3 +1254,7 @@ bind f = Unary (MkUnaryOp (>>= f) (Anonymous "bind") Nothing)
 -- | Window function: evaluate an expression partitioned by the given columns.
 over :: (Columnable a) => [T.Text] -> Expr a -> Expr a
 over = Over
+
+-- | 0-based row position within a frame or @over keys rowNumber@ partition.
+rowNumber :: Expr Int
+rowNumber = RowNumber

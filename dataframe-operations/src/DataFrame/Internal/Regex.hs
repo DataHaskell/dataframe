@@ -4,10 +4,12 @@ module DataFrame.Internal.Regex (
     regexMatch,
     regexMatchAll,
     regexMatchSpans,
+    regexCapture,
     regexReplace,
 ) where
 
 import DataFrame.Internal.Data.PackedText.Regex (
+    regexCapture,
     regexMatch,
     regexMatchAll,
     regexMatchSpans,
