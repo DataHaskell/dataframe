@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-arrow-bridge
-version:            1.3.0.0
+version:            1.3.0.1
 synopsis:           Arrow C Data Interface bridge and plan IR for the dataframe ecosystem.
 
 description:

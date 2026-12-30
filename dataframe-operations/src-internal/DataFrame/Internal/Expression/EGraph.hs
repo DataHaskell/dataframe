@@ -116,6 +116,7 @@ import DataFrame.Internal.Column (Columnable)
 import DataFrame.Internal.Expression (
     BinOpId (..),
     BinaryOp (..),
+    ColRead (..),
     Expr (..),
     OpRef (..),
     PrimId (..),
@@ -599,9 +600,12 @@ binOpSymbol op = case op of
 -- | Lower any Typeable Expr into Fix ExprF, recording opaque nodes.
 lowerExpr :: forall a. (Typeable a) => Expr a -> Lower (Fix ExprF)
 lowerExpr expr = case expr of
-    Col name -> do
+    ColWith ExactCol name -> do
         recordCol @a
         pure (Fix (ECol (SomeTypeRep (typeRep @a)) name))
+    ColWith (DecodeCol _ _) _ -> do
+        recordCol @a
+        lowerOpaque0 expr
     Lit v -> do
         recordCol @a
         let tr = SomeTypeRep (typeRep @a)
@@ -691,27 +695,24 @@ lowerExpr expr = case expr of
                     | isJust (reifyPrim emptySideTable tr pid) ->
                         pure (Fix (EPrim tr pid))
                 _ -> lowerOpaque0 expr
-    CastWith{} -> do
-        recordCol @a
-        lowerOpaque0 expr
-    CastExprWith ref fn (x :: Expr src) -> do
-        recordCol @a
-        recordCol @src
-        cx <- lowerExpr x
-        oid <- allocOpaque $ OpaqueBuilder $ \case
-            [AnyExpr (x' :: Expr src')] -> do
-                Refl <- testEquality (typeRep @src) (typeRep @src')
-                pure (AnyExpr (CastExprWith ref fn x'))
-            _ -> Nothing
-        pure (Fix (EOpaque (SomeTypeRep (typeRep @a)) oid [cx]))
-    Agg strat (x :: Expr b) -> do
+    Aggregation strat (x :: Expr b) -> do
         recordCol @a
         recordCol @b
         cx <- lowerExpr x
         oid <- allocOpaque $ OpaqueBuilder $ \case
             [AnyExpr (x' :: Expr b')] -> do
                 Refl <- testEquality (typeRep @b) (typeRep @b')
-                pure (AnyExpr (Agg strat x'))
+                pure (AnyExpr (Aggregation strat x'))
+            _ -> Nothing
+        pure (Fix (EOpaque (SomeTypeRep (typeRep @a)) oid [cx]))
+    Scan strat (x :: Expr b) -> do
+        recordCol @a
+        recordCol @b
+        cx <- lowerExpr x
+        oid <- allocOpaque $ OpaqueBuilder $ \case
+            [AnyExpr (x' :: Expr b')] -> do
+                Refl <- testEquality (typeRep @b) (typeRep @b')
+                pure (AnyExpr (Scan strat x'))
             _ -> Nothing
         pure (Fix (EOpaque (SomeTypeRep (typeRep @a)) oid [cx]))
     Over keys (x :: Expr a) -> do
@@ -723,7 +724,6 @@ lowerExpr expr = case expr of
                 pure (AnyExpr (Over keys x'))
             _ -> Nothing
         pure (Fix (EOpaque (SomeTypeRep (typeRep @a)) oid [cx]))
-    RowNumber -> lowerOpaque0 RowNumber
 
 lowerOpaque0 :: forall a. (Typeable a) => Expr a -> Lower (Fix ExprF)
 lowerOpaque0 expr = do

@@ -88,16 +88,14 @@ castAny (AnyExpr (e :: Expr y)) = case testEquality (typeRep @x) (typeRep @y) of
 -- Every constructor carries the evidence that its result type is typeable.
 typeableOf :: Expr a -> ((Typeable a) => r) -> r
 typeableOf e k = case e of
-    Col{} -> k
-    CastWith{} -> k
-    CastExprWith{} -> k
+    ColWith{} -> k
     Lit{} -> k
     Unary{} -> k
     Binary{} -> k
     If{} -> k
-    Agg{} -> k
+    Aggregation{} -> k
+    Scan{} -> k
     Over{} -> k
-    RowNumber -> k
     Var{} -> k
     Lam{} -> k
     App{} -> k

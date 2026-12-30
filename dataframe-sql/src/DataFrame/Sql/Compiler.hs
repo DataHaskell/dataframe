@@ -1236,7 +1236,16 @@ isNullLiteral _ = False
 compileTypedExpr ::
     forall a. SqlDialect -> E.Expr a -> Either UnpushableReason SqlQuery
 compileTypedExpr d expr = case expr of
-    E.Col name -> Right (qIdent d name)
+    E.ColWith E.ExactCol name -> Right (qIdent d name)
+    E.ColWith (E.DecodeCol (Builtin (E.CDecodeCast ty)) _) colName ->
+        Right
+            ( qLit "CAST("
+                <> qIdent d colName
+                <> qLit " AS "
+                <> qLit (dialectSqlType d ty)
+                <> qLit ")"
+            )
+    E.ColWith (E.DecodeCol _ _) _ -> Left (UnpushableExpr "custom DecodeCol")
     E.Lit (v :: a) -> compileLit (typeRep @a) v
     E.Unary op inner -> case E.unaryId op of
         Builtin uid -> do
@@ -1278,24 +1287,25 @@ compileTypedExpr d expr = case expr of
                 <> fSql
                 <> qLit " END)"
             )
-    E.Agg strat inner -> case E.aggStrategyId strat of
+    E.Aggregation strat inner -> case E.aggStrategyId strat of
         Builtin aid -> do
             innerSql <- compileTypedExpr d inner
             compileAgg d aid innerSql
         Named n -> Left (UnpushableOp ("Named:" <> n) d)
         Anonymous l -> Left (UnpushableOp ("Anonymous:" <> l) d)
-    E.Over keys E.RowNumber ->
-        let partPart =
-                if null keys
-                    then mempty
-                    else
-                        qLit "PARTITION BY "
-                            <> mconcat (L.intersperse (qLit ", ") (map (qIdent d) keys))
-            ordPart =
-                if d == DialectTSQL
-                    then (if null keys then mempty else qLit " ") <> qLit "ORDER BY (SELECT NULL)"
-                    else mempty
-         in Right (qLit "(ROW_NUMBER() OVER (" <> partPart <> ordPart <> qLit ") - 1)")
+    E.Over keys (E.Scan strat _)
+        | Just E.SRowNumber <- E.builtinOf (E.scanStrategyId strat) ->
+            let partPart =
+                    if null keys
+                        then mempty
+                        else
+                            qLit "PARTITION BY "
+                                <> mconcat (L.intersperse (qLit ", ") (map (qIdent d) keys))
+                ordPart =
+                    if d == DialectTSQL
+                        then (if null keys then mempty else qLit " ") <> qLit "ORDER BY (SELECT NULL)"
+                        else mempty
+             in Right (qLit "(ROW_NUMBER() OVER (" <> partPart <> ordPart <> qLit ") - 1)")
     E.Over keys inner -> do
         innerSql <- compileTypedExpr d inner
         let partPart =
@@ -1305,28 +1315,11 @@ compileTypedExpr d expr = case expr of
                         qLit "PARTITION BY "
                             <> mconcat (L.intersperse (qLit ", ") (map (qIdent d) keys))
         Right (innerSql <> qLit " OVER (" <> partPart <> qLit ")")
-    E.RowNumber ->
+    E.Scan strat _ ->
         Left
-            (UnpushableExpr "RowNumber requires Over(...) or plan-level Window WRowNumber")
-    E.CastWith colName (Builtin _) _ ->
-        Right
-            ( qLit "CAST("
-                <> qIdent d colName
-                <> qLit " AS "
-                <> qLit (dialectSqlType d (T.pack (show (typeRep @a))))
-                <> qLit ")"
+            ( UnpushableExpr
+                (E.scanStrategyName strat <> " requires Over(...) or plan-level Window")
             )
-    E.CastExprWith (Builtin _) _ inner -> do
-        innerSql <- compileTypedExpr d inner
-        Right
-            ( qLit "CAST("
-                <> innerSql
-                <> qLit " AS "
-                <> qLit (dialectSqlType d (T.pack (show (typeRep @a))))
-                <> qLit ")"
-            )
-    E.CastWith{} -> Left (UnpushableExpr "custom CastWith")
-    E.CastExprWith{} -> Left (UnpushableExpr "custom CastExprWith")
     E.Var _ -> Left (UnpushableExpr "Var")
     E.Lam _ -> Left (UnpushableExpr "Lam")
     E.App _ _ -> Left (UnpushableExpr "App")
@@ -1584,6 +1577,9 @@ compileUnOp d uid x = case uid of
         DialectMariaDB -> Right (qLit "JSON_LENGTH(" <> x <> qLit ")")
         DialectSQLite -> Right (qLit "json_array_length(" <> x <> qLit ")")
         _ -> Left (UnpushableOp "listLength" d)
+    UCast ty ->
+        Right
+            (qLit "CAST(" <> x <> qLit " AS " <> qLit (dialectSqlType d ty) <> qLit ")")
     _ -> Left (UnpushableOp (unOpName uid) d)
 
 compileJsonExtractText ::

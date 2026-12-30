@@ -3672,8 +3672,8 @@ coreToSmtEx cfg exprEnv topExprs st = go (32 :: Int) exprEnv
                                 -- Window function: Over keys inner
                                 ("Over", [_, inner]) -> transOver fuel env resSort inner
                                 ("over", [inner]) -> transOver fuel env resSort inner
-                                -- Whole-table Agg inside TExpr!
-                                ("Agg", [stratE, inner]) -> transTableAgg fuel env resSort stratE inner
+                                -- Whole-table Aggregation inside TExpr!
+                                ("Aggregation", [stratE, inner]) -> transTableAgg fuel env resSort stratE inner
                                 ("sum", [inner]) -> transNamedAgg fuel env resSort "sum" inner
                                 ("mean", [inner]) -> transNamedAgg fuel env resSort "mean" inner
                                 ("median", [inner]) -> transNamedAgg fuel env resSort "median" inner

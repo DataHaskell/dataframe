@@ -565,19 +565,19 @@ mergePartials keys mergeAggs = go
         go merged ps
 
 isStreamableAgg :: E.SomeExpr -> Bool
-isStreamableAgg (E.SomeExpr (E.Agg (E.CollectAgg _ _) _)) = False
-isStreamableAgg (E.SomeExpr (E.Agg (E.FoldAgg _ Nothing (_ :: a -> b -> a)) _)) =
+isStreamableAgg (E.SomeExpr (E.Aggregation (E.CollectAgg _ _) _)) = False
+isStreamableAgg (E.SomeExpr (E.Aggregation (E.FoldAgg _ Nothing (_ :: a -> b -> a)) _)) =
     case testEquality (typeRep @a) (typeRep @b) of
         Just Refl -> True
         Nothing -> False
-isStreamableAgg (E.SomeExpr (E.Agg (E.FoldAgg _ (Just _) (_ :: a -> b -> a)) _)) =
+isStreamableAgg (E.SomeExpr (E.Aggregation (E.FoldAgg _ (Just _) (_ :: a -> b -> a)) _)) =
     case testEquality (typeRep @a) (typeRep @Int) of
         Just Refl -> True
         Nothing ->
             case testEquality (typeRep @a) (typeRep @b) of
                 Just Refl -> True
                 Nothing -> False
-isStreamableAgg (E.SomeExpr (E.Agg (E.MergeAgg op _ _ _ _) _)) =
+isStreamableAgg (E.SomeExpr (E.Aggregation (E.MergeAgg op _ _ _ _) _)) =
     case E.builtinOf op of
         Just E.ACountDistinct -> False
         Just (E.ATopK _) -> False
@@ -607,56 +607,58 @@ buildAggPlan aggs = foldl combine ([], [], id) (map processAgg aggs)
         (T.Text, E.SomeExpr) ->
         ([(T.Text, E.SomeExpr)], [(T.Text, E.SomeExpr)], D.DataFrame -> D.DataFrame)
     processAgg (name, ue) = case ue of
-        E.SomeExpr (E.Agg (E.FoldAgg n Nothing (f :: a -> b -> a)) (_ :: E.Expr b)) ->
-            case testEquality (typeRep @a) (typeRep @b) of
-                Just Refl ->
-                    ( [(name, ue)]
-                    , [(name, E.SomeExpr (E.Agg (E.FoldAgg n Nothing f) (E.Col @a name)))]
-                    , id
-                    )
-                Nothing ->
-                    case testEquality (typeRep @a) (typeRep @Int) of
-                        Just Refl ->
-                            ( [(name, ue)]
-                            ,
-                                [
-                                    ( name
-                                    , E.SomeExpr
-                                        ( E.Agg
-                                            (E.FoldAgg (E.Builtin E.ASum) Nothing ((+) :: Int -> Int -> Int))
-                                            (E.Col @Int name)
-                                        )
-                                    )
-                                ]
-                            , id
-                            )
-                        Nothing -> ([(name, ue)], [(name, ue)], id)
-        E.SomeExpr (E.Agg (E.FoldAgg n (Just _) (f :: a -> b -> a)) (_ :: E.Expr b)) ->
-            case testEquality (typeRep @a) (typeRep @Int) of
-                Just Refl ->
-                    ( [(name, ue)]
-                    ,
-                        [
-                            ( name
-                            , E.SomeExpr
-                                ( E.Agg
-                                    (E.FoldAgg (E.Builtin E.ASum) Nothing ((+) :: Int -> Int -> Int))
-                                    (E.Col @Int name)
-                                )
-                            )
-                        ]
-                    , id
-                    )
-                Nothing ->
-                    case testEquality (typeRep @a) (typeRep @b) of
-                        Just Refl ->
-                            ( [(name, ue)]
-                            , [(name, E.SomeExpr (E.Agg (E.FoldAgg n Nothing f) (E.Col @a name)))]
-                            , id
-                            )
-                        Nothing -> ([(name, ue)], [(name, ue)], id)
         E.SomeExpr
-            ( E.Agg
+            (E.Aggregation (E.FoldAgg n Nothing (f :: a -> b -> a)) (_ :: E.Expr b)) ->
+                case testEquality (typeRep @a) (typeRep @b) of
+                    Just Refl ->
+                        ( [(name, ue)]
+                        , [(name, E.SomeExpr (E.Aggregation (E.FoldAgg n Nothing f) (E.Col @a name)))]
+                        , id
+                        )
+                    Nothing ->
+                        case testEquality (typeRep @a) (typeRep @Int) of
+                            Just Refl ->
+                                ( [(name, ue)]
+                                ,
+                                    [
+                                        ( name
+                                        , E.SomeExpr
+                                            ( E.Aggregation
+                                                (E.FoldAgg (E.Builtin E.ASum) Nothing ((+) :: Int -> Int -> Int))
+                                                (E.Col @Int name)
+                                            )
+                                        )
+                                    ]
+                                , id
+                                )
+                            Nothing -> ([(name, ue)], [(name, ue)], id)
+        E.SomeExpr
+            (E.Aggregation (E.FoldAgg n (Just _) (f :: a -> b -> a)) (_ :: E.Expr b)) ->
+                case testEquality (typeRep @a) (typeRep @Int) of
+                    Just Refl ->
+                        ( [(name, ue)]
+                        ,
+                            [
+                                ( name
+                                , E.SomeExpr
+                                    ( E.Aggregation
+                                        (E.FoldAgg (E.Builtin E.ASum) Nothing ((+) :: Int -> Int -> Int))
+                                        (E.Col @Int name)
+                                    )
+                                )
+                            ]
+                        , id
+                        )
+                    Nothing ->
+                        case testEquality (typeRep @a) (typeRep @b) of
+                            Just Refl ->
+                                ( [(name, ue)]
+                                , [(name, E.SomeExpr (E.Aggregation (E.FoldAgg n Nothing f) (E.Col @a name)))]
+                                , id
+                                )
+                            Nothing -> ([(name, ue)], [(name, ue)], id)
+        E.SomeExpr
+            ( E.Aggregation
                     ( E.MergeAgg
                             n
                             seed
@@ -673,7 +675,7 @@ buildAggPlan aggs = foldl combine ([], [], id) (map processAgg aggs)
                         [
                             ( name
                             , E.SomeExpr
-                                ( E.Agg
+                                ( E.Aggregation
                                     (E.FoldAgg (E.Builtin E.ASum) Nothing ((+) :: Int -> Int -> Int))
                                     (E.Col @Int name)
                                 )
@@ -688,13 +690,13 @@ buildAggPlan aggs = foldl combine ([], [], id) (map processAgg aggs)
                 | otherwise ->
                     let partialExpr =
                             E.SomeExpr
-                                ( E.Agg
+                                ( E.Aggregation
                                     (E.FoldAgg (phase "partial_" n) (Just seed) step)
                                     inner
                                 )
                         mergeExpr =
                             E.SomeExpr
-                                ( E.Agg
+                                ( E.Aggregation
                                     (E.FoldAgg (phase "merge_" n) Nothing merge)
                                     (E.Col @acc name)
                                 )
@@ -726,16 +728,19 @@ decomposeMeanAgg name inner =
     sumName = "__mean_sum_" <> name
     cntName = "__mean_cnt_" <> name
     partialSum =
-        E.SomeExpr (E.Agg (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) inner)
+        E.SomeExpr (E.Aggregation (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) inner)
     partialCnt =
         E.SomeExpr
-            (E.Agg (E.MergeAgg (E.Builtin E.ACount) (0 :: Int) (\c _ -> c + 1) (+) id) inner)
+            ( E.Aggregation
+                (E.MergeAgg (E.Builtin E.ACount) (0 :: Int) (\c _ -> c + 1) (+) id)
+                inner
+            )
     mergeSum =
         E.SomeExpr
-            (E.Agg (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) (E.Col @Double sumName))
+            (E.Aggregation (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) (E.Col @Double sumName))
     mergeCnt =
         E.SomeExpr
-            (E.Agg (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) (E.Col @Int cntName))
+            (E.Aggregation (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) (E.Col @Int cntName))
     finalize df =
         case ( C.viewDoubleColumn (D.unsafeGetColumn sumName df)
              , C.viewIntColumn (D.unsafeGetColumn cntName df)
@@ -1624,7 +1629,7 @@ evalWindowParts totalN (WAgg (E.SomeExpr (aggExpr :: E.Expr a))) spec parts =
 
 -- | Safe default value for a windowed aggregate over an empty window frame.
 emptyFrameAggDefault :: forall a. (C.Columnable a) => E.Expr a -> a
-emptyFrameAggDefault (E.Agg strat _) =
+emptyFrameAggDefault (E.Aggregation strat _) =
     case E.builtinOf (E.aggStrategyId strat) of
         Just E.ACount
             | Just Refl <- testEquality (typeRep @a) (typeRep @Int) -> 0
@@ -1667,7 +1672,7 @@ tryFastPrefixAgg ::
     WindowSpec ->
     [(VU.Vector Int, D.DataFrame)] ->
     Maybe C.Column
-tryFastPrefixAgg totalN (E.Agg strat (inner :: E.Expr b)) spec parts =
+tryFastPrefixAgg totalN (E.Aggregation strat (inner :: E.Expr b)) spec parts =
     case E.builtinOf (E.aggStrategyId strat) of
         Just E.ACount
             | Just Refl <- testEquality (typeRep @a) (typeRep @Int) ->

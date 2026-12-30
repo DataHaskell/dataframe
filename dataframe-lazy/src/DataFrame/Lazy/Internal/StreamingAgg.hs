@@ -124,11 +124,11 @@ planStreamingAgg _ _ = Nothing
 
 classifyNamedAgg :: E.NamedExpr -> Maybe ([FiberSpec], Readout)
 classifyNamedAgg (out, E.SomeExpr (expr :: E.Expr a)) = case expr of
-    E.Agg (E.FoldAgg op _ _) (E.Col src :: E.Expr b) -> do
+    E.Aggregation (E.FoldAgg op _ _) (E.Col src :: E.Expr b) -> do
         tag <- E.builtinOf op
         fop <- foldFiberOp tag
         classifyFold out fop src (typeRep @a) (typeRep @b)
-    E.Agg (E.MergeAgg op _ _ _ _) (E.Col src :: E.Expr b) -> do
+    E.Aggregation (E.MergeAgg op _ _ _ _) (E.Col src :: E.Expr b) -> do
         tag <- E.builtinOf op
         classifyMerge out tag src (typeRep @a) (typeRep @b)
     _ -> Nothing
@@ -1033,21 +1033,21 @@ fiberPartialExpr (FiberInt slot op (IntCol c)) =
 fiberPartialExpr (FiberInt slot _ (UnitCol c)) =
     ( slot
     , E.SomeExpr
-        ( E.Agg
+        ( E.Aggregation
             (E.MergeAgg (E.Builtin E.ACount) (0 :: Int) (\n _ -> n + 1) (+) id)
             (E.Col @Double c)
         )
     )
 
 doubleFoldExpr :: FiberOp -> E.Expr Double -> E.SomeExpr
-doubleFoldExpr FMin e = E.SomeExpr (E.Agg (E.FoldAgg (E.Builtin E.AMinimum) Nothing min) e)
-doubleFoldExpr FMax e = E.SomeExpr (E.Agg (E.FoldAgg (E.Builtin E.AMaximum) Nothing max) e)
-doubleFoldExpr FSum e = E.SomeExpr (E.Agg (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) e)
+doubleFoldExpr FMin e = E.SomeExpr (E.Aggregation (E.FoldAgg (E.Builtin E.AMinimum) Nothing min) e)
+doubleFoldExpr FMax e = E.SomeExpr (E.Aggregation (E.FoldAgg (E.Builtin E.AMaximum) Nothing max) e)
+doubleFoldExpr FSum e = E.SomeExpr (E.Aggregation (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) e)
 
 intFoldExpr :: FiberOp -> E.Expr Int -> E.SomeExpr
-intFoldExpr FMin e = E.SomeExpr (E.Agg (E.FoldAgg (E.Builtin E.AMinimum) Nothing min) e)
-intFoldExpr FMax e = E.SomeExpr (E.Agg (E.FoldAgg (E.Builtin E.AMaximum) Nothing max) e)
-intFoldExpr FSum e = E.SomeExpr (E.Agg (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) e)
+intFoldExpr FMin e = E.SomeExpr (E.Aggregation (E.FoldAgg (E.Builtin E.AMinimum) Nothing min) e)
+intFoldExpr FMax e = E.SomeExpr (E.Aggregation (E.FoldAgg (E.Builtin E.AMaximum) Nothing max) e)
+intFoldExpr FSum e = E.SomeExpr (E.Aggregation (E.FoldAgg (E.Builtin E.ASum) Nothing (+)) e)
 
 -- | Fold the colimit of partial instances via each fiber's monoid homomorphism.
 foldPartialColimit ::

@@ -6,6 +6,7 @@
 {-# LANGUAGE InstanceSigs #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -16,6 +17,7 @@
 module DataFrame.Internal.Expression (
     module DataFrame.Internal.Expression,
     module DataFrame.Internal.Expression.OpId,
+    Expr (.., Col),
 ) where
 
 import Data.Int (Int32, Int64)
@@ -27,7 +29,8 @@ import Data.String
 import qualified Data.Text as T
 import Data.Type.Equality (TestEquality (testEquality), type (:~:) (Refl))
 import qualified Data.Vector.Generic as VG
-import DataFrame.Internal.Column.Base (Columnable)
+import DataFrame.Errors (DataFrameException)
+import DataFrame.Internal.Column.Base (Column, Columnable, TypedColumn)
 import qualified DataFrame.Internal.Display.Pretty as P
 import DataFrame.Internal.Expression.OpId
 import Type.Reflection (SomeTypeRep (..), TypeRep, Typeable, typeOf, typeRep)
@@ -140,20 +143,38 @@ aggStrategyId (MergeAgg i _ _ _ _) = i
 aggStrategyName :: AggStrategy a b -> T.Text
 aggStrategyName = opRefName aggName . aggStrategyId
 
+-- | How a named column is read from a DataFrame.
+data ColRead a where
+    ExactCol :: ColRead a
+    DecodeCol ::
+        OpRef ColOpId ->
+        (Column -> Either DataFrameException (TypedColumn a)) ->
+        ColRead a
+
+-- | Length-preserving (n -> n) partition transform; the dual of 'AggStrategy'.
+data ScanStrategy a b where
+    MealyScan ::
+        (Columnable acc) =>
+        OpRef ScanId ->
+        acc ->
+        (acc -> b -> (acc, a)) ->
+        ScanStrategy a b
+    VectorScan ::
+        (VG.Vector v b, VG.Vector w a, Typeable v, Typeable w) =>
+        OpRef ScanId ->
+        (v b -> w a) ->
+        ScanStrategy a b
+
+scanStrategyId :: ScanStrategy a b -> OpRef ScanId
+scanStrategyId (MealyScan i _ _) = i
+scanStrategyId (VectorScan i _) = i
+
+-- | Display name of a partition scan / window transform.
+scanStrategyName :: ScanStrategy a b -> T.Text
+scanStrategyName = opRefName scanName . scanStrategyId
+
 data Expr a where
-    Col :: (Columnable a) => T.Text -> Expr a
-    CastWith ::
-        (Columnable a, Columnable b, Read a) =>
-        T.Text ->
-        OpRef CastId ->
-        (Either String a -> b) ->
-        Expr b
-    CastExprWith ::
-        (Columnable a, Columnable b, Columnable src, Read a) =>
-        OpRef CastId ->
-        (Either String a -> b) ->
-        Expr src ->
-        Expr b
+    ColWith :: (Columnable a) => ColRead a -> T.Text -> Expr a
     Lit :: (Columnable a) => a -> Expr a
     Unary ::
         (UnaryOp op, Columnable a, Columnable b) => op b a -> Expr b -> Expr a
@@ -161,15 +182,20 @@ data Expr a where
         (BinaryOp op, Columnable c, Columnable b, Columnable a) =>
         op c b a -> Expr c -> Expr b -> Expr a
     If :: (Columnable a) => Expr Bool -> Expr a -> Expr a -> Expr a
-    Agg :: (Columnable a, Columnable b) => AggStrategy a b -> Expr b -> Expr a
+    Aggregation ::
+        (Columnable a, Columnable b) => AggStrategy a b -> Expr b -> Expr a
+    Scan :: (Columnable a, Columnable b) => ScanStrategy a b -> Expr b -> Expr a
     Over :: (Columnable a) => [T.Text] -> Expr a -> Expr a
-    RowNumber :: Expr Int
     -- Higher-order/n-ary nodes evaluated via row-wise closures.
     Var :: (Typeable a) => Int -> Expr a
     Lam :: (Typeable a, Typeable b) => Expr b -> Expr (a -> b)
     App :: (Typeable a, Typeable b) => Expr (a -> b) -> Expr a -> Expr b
     -- | Tagged Haskell function applied via 'App' for higher-order/n-ary ops.
     Prim :: (Typeable a) => OpRef PrimId -> a -> Expr a
+
+-- | Exact-type column reference.
+pattern Col :: () => (Columnable a) => T.Text -> Expr a
+pattern Col name = ColWith ExactCol name
 
 data SomeExpr where
     SomeExpr :: (Columnable a) => Expr a -> SomeExpr
@@ -356,23 +382,18 @@ instance (Floating a, Columnable a) => Floating (Expr a) where
 
 instance Show (Expr a) where
     show :: Expr a -> String
-    show (Col name) = "(col @" ++ show (typeRep @a) ++ " " ++ show name ++ ")"
-    show (CastWith name tag _) =
-        "(castWith " ++ show (opRefName castName tag) ++ " " ++ show name ++ ")"
-    show (CastExprWith tag _ inner) =
-        "(castExprWith "
-            ++ show (opRefName castExprName tag)
-            ++ " "
-            ++ show inner
-            ++ ")"
+    show (ColWith ExactCol name) = "(col @" ++ show (typeRep @a) ++ " " ++ show name ++ ")"
+    show (ColWith (DecodeCol ref _) name) =
+        "(colWith " ++ show (opRefName colOpName ref) ++ " " ++ show name ++ ")"
     show (Lit value) = "(lit (" ++ show value ++ "))"
     show (If cond l r) = "(ifThenElse " ++ show cond ++ " " ++ show l ++ " " ++ show r ++ ")"
     show (Unary op value) = "(" ++ T.unpack (unaryName op) ++ " " ++ show value ++ ")"
     show (Binary op a b) = "(" ++ T.unpack (binaryName op) ++ " " ++ show a ++ " " ++ show b ++ ")"
-    show (Agg strat expr) =
+    show (Aggregation strat expr) =
         "(" ++ T.unpack (aggStrategyName strat) ++ " " ++ show expr ++ ")"
+    show (Scan strat expr) =
+        "(" ++ T.unpack (scanStrategyName strat) ++ " " ++ show expr ++ ")"
     show (Over keys inner) = "(over " ++ show keys ++ " " ++ show inner ++ ")"
-    show RowNumber = "rowNumber"
     show (Var k) = "(var @" ++ show (typeRep @a) ++ " " ++ show k ++ ")"
     show (Lam body) = "(lam @(" ++ show (typeRep @a) ++ ") " ++ show body ++ ")"
     show (App f x) = "(app " ++ show f ++ " " ++ show x ++ ")"
@@ -386,16 +407,14 @@ instance Show (Expr a) where
 -- | The type of an expression, read off its outermost constructor.
 exprTypeRep :: forall a. Expr a -> TypeRep a
 exprTypeRep expr = case expr of
-    Col{} -> typeRep
-    CastWith{} -> typeRep
-    CastExprWith{} -> typeRep
+    ColWith{} -> typeRep
     Lit{} -> typeRep
     Unary{} -> typeRep
     Binary{} -> typeRep
     If{} -> typeRep
-    Agg{} -> typeRep
+    Aggregation{} -> typeRep
+    Scan{} -> typeRep
     Over{} -> typeRep
-    RowNumber -> typeRep
     Var{} -> typeRep
     Lam{} -> typeRep
     App{} -> typeRep
@@ -405,16 +424,14 @@ exprTypeRep expr = case expr of
 overChildren ::
     (forall x. Int -> Expr x -> Expr x) -> Int -> Expr a -> Expr a
 overChildren f d expr = case expr of
-    Col{} -> expr
-    CastWith{} -> expr
-    CastExprWith t g e -> CastExprWith t g (f d e)
+    ColWith{} -> expr
     Lit{} -> expr
     Unary op e -> Unary op (f d e)
     Binary op l r -> Binary op (f d l) (f d r)
     If c l r -> If (f d c) (f d l) (f d r)
-    Agg strat e -> Agg strat (f d e)
+    Aggregation strat e -> Aggregation strat (f d e)
+    Scan strat e -> Scan strat (f d e)
     Over keys e -> Over keys (f d e)
-    RowNumber -> expr
     Var{} -> expr
     Lam body -> Lam (f (d + 1) body)
     App g x -> App (f d g) (f d x)
@@ -423,16 +440,14 @@ overChildren f d expr = case expr of
 -- | Combine a summary of each child of a node.
 foldChildren :: (Monoid m) => (forall x. Expr x -> m) -> Expr a -> m
 foldChildren f expr = case expr of
-    Col{} -> mempty
-    CastWith{} -> mempty
-    CastExprWith _ _ e -> f e
+    ColWith{} -> mempty
     Lit{} -> mempty
     Unary _ e -> f e
     Binary _ l r -> f l <> f r
     If c l r -> f c <> f l <> f r
-    Agg _ e -> f e
+    Aggregation _ e -> f e
+    Scan _ e -> f e
     Over _ e -> f e
-    RowNumber -> mempty
     Var{} -> mempty
     Lam body -> f body
     App g x -> f g <> f x
@@ -473,16 +488,14 @@ trySubst s = go 0
                             ++ show (typeRep @a)
             | k > d -> Right (Var (k - 1))
             | otherwise -> Right e
-        Col{} -> Right e
-        CastWith{} -> Right e
-        CastExprWith t g inner -> CastExprWith t g <$> go d inner
+        ColWith{} -> Right e
         Lit{} -> Right e
         Unary op inner -> Unary op <$> go d inner
         Binary op l r -> Binary op <$> go d l <*> go d r
         If c l r -> If <$> go d c <*> go d l <*> go d r
-        Agg strat inner -> Agg strat <$> go d inner
+        Aggregation strat inner -> Aggregation strat <$> go d inner
+        Scan strat inner -> Scan strat <$> go d inner
         Over keys inner -> Over keys <$> go d inner
-        RowNumber -> Right e
         Lam body -> Lam <$> go (d + 1) body
         App g x -> App <$> go d g <*> go d x
         Prim{} -> Right e
@@ -549,9 +562,7 @@ scopeErrors env e = case e of
 
 normalize :: Expr a -> Expr a
 normalize expr = case expr of
-    Col name -> Col name
-    CastWith n t f -> CastWith n t f
-    CastExprWith t f e -> CastExprWith t f (normalize e)
+    ColWith{} -> expr
     Lit val -> Lit val
     If cond th el -> If (normalize cond) (normalize th) (normalize el)
     Unary op e -> Unary op (normalize e)
@@ -566,9 +577,9 @@ normalize expr = case expr of
                             then Binary op n2 n1
                             else Binary op n1 n2
         | otherwise -> Binary op (normalize e1) (normalize e2)
-    Agg strat e -> Agg strat (normalize e)
+    Aggregation strat e -> Aggregation strat (normalize e)
+    Scan strat e -> Scan strat (normalize e)
     Over keys inner -> Over keys (normalize inner)
-    RowNumber -> expr
     Var{} -> expr
     Lam body -> Lam (normalize body)
     -- Beta: an applied lambda is replaced by its body when well-typed.
@@ -584,17 +595,17 @@ compareExpr :: Expr a -> Expr a -> Ordering
 compareExpr e1 e2 = compare (exprKey e1) (exprKey e2)
   where
     exprKey :: Expr a -> String
-    exprKey (Col name) = "0:" ++ T.unpack name
-    exprKey (CastWith name tag _) = "0CW:" ++ T.unpack name ++ ":" ++ idKey tag
-    exprKey (CastExprWith tag _ _) = "0CE:" ++ idKey tag
+    exprKey (ColWith ExactCol name) = "0:" ++ T.unpack name
+    exprKey (ColWith (DecodeCol ref _) name) =
+        "0D:" ++ T.unpack name ++ ":" ++ idKey ref
     exprKey (Lit val) = "1:" ++ show val
     exprKey (If c t e) = "2:" ++ exprKey c ++ exprKey t ++ exprKey e
     exprKey (Unary op e) = "3:" ++ idKey (unaryId op) ++ exprKey e
     exprKey (Binary op e1' e2') =
         "4:" ++ idKey (binaryId op) ++ exprKey e1' ++ exprKey e2'
-    exprKey (Agg strat e) = "5:" ++ idKey (aggStrategyId strat) ++ exprKey e
+    exprKey (Aggregation strat e) = "5:" ++ idKey (aggStrategyId strat) ++ exprKey e
+    exprKey (Scan strat e) = "5S:" ++ idKey (scanStrategyId strat) ++ exprKey e
     exprKey (Over keys e) = "6:over:" ++ show keys ++ exprKey e
-    exprKey RowNumber = "6R:rowNumber"
     exprKey (Var k) = "8:" ++ show k
     exprKey (Lam body) = "9:" ++ exprKey body
     exprKey (App f x) = "A:" ++ exprKey f ++ exprKey x
@@ -610,18 +621,18 @@ structuralKey = go . normalize
   where
     go :: forall x. Expr x -> Maybe String
     go e = case e of
-        Col name -> Just ("c" ++ show name ++ "@" ++ show (typeRep @x))
-        CastWith name tag _ ->
-            idKey tag >>= \k -> Just ("w" ++ show name ++ k ++ "@" ++ show (typeRep @x))
-        CastExprWith tag _ inner -> idKey tag >>= \k -> wrap ("x" ++ k) [go inner]
+        ColWith ExactCol name -> Just ("c" ++ show name ++ "@" ++ show (typeRep @x))
+        ColWith (DecodeCol ref _) name ->
+            idKey ref >>= \k -> Just ("w" ++ show name ++ k ++ "@" ++ show (typeRep @x))
         Lit v -> Just ("l" ++ show v ++ "@" ++ show (typeRep @x))
         If c t f -> wrap "if" [go c, go t, go f]
         Unary op inner -> idKey (unaryId op) >>= \k -> wrap k [go inner]
         Binary op l r -> idKey (binaryId op) >>= \k -> wrap k [go l, go r]
-        Agg strat inner ->
+        Aggregation strat inner ->
             idKey (aggStrategyId strat) >>= \k -> wrap ("agg" ++ k) [go inner]
+        Scan strat inner ->
+            idKey (scanStrategyId strat) >>= \k -> wrap ("scan" ++ k) [go inner]
         Over keys inner -> wrap ("over" ++ show keys) [go inner]
-        RowNumber -> Just "rowNumber"
         Var k -> Just ("v" ++ show k ++ "@" ++ show (typeRep @x))
         -- The argument type is part of the key: bodies alone can coincide.
         Lam body -> wrap ("lam@" ++ show (typeRep @x)) [go body]
@@ -645,9 +656,9 @@ eqNormalized = go
         Just Refl -> go e1 e2
         Nothing -> False
     go :: forall x. Expr x -> Expr x -> Bool
-    go (Col n1) (Col n2) = n1 == n2
-    go (CastWith n1 t1 _) (CastWith n2 t2 _) = n1 == n2 && sameOp t1 t2
-    go (CastExprWith t1 _ e1) (CastExprWith t2 _ e2) = sameOp t1 t2 && e1 `sub` e2
+    go (ColWith ExactCol n1) (ColWith ExactCol n2) = n1 == n2
+    go (ColWith (DecodeCol r1 _) n1) (ColWith (DecodeCol r2 _) n2) =
+        n1 == n2 && sameOp r1 r2
     go (Lit v1) (Lit v2) = v1 == v2
     go (If c1 t1 e1) (If c2 t2 e2) = go c1 c2 && go t1 t2 && go e1 e2
     go (Unary op1 e1) (Unary op2 e2) =
@@ -656,12 +667,15 @@ eqNormalized = go
         sameOp (binaryId op1) (binaryId op2)
             && e1a `sub` e2a
             && e1b `sub` e2b
-    go (Agg s1 e1) (Agg s2 e2) =
+    go (Aggregation s1 e1) (Aggregation s2 e2) =
         sameStrategy s1 s2
             && sameOp (aggStrategyId s1) (aggStrategyId s2)
             && e1 `sub` e2
+    go (Scan s1 e1) (Scan s2 e2) =
+        sameScanStrategy s1 s2
+            && sameOp (scanStrategyId s1) (scanStrategyId s2)
+            && e1 `sub` e2
     go (Over k1 e1) (Over k2 e2) = k1 == k2 && go e1 e2
-    go RowNumber RowNumber = True
     go (Var k1) (Var k2) = k1 == k2
     go (Lam b1) (Lam b2) = go b1 b2
     go (App f1 x1) (App f2 x2) = f1 `sub` f2 && x1 `sub` x2
@@ -672,6 +686,10 @@ eqNormalized = go
     sameStrategy FoldAgg{} FoldAgg{} = True
     sameStrategy MergeAgg{} MergeAgg{} = True
     sameStrategy _ _ = False
+    sameScanStrategy :: ScanStrategy p q -> ScanStrategy p' q' -> Bool
+    sameScanStrategy MealyScan{} MealyScan{} = True
+    sameScanStrategy VectorScan{} VectorScan{} = True
+    sameScanStrategy _ _ = False
 
 replaceExpr ::
     forall a b. (Typeable a) => Expr a -> Expr a -> Expr b -> Expr b
@@ -706,32 +724,28 @@ substituteColumns subs = go 0
     go d e = overChildren go d e
 
 eSize :: Expr a -> Int
-eSize (Col _) = 1
-eSize (CastWith{}) = 1
-eSize (CastExprWith _ _ e) = 1 + eSize e
+eSize (ColWith _ _) = 1
 eSize (Lit _) = 1
 eSize (If c l r) = 1 + eSize c + eSize l + eSize r
 eSize (Unary _ e) = 1 + eSize e
 eSize (Binary _ l r) = 1 + eSize l + eSize r
-eSize (Agg _strategy expr) = eSize expr + 1
+eSize (Aggregation _strategy expr) = eSize expr + 1
+eSize (Scan _strategy expr) = eSize expr + 1
 eSize (Over _ inner) = 1 + eSize inner
-eSize RowNumber = 1
 eSize (Var _) = 1
 eSize (Lam body) = 1 + eSize body
 eSize (App f x) = eSize f + eSize x
 eSize (Prim _ _) = 1
 
 getColumns :: Expr a -> [T.Text]
-getColumns (Col cName) = [cName]
-getColumns (CastWith name _ _) = [name]
-getColumns (CastExprWith _ _ e) = getColumns e
+getColumns (ColWith _ cName) = [cName]
 getColumns _expr@(Lit _) = []
 getColumns (If cond l r) = getColumns cond <> getColumns l <> getColumns r
 getColumns (Unary _op value) = getColumns value
 getColumns (Binary _op l r) = getColumns l <> getColumns r
-getColumns (Agg _strategy expr) = getColumns expr
+getColumns (Aggregation _strategy expr) = getColumns expr
+getColumns (Scan _strategy expr) = getColumns expr
 getColumns (Over keys inner) = keys <> getColumns inner
-getColumns RowNumber = []
 getColumns (Var _) = []
 getColumns (Lam body) = getColumns body
 getColumns (App f x) = getColumns f <> getColumns x
@@ -747,10 +761,7 @@ prettyPrintWidth width = P.render width . toDoc 0 0
   where
     toDoc :: Int -> Int -> Expr x -> P.Doc
     toDoc d prec expr = case expr of
-        Col name -> P.text (T.unpack name)
-        CastWith name _ _ -> P.text (T.unpack name)
-        CastExprWith tag _ inner ->
-            P.text (T.unpack (opRefName castExprName tag)) <> P.parens (toDoc d 0 inner)
+        ColWith _ name -> P.text (T.unpack name)
         Lit value -> P.text (show value)
         If{} -> renderIf d prec expr
         Unary op arg ->
@@ -761,11 +772,12 @@ prettyPrintWidth width = P.render width . toDoc 0 0
             Nothing ->
                 P.text (T.unpack (binaryName op))
                     <> P.parens (toDoc d 0 l <> P.text ", " <> toDoc d 0 r)
-        Agg strat arg ->
+        Aggregation strat arg ->
             P.text (T.unpack (aggStrategyName strat)) <> P.parens (toDoc d 0 arg)
+        Scan strat arg ->
+            P.text (T.unpack (scanStrategyName strat)) <> P.parens (toDoc d 0 arg)
         Over keys inner ->
             toDoc d 0 inner <> P.text (".over(" ++ show (map T.unpack keys) ++ ")")
-        RowNumber -> P.text "rowNumber"
         -- A variable is named after its binder, counted from the outside.
         Var k
             | k >= 0 && k < d -> P.text ("x" ++ show (d - 1 - k))

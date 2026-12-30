@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-csv
-version:            2.4.0.0
+version:            2.4.0.1
 synopsis:           SIMD-accelerated CSV reader and writer for the dataframe ecosystem.
 description:
     @DataFrame.IO.CSV@ — SIMD-accelerated, chunk-parallel CSV/TSV reader

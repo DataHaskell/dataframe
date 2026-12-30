@@ -4,21 +4,22 @@
 -- | What an operator computes; kernels key on these tags, not display names.
 module DataFrame.Internal.Expression.OpId (
     OpRef (..),
+    ColOpId (..),
     UnOpId (..),
     BinOpId (..),
     AggId (..),
-    CastId (..),
+    ScanId (..),
     PrimId (..),
     Occurrence (..),
     MatchBoundary (..),
     sameOp,
     builtinOf,
     opRefName,
+    colOpName,
     unOpName,
     binOpName,
     aggName,
-    castName,
-    castExprName,
+    scanName,
     primName,
 ) where
 
@@ -134,6 +135,10 @@ data UnOpId
     | -- | Regex pattern and capture group index (0 = full match, 1+ = group).
       URegexCapture !T.Text !Int
     | UUrlDecode
+    | -- | Lenient cast to @Maybe target@; parameter is target type tag.
+      UCast !T.Text
+    | -- | Lenient cast to @Either Text target@; parameter is target type tag.
+      UCastEither !T.Text
     deriving (Eq, Ord, Show)
 
 -- | Which regex match a position refers to; 'Nth' counts from zero.
@@ -301,6 +306,8 @@ unOpName op = case op of
     URegexCapture pat grp ->
         "regexCapture " <> T.pack (show pat) <> " " <> T.pack (show grp)
     UUrlDecode -> "urlDecode"
+    UCast ty -> "castExpr@" <> ty
+    UCastEither ty -> "castExprEither@" <> ty
 
 -- | Display and wire name of a binary builtin.
 binOpName :: BinOpId -> T.Text
@@ -363,29 +370,44 @@ aggName op = case op of
     ABottomK k -> "bottomK_" <> T.pack (show k)
     AArrayAggDistinct -> "arrayAggDistinct"
 
--- | Library casts; a default value is shown so different defaults differ.
-data CastId
-    = CCast
-    | CCastWithDefault !T.Text
-    | CCastEither
-    | CUnsafeCast
+-- | Library column decoders (reading a named column with coercion).
+data ColOpId
+    = CDecodeCast !T.Text
+    | CDecodeCastEither !T.Text
     deriving (Eq, Ord, Show)
 
--- | Display name of a cast reading a column by name.
-castName :: CastId -> T.Text
-castName c = case c of
-    CCast -> "cast"
-    CCastWithDefault d -> "castWithDefault:" <> d
-    CCastEither -> "castEither"
-    CUnsafeCast -> "unsafeCast"
+-- | Display and wire name of a column decoder.
+colOpName :: ColOpId -> T.Text
+colOpName (CDecodeCast ty) = "cast@" <> ty
+colOpName (CDecodeCastEither ty) = "castEither@" <> ty
 
--- | Display name of a cast applied to an expression.
-castExprName :: CastId -> T.Text
-castExprName c = case c of
-    CCast -> "castExpr"
-    CCastWithDefault d -> "castExprWithDefault:" <> d
-    CCastEither -> "castExprEither"
-    CUnsafeCast -> "unsafeCastExpr"
+-- | Library length-preserving (n -> n) partition scans / window transforms.
+data ScanId
+    = SRowNumber
+    | SCumSum
+    | SCumProd
+    | SCumMin
+    | SCumMax
+    | SLag !Int !(Maybe T.Text)
+    | SLead !Int !(Maybe T.Text)
+    | SFillForward
+    | SFillBackward
+    deriving (Eq, Ord, Show)
+
+-- | Display and wire name of a partition scan / window transform.
+scanName :: ScanId -> T.Text
+scanName op = case op of
+    SRowNumber -> "rowNumber"
+    SCumSum -> "cumSum"
+    SCumProd -> "cumProd"
+    SCumMin -> "cumMin"
+    SCumMax -> "cumMax"
+    SLag k Nothing -> "lag " <> T.pack (show k)
+    SLag k (Just d) -> "lag " <> T.pack (show k) <> " " <> d
+    SLead k Nothing -> "lead " <> T.pack (show k)
+    SLead k (Just d) -> "lead " <> T.pack (show k) <> " " <> d
+    SFillForward -> "fillForward"
+    SFillBackward -> "fillBackward"
 
 -- | Library functions an operator node cannot hold: higher-order or ternary.
 data PrimId

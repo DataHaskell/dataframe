@@ -291,7 +291,7 @@ executeMaterialized !nRows' atoms gdf =
                 ]
      in (gatheredKeyCols, MS.unions [tier0Map, plannedMap, fallbackMap])
   where
-    bareColName (SomeExpr (Agg _ (Col cname))) = Just cname
+    bareColName (SomeExpr (Aggregation _ (Col cname))) = Just cname
     bareColName _ = Nothing
 
 interpretAtom :: DataFrame -> GroupLayout -> SomeExpr -> Column

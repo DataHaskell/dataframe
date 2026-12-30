@@ -60,7 +60,7 @@ optExpr e
     | otherwise = optimizeExpr e
 
 optAggExpr :: E.SomeExpr -> E.SomeExpr
-optAggExpr (E.SomeExpr (E.Agg strat inner)) = E.SomeExpr (E.Agg strat (optExpr inner))
+optAggExpr (E.SomeExpr (E.Aggregation strat inner)) = E.SomeExpr (E.Aggregation strat (optExpr inner))
 optAggExpr (E.SomeExpr e) = E.SomeExpr (optExpr e)
 
 -- | Merge @Filter p1 (Filter p2 child)@ into @Filter (p1 && p2) child@.

@@ -66,6 +66,7 @@ library
                         DataFrame.Internal.Column.Base
                         DataFrame.Internal.Column.Bits
                         DataFrame.Internal.Column.Builder
+                        DataFrame.Internal.Column.Coerce
                         DataFrame.Internal.Column.Conversion
                         DataFrame.Internal.Column.Encode
                         DataFrame.Internal.Column.Logical

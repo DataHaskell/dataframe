@@ -58,17 +58,21 @@ import DataFrame.Internal.Expression (
     AggStrategy (..),
     BinOpId (..),
     BinaryOp (binaryId),
+    ColRead (..),
     Expr (..),
     MatchBoundary (..),
     Occurrence (..),
     OpRef (..),
     PrimId (..),
+    ScanId (..),
     SomeExpr (..),
     UnOpId (..),
     UnaryOp (unaryId),
     aggName,
     aggStrategyId,
     binOpName,
+    builtinOf,
+    scanStrategyId,
     unOpName,
  )
 import DataFrame.Internal.Expression.Reflect (
@@ -254,7 +258,7 @@ noWireFormat ctor =
 -- | Encode an 'Expr' to JSON, failing on unsupported constructors or operators.
 encodeExpr :: forall a. (Columnable a) => Expr a -> Either String JSON.Value
 encodeExpr expr = case expr of
-    Col name -> do
+    ColWith ExactCol name -> do
         outTag <- requireTypeTag @a
         Right $
             object
@@ -262,6 +266,7 @@ encodeExpr expr = case expr of
                 , "out_type" .= outTag
                 , "name" .= name
                 ]
+    ColWith (DecodeCol _ _) _ -> Left (noWireFormat "DecodeCol")
     Lit v -> do
         outTag <- requireTypeTag @a
         litVal <- encodeLit @a v
@@ -322,12 +327,10 @@ encodeExpr expr = case expr of
                 , "then" .= tEnc
                 , "else" .= eEnc
                 ]
-    CastWith{} -> Left (noWireFormat "CastWith")
-    CastExprWith{} -> Left (noWireFormat "CastExprWith")
     Lam{} -> Left (noWireFormat "Lam")
     Prim{} -> Left (noWireFormat "Prim")
     App{} -> encodeApplied expr
-    Agg (strat :: AggStrategy a b) (inner :: Expr b) -> do
+    Aggregation (strat :: AggStrategy a b) (inner :: Expr b) -> do
         outTag <- requireTypeTag @a
         argTag <- requireTypeTag @b
         innerEnc <- encodeExpr inner
@@ -340,6 +343,14 @@ encodeExpr expr = case expr of
                 , "arg_type" .= argTag
                 , "arg" .= innerEnc
                 ]
+    Scan strat _ -> case builtinOf (scanStrategyId strat) of
+        Just SRowNumber ->
+            Right $
+                object
+                    [ "node" .= ("row_number" :: T.Text)
+                    , "out_type" .= ("int" :: T.Text)
+                    ]
+        _ -> Left (noWireFormat "Scan")
     Over names inner -> do
         outTag <- requireTypeTag @a
         innerEnc <- encodeExpr inner
@@ -349,12 +360,6 @@ encodeExpr expr = case expr of
                 , "out_type" .= outTag
                 , "partition_by" .= names
                 , "arg" .= innerEnc
-                ]
-    RowNumber ->
-        Right $
-            object
-                [ "node" .= ("row_number" :: T.Text)
-                , "out_type" .= ("int" :: T.Text)
                 ]
 
 requireTypeTag :: forall x. (Typeable x) => Either String T.Text

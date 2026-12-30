@@ -159,12 +159,10 @@ compile ::
     Either DataFrameException (Code env t, [SomeExpr])
 compile mode env leaves expr = case expr of
     Lit v -> Right (Code RowIndependent 0 (\_ _ _ -> v), leaves)
-    Col{} -> leaf
-    CastWith{} -> leaf
-    CastExprWith{} -> columnOnly
-    Agg{} -> columnOnly
+    ColWith{} -> leaf
+    Aggregation{} -> columnOnly
+    Scan{} -> columnOnly
     Over{} -> columnOnly
-    RowNumber -> columnOnly
     Unary op x
         | canHoist -> leaf
         | otherwise -> do
@@ -287,12 +285,10 @@ compileSafe ::
     Either DataFrameException (SafeFn env s, [SomeExpr])
 compileSafe mode env leaves expr shape = case expr of
     Lit v -> baseOnly (\_ _ _ -> Just v) leaves
-    Col{} -> leafSafe
-    CastWith{} -> leafSafe
-    CastExprWith{} -> columnOnlySafe
-    Agg{} -> columnOnlySafe
+    ColWith{} -> leafSafe
+    Aggregation{} -> columnOnlySafe
+    Scan{} -> columnOnlySafe
     Over{} -> columnOnlySafe
-    RowNumber -> columnOnlySafe
     Unary op (x :: Expr b)
         | canHoist -> leafSafe
         | otherwise -> case asBase shape of

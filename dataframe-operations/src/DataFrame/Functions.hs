@@ -30,6 +30,7 @@ import DataFrame.Internal.Algorithms.CryptoHash (
     urlDecodeText,
  )
 import DataFrame.Internal.Column
+import DataFrame.Internal.Column.Coerce (coerceElemWith, promoteColumnWith)
 import DataFrame.Internal.Expression
 import DataFrame.Internal.Statistics
 import qualified DataFrame.JSON as JSON
@@ -131,42 +132,50 @@ nullLift2 f =
 
 -- | Lenient coercion of a column to @Maybe a@; failures become 'Nothing'.
 cast :: forall a. (Columnable a, Read a) => T.Text -> Expr (Maybe a)
-cast colName = CastWith colName (Builtin CCast) (either (const Nothing) Just)
+cast =
+    ColWith
+        ( DecodeCol
+            (Builtin (CDecodeCast (T.pack (show (typeRep @a)))))
+            (fmap TColumn . promoteColumnWith @a @(Maybe a) (either (const Nothing) Just))
+        )
 
 -- | Lenient coercion that substitutes a default for unconvertible values.
 castWithDefault :: forall a. (Columnable a, Read a) => a -> T.Text -> Expr a
-castWithDefault def colName =
-    CastWith
-        colName
-        (Builtin (CCastWithDefault (T.pack (show def))))
-        (fromRight def)
+castWithDefault def colName = fromMaybe def (cast @a colName)
 
 -- | Lenient coercion to @Either T.Text a@, keeping unparsed values as 'Left'.
 castEither ::
     forall a. (Columnable a, Read a) => T.Text -> Expr (Either T.Text a)
-castEither colName = CastWith colName (Builtin CCastEither) (either (Left . T.pack) Right)
+castEither =
+    ColWith
+        ( DecodeCol
+            (Builtin (CDecodeCastEither (T.pack (show (typeRep @a)))))
+            ( fmap TColumn
+                . promoteColumnWith @a @(Either T.Text a) (either (Left . T.pack) Right)
+            )
+        )
 
 -- | Lenient coercion that crashes at evaluation if a @Nothing@ is found.
 unsafeCast :: forall a. (Columnable a, Read a) => T.Text -> Expr a
-unsafeCast colName =
-    CastWith
-        colName
-        (Builtin CUnsafeCast)
-        (fromRight (error "unsafeCast: unexpected Nothing in column"))
+unsafeCast colName = fromJust (cast @a colName)
 
 castExpr ::
     forall b src.
     (Columnable b, Columnable src, Read b) =>
     Expr src ->
     Expr (Maybe b)
-castExpr = CastExprWith @b @(Maybe b) @src (Builtin CCast) (either (const Nothing) Just)
+castExpr =
+    Unary
+        ( MkUnaryOp
+            { unaryFn = coerceElemWith @b @(Maybe b) @src (either (const Nothing) Just)
+            , unaryId = Builtin (UCast (T.pack (show (typeRep @b))))
+            , unarySymbol = Nothing
+            }
+        )
 
 castExprWithDefault ::
     forall b src. (Columnable b, Columnable src, Read b) => b -> Expr src -> Expr b
-castExprWithDefault def =
-    CastExprWith @b @b @src
-        (Builtin (CCastWithDefault (T.pack (show def))))
-        (fromRight def)
+castExprWithDefault def = fromMaybe def . castExpr @b
 
 castExprEither ::
     forall b src.
@@ -174,16 +183,18 @@ castExprEither ::
     Expr src ->
     Expr (Either T.Text b)
 castExprEither =
-    CastExprWith @b @(Either T.Text b) @src
-        (Builtin CCastEither)
-        (either (Left . T.pack) Right)
+    Unary
+        ( MkUnaryOp
+            { unaryFn =
+                coerceElemWith @b @(Either T.Text b) @src (either (Left . T.pack) Right)
+            , unaryId = Builtin (UCastEither (T.pack (show (typeRep @b))))
+            , unarySymbol = Nothing
+            }
+        )
 
 unsafeCastExpr ::
     forall b src. (Columnable b, Columnable src, Read b) => Expr src -> Expr b
-unsafeCastExpr =
-    CastExprWith @b @b @src
-        (Builtin CUnsafeCast)
-        (fromRight (error "unsafeCastExpr: unexpected Nothing in column"))
+unsafeCastExpr = fromJust . castExpr @b
 
 toDouble :: (Columnable a, Real a) => Expr a -> Expr Double
 toDouble =
@@ -231,7 +242,7 @@ not =
         (MkUnaryOp{unaryFn = Prelude.not, unaryId = Builtin UNot, unarySymbol = Just "~"})
 
 count :: (Columnable a) => Expr a -> Expr Int
-count = Agg (MergeAgg (Builtin ACount) (0 :: Int) (\c _ -> c + 1) (+) id)
+count = Aggregation (MergeAgg (Builtin ACount) (0 :: Int) (\c _ -> c + 1) (+) id)
 {-# SPECIALIZE count :: Expr Double -> Expr Int #-}
 {-# SPECIALIZE count :: Expr Float -> Expr Int #-}
 {-# SPECIALIZE count :: Expr Int -> Expr Int #-}
@@ -244,7 +255,7 @@ count = Agg (MergeAgg (Builtin ACount) (0 :: Int) (\c _ -> c + 1) (+) id)
 -- | Number of distinct values, the equivalent of SQL's @COUNT(DISTINCT x)@.
 countDistinct :: forall a. (Columnable a, Ord a) => Expr a -> Expr Int
 countDistinct =
-    Agg
+    Aggregation
         ( MergeAgg
             (Builtin ACountDistinct)
             (S.empty :: S.Set a)
@@ -266,7 +277,7 @@ countAll = count (Lit (0 :: Int))
 {-# INLINE countAll #-}
 
 collect :: (Columnable a) => Expr a -> Expr [a]
-collect = Agg (FoldAgg (Builtin ACollect) (Just []) (flip (:)))
+collect = Aggregation (FoldAgg (Builtin ACollect) (Just []) (flip (:)))
 {-# SPECIALIZE collect :: Expr Double -> Expr [Double] #-}
 {-# SPECIALIZE collect :: Expr Float -> Expr [Float] #-}
 {-# SPECIALIZE collect :: Expr Int -> Expr [Int] #-}
@@ -275,7 +286,7 @@ collect = Agg (FoldAgg (Builtin ACollect) (Just []) (flip (:)))
 -- | Collect distinct values per group in sorted order (SQL ARRAY_AGG DISTINCT).
 arrayAggDistinct :: forall a. (Columnable a, Ord a) => Expr a -> Expr [a]
 arrayAggDistinct =
-    Agg
+    Aggregation
         ( MergeAgg
             (Builtin AArrayAggDistinct)
             (S.empty :: S.Set a)
@@ -287,7 +298,7 @@ arrayAggDistinct =
 
 mode :: (Ord a, Columnable a, Eq a) => Expr a -> Expr a
 mode =
-    Agg
+    Aggregation
         ( CollectAgg
             (Builtin AMode)
             ( fst
@@ -306,7 +317,7 @@ mode =
 {-# INLINEABLE mode #-}
 
 minimum :: (Columnable a, Ord a) => Expr a -> Expr a
-minimum = Agg (FoldAgg (Builtin AMinimum) Nothing Prelude.min)
+minimum = Aggregation (FoldAgg (Builtin AMinimum) Nothing Prelude.min)
 {-# SPECIALIZE DataFrame.Functions.minimum :: Expr Double -> Expr Double #-}
 {-# SPECIALIZE DataFrame.Functions.minimum :: Expr Float -> Expr Float #-}
 {-# SPECIALIZE DataFrame.Functions.minimum :: Expr Int -> Expr Int #-}
@@ -317,7 +328,7 @@ minimum = Agg (FoldAgg (Builtin AMinimum) Nothing Prelude.min)
 {-# INLINEABLE DataFrame.Functions.minimum #-}
 
 maximum :: (Columnable a, Ord a) => Expr a -> Expr a
-maximum = Agg (FoldAgg (Builtin AMaximum) Nothing Prelude.max)
+maximum = Aggregation (FoldAgg (Builtin AMaximum) Nothing Prelude.max)
 {-# SPECIALIZE DataFrame.Functions.maximum :: Expr Double -> Expr Double #-}
 {-# SPECIALIZE DataFrame.Functions.maximum :: Expr Float -> Expr Float #-}
 {-# SPECIALIZE DataFrame.Functions.maximum :: Expr Int -> Expr Int #-}
@@ -328,7 +339,7 @@ maximum = Agg (FoldAgg (Builtin AMaximum) Nothing Prelude.max)
 {-# INLINEABLE DataFrame.Functions.maximum #-}
 
 sum :: forall a. (Columnable a, Num a) => Expr a -> Expr a
-sum = Agg (FoldAgg (Builtin ASum) Nothing (+))
+sum = Aggregation (FoldAgg (Builtin ASum) Nothing (+))
 {-# SPECIALIZE DataFrame.Functions.sum :: Expr Double -> Expr Double #-}
 {-# SPECIALIZE DataFrame.Functions.sum :: Expr Float -> Expr Float #-}
 {-# SPECIALIZE DataFrame.Functions.sum :: Expr Int -> Expr Int #-}
@@ -340,7 +351,9 @@ sum = Agg (FoldAgg (Builtin ASum) Nothing (+))
 
 -- | Sum of the non-null values; nulls are skipped, so all-null gives 0.
 sumMaybe :: forall a. (Columnable a, Num a) => Expr (Maybe a) -> Expr a
-sumMaybe = Agg (CollectAgg (Builtin ASumMaybe) (P.sum . Maybe.catMaybes . V.toList))
+sumMaybe =
+    Aggregation
+        (CollectAgg (Builtin ASumMaybe) (P.sum . Maybe.catMaybes . V.toList))
 {-# SPECIALIZE sumMaybe :: Expr (Maybe Double) -> Expr Double #-}
 {-# SPECIALIZE sumMaybe :: Expr (Maybe Float) -> Expr Float #-}
 {-# SPECIALIZE sumMaybe :: Expr (Maybe Int) -> Expr Int #-}
@@ -352,7 +365,7 @@ sumMaybe = Agg (CollectAgg (Builtin ASumMaybe) (P.sum . Maybe.catMaybes . V.toLi
 
 mean :: (Columnable a, Real a) => Expr a -> Expr Double
 mean =
-    Agg
+    Aggregation
         ( MergeAgg
             (Builtin AMean)
             ((0.0, 0) :: (Double, Int))
@@ -383,7 +396,7 @@ bottomK = kExtremes False
 kExtremes ::
     forall a. (Columnable a, Ord a) => Bool -> Int -> Expr a -> Expr [a]
 kExtremes largest k =
-    Agg
+    Aggregation
         ( MergeAgg
             (Builtin (if largest then ATopK k else ABottomK k))
             []
@@ -411,7 +424,7 @@ kExtremes largest k =
 meanMaybe ::
     forall a. (Columnable a, Real a) => Expr (Maybe a) -> Expr (Maybe Double)
 meanMaybe =
-    Agg
+    Aggregation
         ( MergeAgg
             (Builtin AMeanMaybe)
             ((0.0, 0) :: (Double, Int))
@@ -429,7 +442,7 @@ meanMaybe =
 {-# INLINEABLE meanMaybe #-}
 
 variance :: (Columnable a, Real a, VU.Unbox a) => Expr a -> Expr Double
-variance = Agg (CollectAgg (Builtin AVariance) variance')
+variance = Aggregation (CollectAgg (Builtin AVariance) variance')
 {-# SPECIALIZE variance :: Expr Double -> Expr Double #-}
 {-# SPECIALIZE variance :: Expr Float -> Expr Double #-}
 {-# SPECIALIZE variance :: Expr Int -> Expr Double #-}
@@ -440,7 +453,7 @@ variance = Agg (CollectAgg (Builtin AVariance) variance')
 {-# INLINEABLE variance #-}
 
 median :: (Columnable a, Real a, VU.Unbox a) => Expr a -> Expr Double
-median = Agg (CollectAgg (Builtin AMedian) median')
+median = Aggregation (CollectAgg (Builtin AMedian) median')
 {-# SPECIALIZE median :: Expr Double -> Expr Double #-}
 {-# SPECIALIZE median :: Expr Float -> Expr Double #-}
 {-# SPECIALIZE median :: Expr Int -> Expr Double #-}
@@ -452,7 +465,7 @@ median = Agg (CollectAgg (Builtin AMedian) median')
 
 -- | Median of the non-null values; nulls are skipped, all-null gives 'Nothing'.
 medianMaybe :: (Columnable a, Real a) => Expr (Maybe a) -> Expr (Maybe Double)
-medianMaybe = Agg (CollectAgg (Builtin AMedianMaybe) medianMaybe')
+medianMaybe = Aggregation (CollectAgg (Builtin AMedianMaybe) medianMaybe')
 {-# SPECIALIZE medianMaybe :: Expr (Maybe Double) -> Expr (Maybe Double) #-}
 {-# SPECIALIZE medianMaybe :: Expr (Maybe Float) -> Expr (Maybe Double) #-}
 {-# SPECIALIZE medianMaybe :: Expr (Maybe Int) -> Expr (Maybe Double) #-}
@@ -464,14 +477,14 @@ medianMaybe = Agg (CollectAgg (Builtin AMedianMaybe) medianMaybe')
 
 percentile :: Int -> Expr Double -> Expr Double
 percentile n =
-    Agg
+    Aggregation
         ( CollectAgg
             (Builtin (APercentile n))
             (percentile' n)
         )
 
 stddev :: (Columnable a, Real a, VU.Unbox a) => Expr a -> Expr Double
-stddev = Agg (CollectAgg (Builtin AStddev) (sqrt . variance'))
+stddev = Aggregation (CollectAgg (Builtin AStddev) (sqrt . variance'))
 {-# SPECIALIZE stddev :: Expr Double -> Expr Double #-}
 {-# SPECIALIZE stddev :: Expr Float -> Expr Double #-}
 {-# SPECIALIZE stddev :: Expr Int -> Expr Double #-}
@@ -484,7 +497,7 @@ stddev = Agg (CollectAgg (Builtin AStddev) (sqrt . variance'))
 -- | Standard deviation of the non-null values; all-null gives 'Nothing'.
 stddevMaybe ::
     forall a. (Columnable a, Real a) => Expr (Maybe a) -> Expr (Maybe Double)
-stddevMaybe = Agg (CollectAgg (Builtin AStddevMaybe) stddevMaybe')
+stddevMaybe = Aggregation (CollectAgg (Builtin AStddevMaybe) stddevMaybe')
 {-# SPECIALIZE stddevMaybe :: Expr (Maybe Double) -> Expr (Maybe Double) #-}
 {-# SPECIALIZE stddevMaybe :: Expr (Maybe Float) -> Expr (Maybe Double) #-}
 {-# SPECIALIZE stddevMaybe :: Expr (Maybe Int) -> Expr (Maybe Double) #-}
@@ -540,7 +553,7 @@ reduce ::
     a ->
     (a -> b -> a) ->
     Expr a
-reduce expr start f = Agg (FoldAgg (Anonymous "foldUdf") (Just start) f) expr
+reduce expr start f = Aggregation (FoldAgg (Anonymous "foldUdf") (Just start) f) expr
 {-# INLINEABLE reduce #-}
 
 toMaybe :: (Columnable a) => Expr a -> Expr (Maybe a)
@@ -1255,6 +1268,21 @@ bind f = Unary (MkUnaryOp (>>= f) (Anonymous "bind") Nothing)
 over :: (Columnable a) => [T.Text] -> Expr a -> Expr a
 over = Over
 
+-- | Single-pass stateful scan over a column (or partition inside 'over').
+scan ::
+    (Columnable a, Columnable b, Columnable acc) =>
+    acc -> (acc -> b -> (acc, a)) -> Expr b -> Expr a
+scan seed step = Scan (MealyScan (Anonymous "scanUdf") seed step)
+
+-- | Cumulative sum across rows (or within each partition inside 'over').
+cumSum :: (Num a, Columnable a) => Expr a -> Expr a
+cumSum =
+    Scan
+        (MealyScan (Builtin SCumSum) 0 (\ !acc x -> let !s = acc + x in (s, s)))
+
 -- | 0-based row position within a frame or @over keys rowNumber@ partition.
 rowNumber :: Expr Int
-rowNumber = RowNumber
+rowNumber =
+    Scan
+        (MealyScan (Builtin SRowNumber) (0 :: Int) (\ !i _ -> (i + 1, i)))
+        (Lit (0 :: Int))

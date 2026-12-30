@@ -221,14 +221,14 @@ decomposeAggExprs df namedExprs =
     goList [] st = ([], st)
     goList ((outName, SomeExpr (expr :: Expr a)) : rest) st =
         let (res, st') = case expr of
-                -- Bare atomic Agg: reuse outName directly (zero
-                Agg{} ->
+                -- Bare atomic Aggregation: reuse outName directly (zero
+                Aggregation{} ->
                     let (aname, st1) = internAtom (Just outName) (SomeExpr expr) st
                      in (Left aname, st1)
                 -- Bare Col or Lit: no atoms needed, leave as residual
-                Col{} -> (Right (SomeExpr expr), st)
+                ColWith{} -> (Right (SomeExpr expr), st)
                 Lit{} -> (Right (SomeExpr expr), st)
-                -- General composite expression: hoist all nested Agg nodes
+                -- Composite expression: hoist all nested Aggregation nodes
                 _ ->
                     let (expr', st1) = hoistExpr expr st
                      in (Right (SomeExpr expr'), st1)
@@ -241,7 +241,7 @@ decomposeAggExprs df namedExprs =
         (Int, [AggAtom], MS.Map (String, SomeTypeRep) T.Text) ->
         (Expr a, (Int, [AggAtom], MS.Map (String, SomeTypeRep) T.Text))
     hoistExpr e st = case e of
-        Agg{} ->
+        Aggregation{} ->
             let (aname, st') = internAtom Nothing (SomeExpr e) st
              in (Col @a aname, st')
         Unary op inner ->
@@ -256,9 +256,6 @@ decomposeAggExprs df namedExprs =
                 (t', st2) = hoistExpr t st1
                 (f', st3) = hoistExpr f st2
              in (If c' t' f', st3)
-        CastExprWith tag onRes inner ->
-            let (inner', st') = hoistExpr inner st
-             in (CastExprWith tag onRes inner', st')
         App fn arg ->
             let (fn', st1) = hoistExpr fn st
                 (arg', st2) = hoistExpr arg st1
@@ -321,12 +318,12 @@ isSingletonIdentitySpec = \case
     SpecTextExtrema{} -> True
     _ -> False
 
--- | Classify a single atomic 'Agg' expression into a physical 'AggSpec'.
+-- | Classify an atomic 'Aggregation' expression into a physical 'AggSpec'.
 planAggSpec :: DataFrame -> SomeExpr -> Maybe AggSpec
 planAggSpec df (SomeExpr (expr :: Expr a)) = case expr of
-    Agg (FoldAgg (Builtin tag) _ _) arg -> planFold tag arg
-    Agg (MergeAgg (Builtin tag) _ _ _ _) arg -> planMerge tag arg
-    Agg (CollectAgg (Builtin tag) _) arg -> planCollect tag arg
+    Aggregation (FoldAgg (Builtin tag) _ _) arg -> planFold tag arg
+    Aggregation (MergeAgg (Builtin tag) _ _ _ _) arg -> planMerge tag arg
+    Aggregation (CollectAgg (Builtin tag) _) arg -> planCollect tag arg
     _ -> Nothing
   where
     outputType :: forall t. (Typeable t) => Maybe ()
