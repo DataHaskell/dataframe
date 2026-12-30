@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               dataframe-verify
-version:            0.1.0.0
+version:            0.1.0.1
 synopsis:           Compile-time refinement verification for TypedDataFrame via GHC plugin + Z3.
 description:
     Prototype GHC Core plugin and @[schema| ... |]@ quasiquoter for
@@ -43,8 +43,8 @@ library
     build-depends:   base >= 4.17 && < 5,
                      bytestring >= 0.11 && < 0.14,
                      containers >= 0.6 && < 0.10,
-                     dataframe-core >= 2.9 && < 2.10,
-                     dataframe-lazy >= 2.7 && < 2.8,
+                     dataframe-core >= 2.10 && < 2.11,
+                     dataframe-lazy >= 2.8 && < 2.9,
                      dataframe-operations >= 2.9 && < 2.10,
                      dataframe-parsing >= 2.4 && < 2.5,
                      ghc >= 9.6 && < 9.15,
@@ -60,7 +60,7 @@ executable verify-examples
     main-is:         Main.hs
     ghc-options:     -fplugin=DataFrame.Verify
     build-depends:   base >= 4.17 && < 5,
-                     dataframe-core >= 2.9 && < 2.10,
+                     dataframe-core >= 2.10 && < 2.11,
                      dataframe-operations >= 2.9 && < 2.10,
                      dataframe-csv >= 2.4 && < 2.5,
                      dataframe-verify >= 0.1 && < 0.2,
@@ -73,8 +73,8 @@ library broken-examples
     exposed-modules: BrokenPipelines
     ghc-options:     -fplugin=DataFrame.Verify
     build-depends:   base >= 4.17 && < 5,
-                     dataframe-core >= 2.9 && < 2.10,
-                     dataframe-lazy >= 2.7 && < 2.8,
+                     dataframe-core >= 2.10 && < 2.11,
+                     dataframe-lazy >= 2.8 && < 2.9,
                      dataframe-operations >= 2.9 && < 2.10,
                      dataframe-verify >= 0.1 && < 0.2,
                      random >= 1 && < 2,
@@ -90,8 +90,8 @@ test-suite verify-tests
     other-modules:   FpExact
     ghc-options:     -fplugin=DataFrame.Verify
     build-depends:   base >= 4.17 && < 5,
-                     dataframe-core >= 2.9 && < 2.10,
-                     dataframe-lazy >= 2.7 && < 2.8,
+                     dataframe-core >= 2.10 && < 2.11,
+                     dataframe-lazy >= 2.8 && < 2.9,
                      dataframe-operations >= 2.9 && < 2.10,
                      dataframe-parquet >= 1.7 && < 1.8,
                      dataframe-verify >= 0.1 && < 0.2,
