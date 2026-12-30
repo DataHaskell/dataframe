@@ -44,7 +44,6 @@ streamingPathReaderFillsWindow =
         let row = "1," <> BS.replicate 4094 0x78 <> "\n"
             rowCount = 4096
             input = "id,payload\n" <> BS.concat (replicate rowCount row)
-            schema = Schema $ M.fromList [("id", schemaType @Int)]
         withRawCsv input $ \path -> do
             calls <- newIORef (0 :: Int)
             let countingReader opts windowPath = do
@@ -52,7 +51,7 @@ streamingPathReaderFillsWindow =
                     Csv.readSeparated opts windowPath
             df <-
                 L.run
-                    (L.scanCsvStreamingWith countingReader schema (T.pack path))
+                    (L.select ["id"] (L.scanCsvStreamingWith countingReader (T.pack path)))
             assertEqual "all rows decoded" (rowCount, 1) (D.dataframeDimensions df)
             readIORef calls >>= assertEqual "one parser window" 1
 
@@ -63,7 +62,6 @@ streamingWindowBoundaryIsLossless =
         let windowBytes = 64 * 1024 * 1024
             firstRecord = "1," <> BS.replicate (windowBytes - 3) 0x78 <> "\n"
             input = BS.concat ["id,payload\n", firstRecord, "2,y\n"]
-            schema = Schema $ M.fromList [("id", schemaType @Int)]
         withRawCsv input $ \path -> do
             observations <- newIORef []
             let observingReader _ bytes = do
@@ -79,7 +77,7 @@ streamingWindowBoundaryIsLossless =
                     pure D.empty
             _ <-
                 L.run
-                    (L.scanCsvStreamingBytesWith observingReader schema (T.pack path))
+                    (L.scanCsvStreamingBytesWith observingReader (T.pack path))
             actual <- reverse <$> readIORef observations
             assertEqual
                 "two complete records, each with the original header"
@@ -95,7 +93,6 @@ streamingQuotedNewlineSpansWindow =
         let windowBytes = 64 * 1024 * 1024
             firstChunk = "1,\"" <> BS.replicate (windowBytes - 4) 0x78 <> "\n"
             input = BS.concat ["id,payload\n", firstChunk, "\"\n"]
-            schema = Schema $ M.fromList [("id", schemaType @Int)]
         withRawCsv input $ \path -> do
             bodyLengths <- newIORef []
             let observingReader _ bytes = do
@@ -104,7 +101,7 @@ streamingQuotedNewlineSpansWindow =
                     pure D.empty
             _ <-
                 L.run
-                    (L.scanCsvStreamingBytesWith observingReader schema (T.pack path))
+                    (L.scanCsvStreamingBytesWith observingReader (T.pack path))
             actual <- reverse <$> readIORef bodyLengths
             assertEqual
                 "quoted record stays in one parser window"
@@ -116,17 +113,9 @@ streamingDefaultMatchesEager :: Test
 streamingDefaultMatchesEager =
     TestLabel "streaming_default_matches_eager" $ TestCase $ do
         let input = "\xEF\xBB\xBFid,name,value\n1,Ada,3.5\n2,Alan,4.5"
-            schema =
-                Schema $
-                    M.fromList
-                        [ ("id", schemaType @Int)
-                        , ("name", schemaType @T.Text)
-                        , ("value", schemaType @Double)
-                        ]
         withRawCsv input $ \path -> do
-            let opts = Csv.schemaReadOptions schema
-            eager <- Csv.readSeparated opts path
-            streamed <- L.run (L.scanCsvStreaming schema (T.pack path))
+            eager <- Csv.readCsv path
+            streamed <- L.run (L.scanCsvStreaming (T.pack path))
             assertEqual "streaming bytes reader matches eager reader" eager streamed
 
 -- | A parser failure on the producer thread must fail the consumer.
@@ -134,13 +123,12 @@ streamingReaderFailurePropagates :: Test
 streamingReaderFailurePropagates =
     TestLabel "streaming_reader_failure_propagates" $ TestCase $ do
         let input = "id\n1\n"
-            schema = Schema $ M.fromList [("id", schemaType @Int)]
             failingReader _ _ = ioError (userError "streaming-reader-marker")
         withRawCsv input $ \path -> do
             result <-
                 try
                     ( L.run
-                        (L.scanCsvStreamingBytesWith failingReader schema (T.pack path))
+                        (L.scanCsvStreamingBytesWith failingReader (T.pack path))
                     )
             case result of
                 Left (err :: SomeException) ->
@@ -149,7 +137,7 @@ streamingReaderFailurePropagates =
                         ("streaming-reader-marker" `isInfixOf` show err)
                 Right (_ :: D.DataFrame) -> assertFailure "expected reader failure"
 
--- | Schema-declared text stays in the CSV reader's packed representation.
+-- | Text columns stay in the CSV reader's packed representation.
 streamingKeepsTextPacked :: Test
 streamingKeepsTextPacked =
     TestLabel "streaming_keeps_text_packed" $ TestCase $ do
@@ -157,11 +145,10 @@ streamingKeepsTextPacked =
                 "station,value\n"
                     <> "Alpha,1\nBeta,2\nAlpha,3\nBeta,4\n"
                     <> "Alpha,5\nBeta,6\nAlpha,7\nBeta,8\n"
-            schema = Schema $ M.fromList [("station", schemaType @T.Text)]
         withRawCsv input $ \path -> do
             df <-
                 L.run
-                    (L.scanCsvStreaming schema (T.pack path))
+                    (L.select ["station"] (L.scanCsvStreaming (T.pack path)))
             assertBool
                 "expected the CSV text column to stay packed"
                 ( "PackedBytes"
@@ -208,7 +195,7 @@ streamingGroupByAggregateMatchesEager =
                 L.run $
                     L.aggregate aggs $
                         L.groupBy ["station"] $
-                            L.scanCsvStreaming schema (T.pack path)
+                            L.scanCsvStreaming (T.pack path)
             let streamed = Perm.sortBy [Perm.Asc station] streamedRaw
             assertEqual "streaming groupBy/aggregate matches eager" eager streamed
 
@@ -249,7 +236,7 @@ streamingFilterGroupByAggregateMatchesEager =
                     L.aggregate aggs $
                         L.groupBy ["k"] $
                             L.filter (vCol .> F.lit (0.0 :: Double)) $
-                                L.scanCsvStreaming schema (T.pack path)
+                                L.scanCsvStreaming (T.pack path)
             let streamed = Perm.sortBy [Perm.Asc kCol] streamedRaw
             assertEqual "streaming filter+groupBy+aggregate matches eager" eager streamed
 
@@ -282,7 +269,7 @@ streamingIntKeyAggregateMatchesEager =
                 L.run $
                     L.aggregate aggs $
                         L.groupBy ["id"] $
-                            L.scanCsvStreaming schema (T.pack path)
+                            L.scanCsvStreaming (T.pack path)
             let streamed = Perm.sortBy [Perm.Asc idCol] streamedRaw
             assertEqual "streaming Int-key aggregate matches eager" eager streamed
 

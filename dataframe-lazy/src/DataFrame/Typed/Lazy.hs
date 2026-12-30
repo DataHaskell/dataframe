@@ -23,7 +23,44 @@ module DataFrame.Typed.Lazy (
     scanParquetWithMetadata,
     scanParquetStreaming,
     scanParquetStreamingWithMetadata,
+    scanTable,
     fromDataFrame,
+    unTypedLazy,
+    unsafeWrapTypedLazy,
+
+    -- * External Table & Window IR types
+    LP.BackendKey (..),
+    LP.SomeBackend (..),
+    LP.fromSomeBackend,
+    LP.SqlTableRef (..),
+    LP.sqlTableRef,
+    LP.parseTableRef,
+    LP.FrameBound (..),
+    LP.WindowFrame (..),
+    LP.SetOpKind (..),
+
+    -- * Ordered window functions & semi-structured unnesting
+    TWindowSpec (..),
+    TWindowFunc (..),
+    windowSpec,
+    partitionBy,
+    orderBy,
+    withFrame,
+    wRowNumber,
+    wRank,
+    wDenseRank,
+    wLag,
+    wLead,
+    wFirstValue,
+    wLastValue,
+    wSum,
+    wCount,
+    wMin,
+    wMax,
+    wMean,
+    window,
+    qualify,
+    unnestAs,
 
     -- * Schema-preserving operations
     filter,
@@ -96,6 +133,7 @@ module DataFrame.Typed.Lazy (
     groupBy,
     as,
     aggregate,
+    aggregateUntyped,
 
     -- * Joins
     JoinType (..),
@@ -108,8 +146,8 @@ module DataFrame.Typed.Lazy (
 
     -- * Execution
     run,
-    mapBatch,
-    mapWhole,
+    streamApply,
+    collectApply,
 
     -- * Values (run the query)
     safeApply,
@@ -162,6 +200,8 @@ module DataFrame.Typed.Lazy (
     -- * Typed expressions (combinators live in "DataFrame.Typed.Functions")
     TExpr (..),
     TSortOrder (..),
+    asc,
+    desc,
     col,
     lit,
     ifThenElse,
@@ -229,8 +269,10 @@ import qualified DataFrame.Typed.Access as DTA
 import DataFrame.Typed.Aggregate (as)
 import qualified DataFrame.Typed.Apply as DTApply
 import DataFrame.Typed.Expr (
+    asc,
     caseWhen,
     col,
+    desc,
     ifThenElse,
     lit,
     orElse,
@@ -294,18 +336,20 @@ instance Monoid (TypedLazyDataFrame cols) where
 -- | Scan a CSV file; the column types come from @cols@.
 scanCsv ::
     forall cols. (RuntimeSchema cols) => T.Text -> TypedLazyDataFrame cols
-scanCsv path = TLD (L.scanCsv (runtimeSchema @cols) path)
+scanCsv path = TLD (L.withScanSchema (runtimeSchema @cols) (L.scanCsv path))
 
 -- | Like 'scanCsv' but with an explicit CSV reader.
 scanCsvWith ::
     forall cols.
     (RuntimeSchema cols) => CsvReader -> T.Text -> TypedLazyDataFrame cols
-scanCsvWith reader path = TLD (L.scanCsvWith reader (runtimeSchema @cols) path)
+scanCsvWith reader path =
+    TLD (L.withScanSchema (runtimeSchema @cols) (L.scanCsvWith reader path))
 
 -- | Scan a character-separated file; the column types come from @cols@.
 scanSeparated ::
     forall cols. (RuntimeSchema cols) => Char -> T.Text -> TypedLazyDataFrame cols
-scanSeparated sep path = TLD (L.scanSeparated sep (runtimeSchema @cols) path)
+scanSeparated sep path =
+    TLD (L.withScanSchema (runtimeSchema @cols) (L.scanSeparated sep path))
 
 -- | Like 'scanSeparated' but with an explicit CSV reader.
 scanSeparatedWith ::
@@ -313,12 +357,14 @@ scanSeparatedWith ::
     (RuntimeSchema cols) =>
     CsvReader -> Char -> T.Text -> TypedLazyDataFrame cols
 scanSeparatedWith reader sep path =
-    TLD (L.scanSeparatedWith reader sep (runtimeSchema @cols) path)
+    TLD
+        (L.withScanSchema (runtimeSchema @cols) (L.scanSeparatedWith reader sep path))
 
 -- | Scan a Parquet file, directory, or glob; the columns come from @cols@.
 scanParquet ::
     forall cols. (RuntimeSchema cols) => T.Text -> TypedLazyDataFrame cols
-scanParquet path = TLD (L.scanParquet (runtimeSchema @cols) path)
+scanParquet path =
+    TLD (L.withScanSchema (runtimeSchema @cols) (L.scanParquet path))
 
 -- | Scan a Parquet file with pre-parsed metadata; the columns come from @cols@.
 scanParquetWithMetadata ::
@@ -326,12 +372,17 @@ scanParquetWithMetadata ::
     (RuntimeSchema cols) =>
     Parquet.FileMetadata -> Bool -> T.Text -> TypedLazyDataFrame cols
 scanParquetWithMetadata meta widen path =
-    TLD (L.scanParquetWithMetadata meta widen (runtimeSchema @cols) path)
+    TLD
+        ( L.withScanSchema
+            (runtimeSchema @cols)
+            (L.scanParquetWithMetadata meta widen path)
+        )
 
 -- | Stream a Parquet file row-group-by-row-group; the columns come from @cols@.
 scanParquetStreaming ::
     forall cols. (RuntimeSchema cols) => T.Text -> TypedLazyDataFrame cols
-scanParquetStreaming path = TLD (L.scanParquetStreaming (runtimeSchema @cols) path)
+scanParquetStreaming path =
+    TLD (L.withScanSchema (runtimeSchema @cols) (L.scanParquetStreaming path))
 
 -- | Stream a Parquet file row-group-by-row-group with pre-parsed metadata.
 scanParquetStreamingWithMetadata ::
@@ -339,11 +390,131 @@ scanParquetStreamingWithMetadata ::
     (RuntimeSchema cols) =>
     Parquet.FileMetadata -> Bool -> T.Text -> TypedLazyDataFrame cols
 scanParquetStreamingWithMetadata meta widen path =
-    TLD (L.scanParquetStreamingWithMetadata meta widen (runtimeSchema @cols) path)
+    TLD
+        ( L.withScanSchema
+            (runtimeSchema @cols)
+            (L.scanParquetStreamingWithMetadata meta widen path)
+        )
 
 -- | Lift an already-loaded eager 'TypedDataFrame' into a lazy plan.
 fromDataFrame :: TypedDataFrame cols -> TypedLazyDataFrame cols
 fromDataFrame (TDF df) = TLD (L.fromDataFrame df)
+
+-- | Scan a remote table on a typed 'LP.BackendKey' using schema @cols@.
+scanTable ::
+    forall cols b.
+    (RuntimeSchema cols, LP.BackendKey b) =>
+    b -> LP.SqlTableRef -> TypedLazyDataFrame cols
+scanTable backend ref =
+    TLD (L.withScanSchema (runtimeSchema @cols) (L.scanTable backend ref))
+
+-- | Unwrap a 'TypedLazyDataFrame' into its underlying untyped 'LazyDataFrame'.
+unTypedLazy :: TypedLazyDataFrame cols -> LazyDataFrame
+unTypedLazy (TLD ldf) = ldf
+
+-- | Wrap an untyped 'LazyDataFrame' with a phantom schema (internal use).
+unsafeWrapTypedLazy :: LazyDataFrame -> TypedLazyDataFrame cols
+unsafeWrapTypedLazy = TLD
+
+-- | Schema-checked window specification.
+newtype TWindowSpec (cols :: [(Symbol, Type)]) = TWindowSpec
+    { unTWindowSpec :: LP.WindowSpec
+    }
+    deriving (Show)
+
+-- | Empty window specification (single partition, original order).
+windowSpec :: TWindowSpec cols
+windowSpec = TWindowSpec LP.emptyWindowSpec
+
+-- | Set @PARTITION BY@ columns on a typed window specification.
+partitionBy ::
+    forall (keys :: [Symbol]) cols.
+    (AllKnownSymbol keys, AssertAllPresent keys cols) =>
+    TWindowSpec cols -> TWindowSpec cols
+partitionBy (TWindowSpec s) = TWindowSpec s{LP.wsPartitionBy = symbolVals @keys}
+
+-- | Set @ORDER BY@ keys on a typed window specification.
+orderBy :: [TSortOrder cols] -> TWindowSpec cols -> TWindowSpec cols
+orderBy ords (TWindowSpec s) =
+    TWindowSpec s{LP.wsOrderBy = map toUntypedSort ords}
+
+-- | Attach an explicit @ROWS@ or @RANGE@ window frame.
+withFrame :: LP.WindowFrame -> TWindowSpec cols -> TWindowSpec cols
+withFrame fr (TWindowSpec s) = TWindowSpec s{LP.wsFrame = Just fr}
+
+-- | Typed window function producing values of type @a@.
+newtype TWindowFunc (cols :: [(Symbol, Type)]) a = TWindowFunc
+    { unTWindowFunc :: LP.WindowFunc
+    }
+    deriving (Show)
+
+wRowNumber :: TWindowFunc cols Int
+wRowNumber = TWindowFunc LP.WRowNumber
+
+wRank :: TWindowFunc cols Int
+wRank = TWindowFunc LP.WRank
+
+wDenseRank :: TWindowFunc cols Int
+wDenseRank = TWindowFunc LP.WDenseRank
+
+wLag ::
+    (C.Columnable a) =>
+    Int -> TExpr cols a -> Maybe (TExpr cols a) -> TWindowFunc cols (Maybe a)
+wLag off (TExpr e) mDef =
+    TWindowFunc
+        (LP.WLag off (E.SomeExpr e) (fmap (\(TExpr d) -> E.SomeExpr d) mDef))
+
+wLead ::
+    (C.Columnable a) =>
+    Int -> TExpr cols a -> Maybe (TExpr cols a) -> TWindowFunc cols (Maybe a)
+wLead off (TExpr e) mDef =
+    TWindowFunc
+        (LP.WLead off (E.SomeExpr e) (fmap (\(TExpr d) -> E.SomeExpr d) mDef))
+
+wFirstValue :: (C.Columnable a) => TExpr cols a -> TWindowFunc cols (Maybe a)
+wFirstValue (TExpr e) = TWindowFunc (LP.WFirstValue (E.SomeExpr e))
+
+wLastValue :: (C.Columnable a) => TExpr cols a -> TWindowFunc cols (Maybe a)
+wLastValue (TExpr e) = TWindowFunc (LP.WLastValue (E.SomeExpr e))
+
+wSum :: (C.Columnable a, Num a) => TExpr cols a -> TWindowFunc cols a
+wSum (TExpr e) = TWindowFunc (LP.WAgg (E.SomeExpr (DF.sum e)))
+
+wCount :: (C.Columnable a) => TExpr cols a -> TWindowFunc cols Int
+wCount (TExpr e) = TWindowFunc (LP.WAgg (E.SomeExpr (DF.count e)))
+
+wMin :: (C.Columnable a, Ord a) => TExpr cols a -> TWindowFunc cols a
+wMin (TExpr e) = TWindowFunc (LP.WAgg (E.SomeExpr (DF.minimum e)))
+
+wMax :: (C.Columnable a, Ord a) => TExpr cols a -> TWindowFunc cols a
+wMax (TExpr e) = TWindowFunc (LP.WAgg (E.SomeExpr (DF.maximum e)))
+
+wMean :: (C.Columnable a, Real a) => TExpr cols a -> TWindowFunc cols Double
+wMean (TExpr e) = TWindowFunc (LP.WAgg (E.SomeExpr (DF.mean e)))
+
+-- | Compute an ordered window column @name@ over a typed lazy query.
+window ::
+    forall name a cols.
+    (KnownSymbol name, C.Columnable a, AssertAbsent name cols) =>
+    TWindowFunc cols a ->
+    TWindowSpec cols ->
+    TypedLazyDataFrame cols ->
+    TypedLazyDataFrame (Snoc cols '(name, a))
+window (TWindowFunc wf) (TWindowSpec spec) (TLD ldf) =
+    TLD (L.window (nameOf @name) wf spec ldf)
+
+-- | Post-window filter (lowers to SQL @QUALIFY@ where supported).
+qualify :: TExpr cols Bool -> TypedLazyDataFrame cols -> TypedLazyDataFrame cols
+qualify (TExpr p) (TLD ldf) = TLD (L.qualify p ldf)
+
+-- | Explode a list expression into rows bound to @name@ (SQL @UNNEST@).
+unnestAs ::
+    forall name a cols.
+    (KnownSymbol name, C.Columnable a, AssertAbsent name cols) =>
+    TExpr cols [a] ->
+    TypedLazyDataFrame cols ->
+    TypedLazyDataFrame (Snoc cols '(name, a))
+unnestAs (TExpr e) (TLD ldf) = TLD (L.unnestAs (nameOf @name) e ldf)
 
 -- | Keep rows that satisfy the predicate.
 filter :: TExpr cols Bool -> TypedLazyDataFrame cols -> TypedLazyDataFrame cols
@@ -396,6 +567,10 @@ aggregate ::
     TypedLazyDataFrame (Append (GroupKeyColumns keys cols) (Reverse aggs))
 aggregate build (TLG grouped) =
     TLD (L.aggregate (taggToNamedExprs (build TAggNil)) grouped)
+
+-- | Aggregate each group with untyped expressions, returning a 'LazyDataFrame'.
+aggregateUntyped :: [E.NamedExpr] -> TypedLazyGrouped keys cols -> LazyDataFrame
+aggregateUntyped exprs (TLG grouped) = L.aggregate exprs grouped
 
 -- | Typed lazy join: @join \@'INNER \@'["key"] l r@.
 join ::
@@ -459,20 +634,20 @@ run :: TypedLazyDataFrame cols -> IO (TypedDataFrame cols)
 run (TLD ldf) = unsafeFreeze <$> L.run ldf
 
 -- | Apply a row-local eager transform to every streamed batch.
-mapBatch ::
+streamApply ::
     T.Text ->
     (D.DataFrame -> D.DataFrame) ->
     TypedLazyDataFrame cols ->
     TypedLazyDataFrame cols
-mapBatch lbl f (TLD ldf) = TLD (L.mapBatch lbl LP.opaque f ldf)
+streamApply lbl f (TLD ldf) = TLD (L.streamApply lbl LP.opaque f ldf)
 
--- | Apply a whole-frame eager transform at a collection barrier in a lazy plan.
-mapWhole ::
+-- | Collect the full input and apply a whole-frame eager transform.
+collectApply ::
     T.Text ->
     (D.DataFrame -> D.DataFrame) ->
     TypedLazyDataFrame cols ->
     TypedLazyDataFrame cols
-mapWhole lbl f (TLD ldf) = TLD (L.barrier lbl LP.opaque f ldf)
+collectApply lbl f (TLD ldf) = TLD (L.collectApply lbl LP.opaque f ldf)
 
 -- * Helpers
 

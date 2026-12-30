@@ -1,11 +1,9 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TypeApplications #-}
 
 -- | A lazy scan reads only the columns its schema names.
 module LazyProjection (tests) where
 
-import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 
@@ -15,7 +13,6 @@ import qualified DataFrame as D
 import qualified DataFrame.IO.CSV as Csv
 import DataFrame.Internal.DataFrame (forceDataFrame)
 import qualified DataFrame.Lazy as L
-import DataFrame.Schema (Schema (..), schemaType)
 import System.Directory (removeFile)
 import System.IO.Temp (emptySystemTempFile)
 import Test.HUnit
@@ -35,41 +32,39 @@ withCsv sep k = do
         , ["2", "Alan", "Turing", "1912"]
         ]
 
-twoCols :: Schema
-twoCols =
-    Schema $ M.fromList [("id", schemaType @Int), ("dob", schemaType @Int)]
-
--- | The scan keeps only the schema's columns, in header order like eager.
+-- | The scan keeps only the projected columns, in requested order.
 scanProjects :: Test
 scanProjects = TestLabel "scan_projects" $ TestCase $ withCsv ',' $ \csvPath -> do
-    df <- L.run (L.scanCsv twoCols (T.pack csvPath))
+    df <- L.run (L.select ["id", "dob"] (L.scanCsv (T.pack csvPath)))
     assertEqual "dims" (2, 2) (D.dimensions df)
     assertEqual "columns" ["id", "dob"] (D.columnNames df)
 
 -- | Explicit reader hook agrees with default scanCsv.
 scanWithExplicitReader :: Test
 scanWithExplicitReader = TestLabel "scan_with_explicit_reader" $ TestCase $ withCsv ',' $ \csvPath -> do
-    def <- L.run (L.scanCsv twoCols (T.pack csvPath))
+    def <- L.run (L.select ["id", "dob"] (L.scanCsv (T.pack csvPath)))
     explicit <-
-        L.run (L.scanCsvWith Csv.readCsvWithOpts twoCols (T.pack csvPath))
+        L.run
+            (L.select ["id", "dob"] (L.scanCsvWith Csv.readCsvWithOpts (T.pack csvPath)))
     assertEqual "same frame" def explicit
 
 -- | scanSeparated must honour its separator, not always split on commas.
 scanHonoursSeparator :: Test
 scanHonoursSeparator =
     TestLabel "scan_honours_separator" $ TestCase $ withCsv ';' $ \csvPath -> do
-        -- With the separator ignored, the schema's columns are not found.
-        df <- L.run (L.scanSeparated ';' twoCols (T.pack csvPath))
+        -- With the separator ignored, the projected columns are not found.
+        df <- L.run (L.select ["id", "dob"] (L.scanSeparated ';' (T.pack csvPath)))
         assertEqual "dims" (2, 2) (D.dimensions df)
         assertEqual "columns" ["id", "dob"] (D.columnNames df)
 
--- | A schema naming a column the file lacks is an error, not a short frame.
+-- | Selecting a column the file lacks is an error, not a short frame.
 scanMissingColumn :: Test
 scanMissingColumn = TestLabel "scan_missing_column" $ TestCase $ withCsv ',' $ \csvPath -> do
-    let bogus = Schema $ M.fromList [("nope", schemaType @Int)]
     r <-
         try
-            (L.run (L.scanCsv bogus (T.pack csvPath)) >>= evaluate . forceDataFrame)
+            ( L.run (L.select ["nope"] (L.scanCsv (T.pack csvPath)))
+                >>= evaluate . forceDataFrame
+            )
     case r of
         Left (e :: SomeException) ->
             assertBool

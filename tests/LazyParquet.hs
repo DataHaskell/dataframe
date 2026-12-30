@@ -1,35 +1,12 @@
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE TypeApplications #-}
 
 module LazyParquet where
 
-import Data.Int (Int32, Int64)
-import qualified Data.Map.Strict as M
 import qualified Data.Text as T
-import Data.Time (UTCTime)
 import qualified DataFrame as D
 import qualified DataFrame.Functions as F
 import qualified DataFrame.Lazy as L
-import DataFrame.Schema (Schema (..), schemaType)
 import Test.HUnit
-
--- | Schema matching all columns in alltypes_plain.parquet.
-allTypesSchema :: Schema
-allTypesSchema =
-    Schema $
-        M.fromList
-            [ ("id", schemaType @Int32)
-            , ("bool_col", schemaType @Bool)
-            , ("tinyint_col", schemaType @Int32)
-            , ("smallint_col", schemaType @Int32)
-            , ("int_col", schemaType @Int32)
-            , ("bigint_col", schemaType @Int64)
-            , ("float_col", schemaType @Float)
-            , ("double_col", schemaType @Double)
-            , ("date_string_col", schemaType @T.Text)
-            , ("string_col", schemaType @T.Text)
-            , ("timestamp_col", schemaType @UTCTime)
-            ]
 
 plainPath :: FilePath
 plainPath = "./tests/data/alltypes_plain.parquet"
@@ -40,7 +17,7 @@ basicScan =
     TestCase
         ( do
             eager <- D.readParquet plainPath
-            actual <- L.run (L.scanParquet allTypesSchema (T.pack plainPath))
+            actual <- L.run (L.scanParquet (T.pack plainPath))
             assertEqual "basicScan dimensions" (D.dimensions eager) (D.dimensions actual)
         )
 
@@ -51,7 +28,7 @@ columnProjection =
         ( do
             actual <-
                 L.run
-                    (L.select ["id", "bool_col"] (L.scanParquet allTypesSchema (T.pack plainPath)))
+                    (L.select ["id", "bool_col"] (L.scanParquet (T.pack plainPath)))
             assertEqual "columnProjection" (8, 2) (D.dimensions actual)
         )
 
@@ -64,7 +41,7 @@ filterPushdown =
                 L.run
                     ( L.filter
                         (F.geq (F.int32 "id") (F.lit 6))
-                        (L.scanParquet allTypesSchema (T.pack plainPath))
+                        (L.scanParquet (T.pack plainPath))
                     )
             assertEqual "filterPushdown" (2, 11) (D.dimensions actual)
         )
@@ -80,7 +57,7 @@ filterAndProject =
                         ["id", "bool_col"]
                         ( L.filter
                             (F.geq (F.int32 "id") (F.lit 6))
-                            (L.scanParquet allTypesSchema (T.pack plainPath))
+                            (L.scanParquet (T.pack plainPath))
                         )
                     )
             assertEqual "filterAndProject" (2, 2) (D.dimensions actual)
@@ -94,7 +71,6 @@ multiFileGlob =
             actual <-
                 L.run
                     ( L.scanParquet
-                        allTypesSchema
                         "./tests/data/alltypes_plain*.parquet"
                     )
             let (rows, cols) = D.dimensions actual
@@ -112,8 +88,8 @@ sortAndLimit =
                     ( L.take
                         3
                         ( L.sortBy
-                            [L.Asc (L.int32 "id")]
-                            (L.scanParquet allTypesSchema (T.pack plainPath))
+                            [L.asc (L.int32 "id")]
+                            (L.scanParquet (T.pack plainPath))
                         )
                     )
             assertEqual "sortAndLimit rows" 3 (fst (D.dimensions actual))
@@ -124,7 +100,7 @@ fileColumnOrder :: Test
 fileColumnOrder =
     TestCase
         ( do
-            actual <- L.run (L.scanParquet allTypesSchema (T.pack plainPath))
+            actual <- L.run (L.scanParquet (T.pack plainPath))
             eager <- D.readParquet plainPath
             assertEqual "column order" (D.columnNames eager) (D.columnNames actual)
         )

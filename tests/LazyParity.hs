@@ -90,9 +90,9 @@ joinPipelineParity =
                             Agg.aggregate aggs $
                                 Agg.groupBy ["region", "plan"] $
                                     Join.join LEFT ["customer_id"] ordersDf customersDf
-                let customersQ = L.scanCsv customersSchema (T.pack customersPath)
+                let customersQ = L.scanCsv (T.pack customersPath)
                 lazy <-
-                    L.scanCsv ordersSchema (T.pack ordersPath)
+                    L.scanCsv (T.pack ordersPath)
                         |> (\o -> L.join LEFT ["customer_id"] o customersQ)
                         |> L.groupBy ["region", "plan"]
                         |> L.aggregate aggs
@@ -119,7 +119,7 @@ groupByPipelineParity =
                         Agg.aggregate aggs $
                             Agg.groupBy ["customer_id"] ordersDf
             lazy <-
-                L.scanCsv ordersSchema (T.pack ordersPath)
+                L.scanCsv (T.pack ordersPath)
                     |> L.groupBy ["customer_id"]
                     |> L.aggregate aggs
                     |> L.sortBy [L.Desc (E.Col @Double "total")]
@@ -145,7 +145,7 @@ streamingMeanParity =
                     , F.mean valueI `as` "mean_int"
                     ]
                 query =
-                    (L.scanCsvStreamingWith Csv.readSeparated ordersSchema (T.pack csvPath))
+                    (L.scanCsvStreamingWith Csv.readSeparated (T.pack csvPath))
                         { L.batchSize = 2
                         }
                         |> L.groupBy ["customer_id"]
@@ -180,7 +180,7 @@ streamingJoinParity =
                 customersDf <- Csv.readCsvWithSchema customersSchema customersPath
                 let byOrder = Perm.sortBy [Perm.Asc (E.Col @Int "order_id")]
                     orders =
-                        (L.scanCsvStreaming ordersSchema (T.pack ordersPath))
+                        (L.scanCsvStreaming (T.pack ordersPath))
                             { L.batchSize = 512
                             }
                     renamedCustomers = D.rename "customer_id" "cid" customersDf
@@ -211,7 +211,7 @@ optimizedNodesParity =
     TestCase $
         withCsv (ordersFrame 3_000) $ \ordersPath -> do
             df <- Csv.readCsvWithSchema ordersSchema ordersPath
-            let scan = (L.scanCsv ordersSchema (T.pack ordersPath)){L.batchSize = 256}
+            let scan = (L.scanCsv (T.pack ordersPath)){L.batchSize = 256}
                 amount = F.double "amount"
                 check lbl eager lazy = do
                     actual <- L.run lazy

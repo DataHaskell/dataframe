@@ -60,7 +60,7 @@ validateLazyWith ::
     TypedLazyDataFrame cols ->
     TypedLazyDataFrame cols
 validateLazyWith rules =
-    TL.mapBatch "validate" (either throw thaw . freezeWith @cols rules)
+    TL.streamApply "validate" (either throw thaw . freezeWith @cols rules)
 {-# NOINLINE validateLazyWith #-}
 
 -- | Validate row 'Rule's per-batch and 'Constraint's across the full frame.
@@ -72,11 +72,12 @@ validateLazyWithConstraints ::
     TypedLazyDataFrame cols ->
     TypedLazyDataFrame cols
 validateLazyWithConstraints rules cs ldf =
-    let rowChecked = TL.mapBatch "validate-rows" (either throw thaw . freezeWith @cols rules) ldf
+    let rowChecked =
+            TL.streamApply "validate-rows" (either throw thaw . freezeWith @cols rules) ldf
      in if null cs
             then rowChecked
             else
-                TL.mapWhole
+                TL.collectApply
                     "validate-table"
                     ( \df ->
                         either throw thaw $ do
@@ -130,7 +131,7 @@ enforceLazyChecked ::
     TypedLazyDataFrame cols ->
     TypedLazyDataFrame cols
 enforceLazyChecked cs =
-    TL.mapWhole
+    TL.collectApply
         "enforce"
         ( \df ->
             either throw thaw $ do

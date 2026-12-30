@@ -64,10 +64,10 @@ defaultIOHandlers =
         , onWriteCsv = writeCsv
         , onScanCsv = \path pairs -> do
             schema <- buildSchema pairs
-            Lazy.run (Lazy.scanCsv schema (T.pack path))
+            Lazy.run (Lazy.withScanSchema schema (Lazy.scanCsv (T.pack path)))
         , onScanParquet = \path pairs -> do
             schema <- buildSchema pairs
-            Lazy.run (Lazy.scanParquet schema (T.pack path))
+            Lazy.run (Lazy.withScanSchema schema (Lazy.scanParquet (T.pack path)))
         }
 
 buildSchema :: [(T.Text, T.Text)] -> IO Schema

@@ -509,7 +509,58 @@ columnOps =
             "replaceColumn"
             (DT.replaceColumn @"amount" (DT.col @"amount" * 3) ordersT)
             (TL.replaceColumn @"amount" (TL.col @"amount" * 3) tlo)
+        , untypedPair
+            "selectBy"
+            (D.selectBy [D.byName "cid", D.byName "amount"] ordersDF)
+            (L.selectBy [L.byName "cid", L.byName "amount"] lo)
+        , untypedPair
+            "aggregateAll"
+            (D.aggregateAll [F.sum (F.double "amount") `D.as` "total"] ordersDF)
+            (L.aggregateAll [F.sum (F.double "amount") `L.as` "total"] lo)
+        , untypedPair
+            "aggregateUntyped"
+            ( DT.aggregateUntyped
+                [F.sum (F.double "amount") `D.as` "total"]
+                (DT.groupBy @'["region"] ordersT)
+            )
+            ( TL.aggregateUntyped
+                [F.sum (F.double "amount") `L.as` "total"]
+                (TL.groupBy @'["region"] tlo)
+            )
+        , fourWay
+            "empty"
+            D.empty
+            DT.empty
+            L.empty
+            TL.empty
+        , untypedPair
+            "explode"
+            (D.explode (F.col @[Int] "xs") listDF)
+            (L.explode (F.col @[Int] "xs") (lazyOf listDF))
+        , untypedPair
+            "unnest"
+            (D.unnest (F.col @[Int] "xs") listDF)
+            (L.unnest (F.col @[Int] "xs") (lazyOf listDF))
+        , untypedPair
+            "flatten"
+            (D.flatten (F.col @[[Int]] "xss") nestedListDF)
+            (L.flatten (F.col @[[Int]] "xss") (lazyOf nestedListDF))
+        , untypedPair
+            "transpose"
+            (D.transpose (D.select ["cid", "amount"] ordersDF))
+            (L.transpose (L.select ["cid", "amount"] lo))
         ]
+  where
+    listDF =
+        D.fromColumns
+            [ "id" =: [1, 2 :: Int]
+            , "xs" =: [[10, 20], [] :: [Int]]
+            ]
+    nestedListDF =
+        D.fromColumns
+            [ "id" =: [1, 2 :: Int]
+            , "xss" =: [[[1, 2], [3]], [[4]] :: [[Int]]]
+            ]
 
 mergeOps :: Test
 mergeOps =

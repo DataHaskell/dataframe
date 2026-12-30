@@ -7,13 +7,11 @@ module Main where
 
 import Control.Monad (foldM, forM_, when)
 import qualified Data.ByteString.Builder as Builder
-import qualified Data.Map as M
 import qualified Data.Text as T
 import Data.Time (UTCTime, diffUTCTime, getCurrentTime)
 import qualified DataFrame as D
 import DataFrame.Expression.Operators
 import qualified DataFrame.Lazy as L
-import DataFrame.Schema (Schema (..), schemaType)
 import System.Directory (doesFileExist, getFileSize, getTemporaryDirectory)
 import System.Environment (getArgs)
 import System.Exit (exitFailure, exitSuccess)
@@ -176,25 +174,16 @@ main = do
 
     putStrLn "\nPhase 2: Lazy queries"
 
-    let schema =
-            Schema $
-                M.fromList
-                    [ ("id", schemaType @Int)
-                    , ("x", schemaType @Double)
-                    , ("y", schemaType @Double)
-                    , ("category", schemaType @T.Text)
-                    ]
-
     runQuery "Q1 — preview first 20 rows (no filter)" $
         L.run $
             L.take 20 $
-                L.scanCsv schema pathT
+                L.scanCsv pathT
 
     runQuery "Q2 — filter (x > 0.999), limit 20" $
         L.run $
             L.take 20 $
                 L.filter (col @Double "x" .> lit (0.999 :: Double)) $
-                    L.scanCsv schema pathT
+                    L.scanCsv pathT
 
     runQuery "Q3 — filter (x > 0.999), derive z = x*y, select [id,z], limit 20" $
         L.run $
@@ -202,14 +191,14 @@ main = do
                 L.select ["id", "z"] $
                     L.derive "z" (col @Double "x" * col @Double "y") $
                         L.filter (col @Double "x" .> lit (0.999 :: Double)) $
-                            L.scanCsv schema pathT
+                            L.scanCsv pathT
 
     runQuery "Q4 — filter fusion: (x > 0.5) . (y > 0.5), limit 20" $
         L.run $
             L.take 20 $
                 L.filter (col @Double "y" .> lit (0.5 :: Double)) $
                     L.filter (col @Double "x" .> lit (0.5 :: Double)) $
-                        L.scanCsv schema pathT
+                        L.scanCsv pathT
 
     runQuery
         ( "Q5 — full scan, filter (x > 0.999), count (~"
@@ -219,7 +208,7 @@ main = do
         $ L.run
         $ L.select ["id", "x"]
         $ L.filter (col @Double "x" .> lit (0.999 :: Double))
-        $ L.scanCsv schema pathT
+        $ L.scanCsv pathT
 
     putStrLn "\nDone."
 
