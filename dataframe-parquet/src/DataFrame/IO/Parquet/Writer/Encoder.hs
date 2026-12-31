@@ -19,12 +19,12 @@ import Data.STRef (newSTRef, readSTRef, writeSTRef)
 import qualified Data.Text as T
 import qualified Data.Text.Array as TA
 import Data.Text.Internal (Text (Text))
-import Data.Time.Calendar (toModifiedJulianDay)
-import Data.Time.Clock (UTCTime (UTCTime), diffTimeToPicoseconds)
+import Data.Time.Clock (UTCTime)
 import Data.Type.Equality (TestEquality (..), (:~:) (Refl))
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word8)
 import DataFrame.IO.Parquet.Thrift
+import DataFrame.IO.Parquet.Time (timestampLogical, utcToMicros)
 import DataFrame.IO.Utils.RandomAccess (
     MemoryBuffer (..),
     ensureCapacity,
@@ -293,21 +293,3 @@ timestampEncoder lt pa =
     writeMicros buffer pos t = do
         writeWord64At buffer pos (fromIntegral (utcToMicros t))
         pure (pos + 8)
-
-timestampLogical :: LogicalType
-timestampLogical =
-    LT_TIMESTAMP
-        ( putField
-            TimestampType
-                { timestamp_isAdjustedToUTC = putField True
-                , timestamp_unit = putField (MICROS (putField MicroSeconds))
-                }
-        )
-
-utcToMicros :: UTCTime -> Int64
-utcToMicros (UTCTime day dt) =
-    fromIntegral
-        ( (toModifiedJulianDay day - 40587) * 86400 * 1000000
-            + diffTimeToPicoseconds dt `div` 1000000
-        )
-{-# INLINE utcToMicros #-}

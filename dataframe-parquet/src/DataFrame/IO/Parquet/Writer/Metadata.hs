@@ -14,6 +14,7 @@ import Control.Monad.ST (stToIO)
 import qualified Data.ByteString as BS
 import Data.Int (Int64)
 import qualified Data.Text as T
+import DataFrame.IO.Parquet.Metadata (magic)
 import DataFrame.IO.Parquet.Thrift
 import DataFrame.IO.Utils.RandomAccess (
     WritableBinaryHandle,
@@ -171,6 +172,3 @@ writeFooter output schemaElements numRows rowGroupMetadata keyValues = do
     stToIO (writeWord32LE buffer (fromIntegral (BS.length footer)))
     writeByteString buffer magic
     flushBufferToFile output buffer
-
-magic :: BS.ByteString
-magic = "PAR1"

@@ -23,6 +23,11 @@ import Data.Primitive.ByteArray (getSizeofMutableByteArray)
 import Data.STRef (STRef, modifySTRef', newSTRef, readSTRef, writeSTRef)
 import qualified Data.Text as T
 import qualified Data.Vector as VB
+import DataFrame.IO.Parquet.Metadata (
+    magic,
+    nativeTypeKeyPrefix,
+    nativeTypeKeyValues,
+ )
 import DataFrame.IO.Parquet.Thrift hiding (schema)
 import DataFrame.IO.Parquet.Writer.DefLevels (
     DefLevels (..),
@@ -32,7 +37,6 @@ import DataFrame.IO.Parquet.Writer.DefLevels (
  )
 import DataFrame.IO.Parquet.Writer.Encoder (Encoder (..), buildEncoder)
 import DataFrame.IO.Parquet.Writer.Metadata (
-    magic,
     mkColumnChunk,
     mkDataPageHeader,
     mkRowGroup,
@@ -61,7 +65,7 @@ import DataFrame.IO.Utils.RandomAccess (
     writeByteStringToFile,
     writeWord32LE,
  )
-import DataFrame.Internal.Column (Column, columnTypeString, hasMissing)
+import DataFrame.Internal.Column (Column, hasMissing)
 import DataFrame.Internal.DataFrame (
     DataFrame,
     columnNames,
@@ -215,17 +219,6 @@ writeShard options path_ df startRow endRow = do
             shardRows
             rowGroupMetadata
             (nativeTypeKeyValues names df)
-
-nativeTypeKeyPrefix :: T.Text
-nativeTypeKeyPrefix = "dataframe.type."
-
--- | The type stamp for every column of @df@, as footer key-value pairs.
-nativeTypeKeyValues :: [T.Text] -> DataFrame -> [(T.Text, T.Text)]
-nativeTypeKeyValues names df =
-    [ (nativeTypeKeyPrefix <> name, T.pack (columnTypeString col))
-    | name <- names
-    , Just col <- [getColumn name df]
-    ]
 
 -- | Encode @count@ rows from @firstRow@ into the column's page.
 writeRows ::
