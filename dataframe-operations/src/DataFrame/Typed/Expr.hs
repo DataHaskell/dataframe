@@ -18,6 +18,8 @@
 module DataFrame.Typed.Expr (
     -- * Core typed expression type (re-exported from Types)
     TExpr (..),
+    prettyPrint,
+    prettyPrintWidth,
 
     -- * Column reference (schema-checked)
     col,
@@ -89,6 +91,7 @@ module DataFrame.Typed.Expr (
     maximum,
     collect,
     over,
+    rowNumber,
 
     -- * Cast / coercion expressions
     castExpr,
@@ -139,12 +142,13 @@ import DataFrame.Internal.Expression.Operators.Nullable (
  )
 
 import qualified Data.Vector.Unboxed as VU
+import DataFrame.Typed.Core (prettyPrint, prettyPrintWidth)
 import DataFrame.Typed.Expr.Extra
 import DataFrame.Typed.Schema (
     AllKnownSymbol,
     AssertAllPresent,
     AssertPresent,
-    SafeLookup,
+    Lookup,
     symbolVals,
  )
 import DataFrame.Typed.Types (TExpr (..), TSortOrder (..))
@@ -154,7 +158,7 @@ import Prelude hiding (maximum, minimum, sum)
 col ::
     forall (name :: Symbol) cols a.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , AssertPresent name cols
     ) =>
@@ -164,7 +168,7 @@ col = TExpr (Col (T.pack (symbolVal (Proxy @name))))
 -- | Use a column name as an @OverloadedLabels@ label such as @#age@.
 instance
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , AssertPresent name cols
     ) =>
@@ -581,6 +585,10 @@ over ::
     (Columnable a, AllKnownSymbol names, AssertAllPresent names cols) =>
     TExpr cols a -> TExpr cols a
 over (TExpr e) = TExpr{unTExpr = F.over (symbolVals @names) e}
+
+-- | 0-based row position within a frame or @over \@keys rowNumber@ partition.
+rowNumber :: TExpr cols Int
+rowNumber = TExpr F.rowNumber
 
 castExpr ::
     forall b cols src.

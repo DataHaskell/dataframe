@@ -86,7 +86,7 @@ import DataFrame.Typed.Schema (
     AllKnownSymbol (..),
     AssertAllPresent,
     AssertPresent,
-    SafeLookup,
+    Lookup,
  )
 import DataFrame.Typed.Types (TExpr (..), TypedDataFrame)
 import DataFrame.Verify.Expr (inSet)
@@ -263,7 +263,7 @@ covers ::
     forall (name :: Symbol) a cols.
     ( KnownSymbol name
     , AssertPresent name cols
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , ToTableLit a
     ) =>
     [a] -> Constraint cols
@@ -275,7 +275,7 @@ distinctEquals ::
     forall (name :: Symbol) a cols.
     ( KnownSymbol name
     , AssertPresent name cols
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , C.Columnable a
     , Eq a
     , ToTableLit a

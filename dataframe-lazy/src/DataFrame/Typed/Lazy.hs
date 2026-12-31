@@ -86,6 +86,10 @@ module DataFrame.Typed.Lazy (
     deriveMany,
     deriveWithExpr,
     select,
+    selectBy,
+    SelectBySchema,
+    SelectionCriterion (..),
+    ColumnPredicate (..),
     exclude,
     rename,
     renameMany,
@@ -186,6 +190,7 @@ module DataFrame.Typed.Lazy (
     defaultDisplayOptions,
     display,
     prettyPrint,
+    prettyPrintWidth,
     toCsv,
     toCsv',
     toMarkdown,
@@ -547,6 +552,15 @@ select ::
     TypedLazyDataFrame (SubsetSchema names cols)
 select (TLD ldf) = TLD (L.select (symbolVals @names) ldf)
 
+-- | Select columns by type-level criteria, preserving column order.
+selectBy ::
+    forall (criteria :: [SelectionCriterion]) cols.
+    (AllKnownSymbol (ColumnNames (SelectBySchema criteria cols))) =>
+    TypedLazyDataFrame cols ->
+    TypedLazyDataFrame (SelectBySchema criteria cols)
+selectBy (TLD ldf) =
+    TLD (L.select (symbolVals @(ColumnNames (SelectBySchema criteria cols))) ldf)
+
 -- | A typed lazy query grouped by @keys@, awaiting 'aggregate'.
 newtype TypedLazyGrouped (keys :: [Symbol]) (cols :: [(Symbol, Type)])
     = TLG L.LazyGroupedDataFrame
@@ -764,7 +778,7 @@ renameMany (TLD ldf) = TLD (L.renameMany (pairVals @pairs) ldf)
 
 impute ::
     forall name a cols.
-    (KnownSymbol name, C.Columnable a, Maybe a ~ Lookup name cols) =>
+    (KnownSymbol name, C.Columnable a, Maybe a ~ LookupOrError name cols) =>
     a -> TypedLazyDataFrame cols -> TypedLazyDataFrame (Impute name cols)
 impute v (TLD ldf) =
     TLD
@@ -827,7 +841,8 @@ cloneColumn ::
     , AssertPresent old cols
     , AssertAbsent new cols
     ) =>
-    TypedLazyDataFrame cols -> TypedLazyDataFrame ('(new, Lookup old cols) ': cols)
+    TypedLazyDataFrame cols ->
+    TypedLazyDataFrame ('(new, LookupOrError old cols) ': cols)
 cloneColumn (TLD ldf) = TLD (L.cloneColumn (nameOf @old) (nameOf @new) ldf)
 
 dropColumn ::
@@ -840,7 +855,7 @@ replaceColumn ::
     forall name a cols.
     ( KnownSymbol name
     , C.Columnable a
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , AssertPresent name cols
     ) =>
     TExpr cols a -> TypedLazyDataFrame cols -> TypedLazyDataFrame cols
@@ -849,7 +864,7 @@ replaceColumn (TExpr e) (TLD ldf) = TLD (L.derive (nameOf @name) e ldf)
 apply ::
     forall name a b cols.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , C.Columnable a
     , C.Columnable b
     , AssertPresent name cols
@@ -862,7 +877,7 @@ apply f (TLD ldf) = TLD (L.apply f (nameOf @name) ldf)
 applyInt ::
     forall name b cols.
     ( KnownSymbol name
-    , Int ~ SafeLookup name cols
+    , Int ~ Lookup name cols
     , C.Columnable b
     , AssertPresent name cols
     ) =>
@@ -874,7 +889,7 @@ applyInt = apply @name
 applyDouble ::
     forall name b cols.
     ( KnownSymbol name
-    , Double ~ SafeLookup name cols
+    , Double ~ Lookup name cols
     , C.Columnable b
     , AssertPresent name cols
     ) =>
@@ -899,8 +914,8 @@ applyWhere ::
     forall filterName targetName a b cols.
     ( KnownSymbol filterName
     , KnownSymbol targetName
-    , a ~ SafeLookup filterName cols
-    , b ~ SafeLookup targetName cols
+    , a ~ Lookup filterName cols
+    , b ~ Lookup targetName cols
     , C.Columnable a
     , C.Columnable b
     , AssertPresent filterName cols
@@ -913,7 +928,7 @@ applyWhere p f (TLD ldf) =
 applyAtIndex ::
     forall name a cols.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , C.Columnable a
     , AssertPresent name cols
     ) =>
@@ -1015,7 +1030,7 @@ frequencies (TExpr e) (TLD ldf) = L.frequencies e ldf
 safeApply ::
     forall name a b cols.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , C.Columnable a
     , C.Columnable b
     , AssertPresent name cols
@@ -1108,8 +1123,8 @@ correlation ::
     forall c1 c2 a b cols.
     ( KnownSymbol c1
     , KnownSymbol c2
-    , a ~ SafeLookup c1 cols
-    , b ~ SafeLookup c2 cols
+    , a ~ Lookup c1 cols
+    , b ~ Lookup c2 cols
     , C.Columnable a
     , C.Columnable b
     , Real a
@@ -1125,7 +1140,7 @@ correlation (TLD ldf) = LC.correlation (nameOf @c1) (nameOf @c2) ldf
 columnAsVector ::
     forall name cols a.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , C.Columnable a
     , AssertPresent name cols
     ) =>
@@ -1135,7 +1150,7 @@ columnAsVector = collectWith (DTA.columnAsVector @name)
 columnAsList ::
     forall name cols a.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , C.Columnable a
     , AssertPresent name cols
     ) =>
@@ -1145,7 +1160,7 @@ columnAsList = collectWith (DTA.columnAsList @name)
 columnAsIntVector ::
     forall name cols a.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , C.Columnable a
     , AssertRealColumn "columnAsIntVector" name a
     , Real a
@@ -1158,7 +1173,7 @@ columnAsIntVector = collectWith (DTA.columnAsIntVector @name)
 columnAsDoubleVector ::
     forall name cols a.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , C.Columnable a
     , AssertRealColumn "columnAsDoubleVector" name a
     , Real a
@@ -1171,7 +1186,7 @@ columnAsDoubleVector = collectWith (DTA.columnAsDoubleVector @name)
 columnAsFloatVector ::
     forall name cols a.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , C.Columnable a
     , AssertRealColumn "columnAsFloatVector" name a
     , Real a
@@ -1184,7 +1199,7 @@ columnAsFloatVector = collectWith (DTA.columnAsFloatVector @name)
 columnAsUnboxedVector ::
     forall name cols a.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , C.Columnable a
     , VU.Unbox a
     , AssertPresent name cols
@@ -1221,6 +1236,10 @@ display opts (TLD ldf) = LC.display opts ldf
 -- | Render a typed expression as source-like text.
 prettyPrint :: TExpr cols a -> String
 prettyPrint (TExpr e) = E.prettyPrint e
+
+-- | Render a typed expression as source-like text with a target width.
+prettyPrintWidth :: Int -> TExpr cols a -> String
+prettyPrintWidth w (TExpr e) = E.prettyPrintWidth w e
 
 toCsv :: TypedLazyDataFrame cols -> IO T.Text
 toCsv (TLD ldf) = LC.toCsv ldf

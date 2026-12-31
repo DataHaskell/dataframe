@@ -16,13 +16,16 @@
 module DataFrame.Typed.Schema (
     -- * Type families for schema manipulation
     Lookup,
-    SafeLookup,
+    LookupOrError,
     HasName,
     RemoveColumn,
     Impute,
     SetColumnType,
     SetColumnTypes,
     SubsetSchema,
+    SelectBySchema,
+    ColumnPredicate (..),
+    SelectionCriterion (..),
     ExcludeSchema,
     RenameInSchema,
     RenameManyInSchema,
@@ -74,6 +77,8 @@ import Data.Int (Int16, Int32, Int64, Int8)
 import Data.Kind (Constraint, Type)
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as T
+import Data.Type.Bool (If, Not, type (&&), type (||))
+import Data.Type.Equality (type (==))
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word16, Word32, Word64, Word8)
 import GHC.TypeLits
@@ -82,27 +87,27 @@ import Type.Reflection (SomeTypeRep, Typeable, someTypeRep)
 import DataFrame.Internal.Column (Columnable)
 import DataFrame.These (These)
 
--- | Look up the element type of a column by name.
+-- | Look up a column's type by name, falling back to 'Int' if absent.
 type family Lookup (name :: Symbol) (cols :: [(Symbol, Type)]) :: Type where
-    Lookup name cols = LookupGo name cols cols
+    Lookup name ('(name, a) ': _) = a
+    Lookup name (_ ': rest) = Lookup name rest
+    Lookup name '[] = Int
+
+-- | Like 'Lookup' but emits a 'TypeError' when the column is absent.
+type family LookupOrError (name :: Symbol) (cols :: [(Symbol, Type)]) :: Type where
+    LookupOrError name cols = LookupOrErrorGo name cols cols
 
 type family
-    LookupGo
+    LookupOrErrorGo
         (name :: Symbol)
         (remaining :: [(Symbol, Type)])
         (allCols :: [(Symbol, Type)]) ::
         Type
     where
-    LookupGo name ('(name, a) ': _) _ = a
-    LookupGo name (_ ': rest) allCols = LookupGo name rest allCols
-    LookupGo name '[] allCols =
+    LookupOrErrorGo name ('(name, a) ': _) _ = a
+    LookupOrErrorGo name (_ ': rest) allCols = LookupOrErrorGo name rest allCols
+    LookupOrErrorGo name '[] allCols =
         TypeError (ColumnNotFoundMessage name allCols)
-
--- | Like 'Lookup' but falls back to 'Int' instead of a 'TypeError'.
-type family SafeLookup (name :: Symbol) (cols :: [(Symbol, Type)]) :: Type where
-    SafeLookup name ('(name, a) ': _) = a
-    SafeLookup name (_ ': rest) = SafeLookup name rest
-    SafeLookup name '[] = Int
 
 -- | Unwrap a Maybe from a type after we impute values.
 type family Impute (name :: Symbol) (cols :: [(Symbol, Type)]) :: [(Symbol, Type)] where
@@ -161,7 +166,375 @@ type family RemoveColumn (name :: Symbol) (cols :: [(Symbol, Type)]) :: [(Symbol
 -- | Select a subset of columns by a list of names.
 type family SubsetSchema (names :: [Symbol]) (cols :: [(Symbol, Type)]) :: [(Symbol, Type)] where
     SubsetSchema '[] cols = '[]
-    SubsetSchema (n ': ns) cols = '(n, Lookup n cols) ': SubsetSchema ns cols
+    SubsetSchema (n ': ns) cols = '(n, LookupOrError n cols) ': SubsetSchema ns cols
+
+-- | Type-level predicates for column selection.
+data ColumnPredicate
+    = IsNumeric
+    | HasElemType Type
+
+-- | Type-level selection criteria for 'selectBy'.
+data SelectionCriterion
+    = ByName Symbol
+    | ByNameRange Symbol Symbol
+    | ByIndexRange Nat Nat
+    | ByNamePrefix Symbol
+    | ByNameSuffix Symbol
+    | ByNameContains Symbol
+    | ByNameGlob Symbol
+    | ByNameRegex Symbol
+    | ByProperty ColumnPredicate
+
+-- | Convert a type-level 'Symbol' to a list of type-level 'Char's.
+type family SymbolToChars (s :: Symbol) :: [Char] where
+    SymbolToChars s = SymbolToCharsHelper (UnconsSymbol s)
+
+type family SymbolToCharsHelper (m :: Maybe (Char, Symbol)) :: [Char] where
+    SymbolToCharsHelper 'Nothing = '[]
+    SymbolToCharsHelper ('Just '(c, rest)) = c ': SymbolToChars rest
+
+type family ReverseChars (cs :: [Char]) :: [Char] where
+    ReverseChars cs = ReverseCharsAcc cs '[]
+
+type family ReverseCharsAcc (cs :: [Char]) (acc :: [Char]) :: [Char] where
+    ReverseCharsAcc '[] acc = acc
+    ReverseCharsAcc (c ': cs) acc = ReverseCharsAcc cs (c ': acc)
+
+type family IsPrefixOfChars (prefix :: [Char]) (str :: [Char]) :: Bool where
+    IsPrefixOfChars '[] _ = 'True
+    IsPrefixOfChars (_ ': _) '[] = 'False
+    IsPrefixOfChars (p ': ps) (c ': cs) = (p == c) && IsPrefixOfChars ps cs
+
+type family IsSuffixOfChars (suffix :: [Char]) (str :: [Char]) :: Bool where
+    IsSuffixOfChars suffix str =
+        IsPrefixOfChars (ReverseChars suffix) (ReverseChars str)
+
+type family IsInfixOfChars (needle :: [Char]) (haystack :: [Char]) :: Bool where
+    IsInfixOfChars '[] _ = 'True
+    IsInfixOfChars _ '[] = 'False
+    IsInfixOfChars needle (c ': cs) =
+        IsPrefixOfChars needle (c ': cs) || IsInfixOfChars needle cs
+
+-- | Type-level glob matching with @*@ and @?@ wildcards.
+type family GlobMatch (pat :: [Char]) (str :: [Char]) :: Bool where
+    GlobMatch '[] '[] = 'True
+    GlobMatch ('*' ': ps) '[] = GlobMatch ps '[]
+    GlobMatch ('*' ': ps) (c ': cs) =
+        GlobMatch ps (c ': cs) || GlobMatch ('*' ': ps) cs
+    GlobMatch ('?' ': ps) (_ ': cs) = GlobMatch ps cs
+    GlobMatch (p ': ps) (c ': cs) = (p == c) && GlobMatch ps cs
+    GlobMatch _ _ = 'False
+
+-- | Type-level regex character matcher.
+data CharMatcher
+    = CMChar Char
+    | CMRange Char Char
+    | CMAny
+    | CMDigit
+    | CMWord
+    | CMSpace
+    | CMUnion CharMatcher CharMatcher
+    | CMNeg CharMatcher
+
+-- | Type-level regex AST evaluated via Brzozowski derivatives.
+data Regex
+    = REmpty
+    | REps
+    | RChar CharMatcher
+    | RSeq Regex Regex
+    | RAlt Regex Regex
+    | RStar Regex
+
+type family MatchChar (cm :: CharMatcher) (c :: Char) :: Bool where
+    MatchChar ('CMChar x) c = x == c
+    MatchChar ('CMRange lo hi) c =
+        (CharToNat lo <=? CharToNat c) && (CharToNat c <=? CharToNat hi)
+    MatchChar 'CMAny _ = 'True
+    MatchChar 'CMDigit c =
+        (CharToNat '0' <=? CharToNat c) && (CharToNat c <=? CharToNat '9')
+    MatchChar 'CMWord c =
+        MatchChar ('CMRange 'a' 'z') c
+            || MatchChar ('CMRange 'A' 'Z') c
+            || MatchChar 'CMDigit c
+            || (c == '_')
+    MatchChar 'CMSpace c =
+        (c == ' ') || (c == '\t') || (c == '\n') || (c == '\r')
+    MatchChar ('CMUnion a b) c = MatchChar a c || MatchChar b c
+    MatchChar ('CMNeg m) c = Not (MatchChar m c)
+
+type family Nullable (r :: Regex) :: Bool where
+    Nullable 'REmpty = 'False
+    Nullable 'REps = 'True
+    Nullable ('RChar _) = 'False
+    Nullable ('RSeq a b) = Nullable a && Nullable b
+    Nullable ('RAlt a b) = Nullable a || Nullable b
+    Nullable ('RStar _) = 'True
+
+type family MkSeq (a :: Regex) (b :: Regex) :: Regex where
+    MkSeq 'REmpty _ = 'REmpty
+    MkSeq _ 'REmpty = 'REmpty
+    MkSeq 'REps b = b
+    MkSeq a 'REps = a
+    MkSeq a b = 'RSeq a b
+
+type family MkAlt (a :: Regex) (b :: Regex) :: Regex where
+    MkAlt 'REmpty b = b
+    MkAlt a 'REmpty = a
+    MkAlt 'REps 'REps = 'REps
+    MkAlt a b = 'RAlt a b
+
+type family MkStar (a :: Regex) :: Regex where
+    MkStar 'REmpty = 'REps
+    MkStar 'REps = 'REps
+    MkStar ('RStar a) = 'RStar a
+    MkStar a = 'RStar a
+
+type family Deriv (c :: Char) (r :: Regex) :: Regex where
+    Deriv _ 'REmpty = 'REmpty
+    Deriv _ 'REps = 'REmpty
+    Deriv c ('RChar cm) = If (MatchChar cm c) 'REps 'REmpty
+    Deriv c ('RSeq a b) =
+        If
+            (Nullable a)
+            (MkAlt (MkSeq (Deriv c a) b) (Deriv c b))
+            (MkSeq (Deriv c a) b)
+    Deriv c ('RAlt a b) = MkAlt (Deriv c a) (Deriv c b)
+    Deriv c ('RStar a) = MkSeq (Deriv c a) ('RStar a)
+
+type family RunRegex (r :: Regex) (cs :: [Char]) :: Bool where
+    RunRegex 'REmpty _ = 'False
+    RunRegex r '[] = Nullable r
+    RunRegex r (c ': cs) = RunRegex (Deriv c r) cs
+
+type family StripStartAnchor (cs :: [Char]) :: (Bool, [Char]) where
+    StripStartAnchor ('^' ': rest) = '( 'True, rest)
+    StripStartAnchor cs = '( 'False, cs)
+
+type family StripEndAnchor (cs :: [Char]) :: (Bool, [Char]) where
+    StripEndAnchor cs = StripEndAnchorRev (ReverseChars cs) cs
+
+type family StripEndAnchorRev (rev :: [Char]) (orig :: [Char]) :: (Bool, [Char]) where
+    StripEndAnchorRev ('$' ': '\\' ': _) orig = '( 'False, orig)
+    StripEndAnchorRev ('$' ': rest) _ = '( 'True, ReverseChars rest)
+    StripEndAnchorRev _ orig = '( 'False, orig)
+
+type family CompileRegex (cs :: [Char]) :: Regex where
+    CompileRegex cs = CompileRegexStart (StripStartAnchor cs)
+
+type family CompileRegexStart (st :: (Bool, [Char])) :: Regex where
+    CompileRegexStart '(anchoredStart, body1) =
+        CompileRegexEnd anchoredStart (StripEndAnchor body1)
+
+type family CompileRegexEnd (anchoredStart :: Bool) (en :: (Bool, [Char])) :: Regex where
+    CompileRegexEnd anchoredStart '(anchoredEnd, body2) =
+        WrapAnchors anchoredStart anchoredEnd (CheckRegexLeftover (ParseAlt body2))
+
+type family CheckRegexLeftover (res :: (Regex, [Char])) :: Regex where
+    CheckRegexLeftover '(r, '[]) = r
+    CheckRegexLeftover '(_, ')' ': _) =
+        TypeError ('Text "ByNameRegex: unmatched ')' in regex pattern")
+    CheckRegexLeftover '(_, _) =
+        TypeError ('Text "ByNameRegex: invalid regex pattern")
+
+type family WrapAnchors (anchoredStart :: Bool) (anchoredEnd :: Bool) (r :: Regex) :: Regex where
+    WrapAnchors 'True 'True r = r
+    WrapAnchors 'True 'False r = MkSeq r ('RStar ('RChar 'CMAny))
+    WrapAnchors 'False 'True r = MkSeq ('RStar ('RChar 'CMAny)) r
+    WrapAnchors 'False 'False r =
+        MkSeq ('RStar ('RChar 'CMAny)) (MkSeq r ('RStar ('RChar 'CMAny)))
+
+type family ParseAlt (cs :: [Char]) :: (Regex, [Char]) where
+    ParseAlt cs = ParseAltRest (ParseSeq cs)
+
+type family ParseAltRest (res :: (Regex, [Char])) :: (Regex, [Char]) where
+    ParseAltRest '(r1, '|' ': rest) = ParseAltJoin r1 (ParseAlt rest)
+    ParseAltRest res = res
+
+type family ParseAltJoin (r1 :: Regex) (res :: (Regex, [Char])) :: (Regex, [Char]) where
+    ParseAltJoin r1 '(r2, rest) = '(MkAlt r1 r2, rest)
+
+type family ParseSeq (cs :: [Char]) :: (Regex, [Char]) where
+    ParseSeq '[] = '( 'REps, '[])
+    ParseSeq ('|' ': rest) = '( 'REps, '|' ': rest)
+    ParseSeq (')' ': rest) = '( 'REps, ')' ': rest)
+    ParseSeq cs = ParseSeqStep (ParseQuant cs)
+
+type family ParseSeqStep (res :: (Regex, [Char])) :: (Regex, [Char]) where
+    ParseSeqStep '(r1, rest) = ParseSeqJoin r1 (ParseSeq rest)
+
+type family ParseSeqJoin (r1 :: Regex) (res :: (Regex, [Char])) :: (Regex, [Char]) where
+    ParseSeqJoin r1 '(r2, rest) = '(MkSeq r1 r2, rest)
+
+type family ParseQuant (cs :: [Char]) :: (Regex, [Char]) where
+    ParseQuant cs = ParseQuantSuffix (ParseAtom cs)
+
+type family ParseQuantSuffix (res :: (Regex, [Char])) :: (Regex, [Char]) where
+    ParseQuantSuffix '(r, '*' ': rest) = '(MkStar r, rest)
+    ParseQuantSuffix '(r, '+' ': rest) = '(MkSeq r (MkStar r), rest)
+    ParseQuantSuffix '(r, '?' ': rest) = '(MkAlt 'REps r, rest)
+    ParseQuantSuffix res = res
+
+type family ParseAtom (cs :: [Char]) :: (Regex, [Char]) where
+    ParseAtom ('(' ': rest) = ParseGroup (ParseAlt rest)
+    ParseAtom ('[' ': '^' ': rest) = ParseCharClass 'True rest
+    ParseAtom ('[' ': rest) = ParseCharClass 'False rest
+    ParseAtom ('\\' ': 'd' ': rest) = '( 'RChar 'CMDigit, rest)
+    ParseAtom ('\\' ': 'D' ': rest) = '( 'RChar ('CMNeg 'CMDigit), rest)
+    ParseAtom ('\\' ': 'w' ': rest) = '( 'RChar 'CMWord, rest)
+    ParseAtom ('\\' ': 'W' ': rest) = '( 'RChar ('CMNeg 'CMWord), rest)
+    ParseAtom ('\\' ': 's' ': rest) = '( 'RChar 'CMSpace, rest)
+    ParseAtom ('\\' ': 'S' ': rest) = '( 'RChar ('CMNeg 'CMSpace), rest)
+    ParseAtom ('\\' ': c ': rest) = '( 'RChar ('CMChar c), rest)
+    ParseAtom ('\\' ': '[]) =
+        TypeError ('Text "ByNameRegex: trailing backslash in regex pattern")
+    ParseAtom ('.' ': rest) = '( 'RChar 'CMAny, rest)
+    ParseAtom (c ': rest) = '( 'RChar ('CMChar c), rest)
+    ParseAtom '[] =
+        TypeError ('Text "ByNameRegex: unexpected end of regex pattern")
+
+type family ParseGroup (res :: (Regex, [Char])) :: (Regex, [Char]) where
+    ParseGroup '(r, ')' ': rest) = '(r, rest)
+    ParseGroup _ =
+        TypeError ('Text "ByNameRegex: unmatched '(' in regex pattern")
+
+type family ParseCharClass (neg :: Bool) (cs :: [Char]) :: (Regex, [Char]) where
+    ParseCharClass neg cs = WrapCharClass neg (ParseCCStart (ParseCCItem cs))
+
+type family ParseCCStart (res :: (CharMatcher, [Char])) :: (CharMatcher, [Char]) where
+    ParseCCStart '(cm, rest) = ParseCCRest cm rest
+
+type family ParseCCRest (acc :: CharMatcher) (cs :: [Char]) :: (CharMatcher, [Char]) where
+    ParseCCRest acc (']' ': rest) = '(acc, rest)
+    ParseCCRest _ '[] =
+        TypeError ('Text "ByNameRegex: unclosed '[' in regex pattern")
+    ParseCCRest acc cs = ParseCCRestStep acc (ParseCCItem cs)
+
+type family
+    ParseCCRestStep (acc :: CharMatcher) (res :: (CharMatcher, [Char])) ::
+        (CharMatcher, [Char])
+    where
+    ParseCCRestStep acc '(cm, rest) = ParseCCRest ('CMUnion acc cm) rest
+
+type family ParseCCItem (cs :: [Char]) :: (CharMatcher, [Char]) where
+    ParseCCItem ('\\' ': 'd' ': rest) = '( 'CMDigit, rest)
+    ParseCCItem ('\\' ': 'w' ': rest) = '( 'CMWord, rest)
+    ParseCCItem ('\\' ': 's' ': rest) = '( 'CMSpace, rest)
+    ParseCCItem ('\\' ': c ': rest) = '( 'CMChar c, rest)
+    ParseCCItem (c ': '-' ': ']' ': rest) =
+        '( 'CMUnion ('CMChar c) ('CMChar '-'), ']' ': rest)
+    ParseCCItem (lo ': '-' ': hi ': rest) = '( 'CMRange lo hi, rest)
+    ParseCCItem (c ': rest) = '( 'CMChar c, rest)
+    ParseCCItem '[] =
+        TypeError ('Text "ByNameRegex: unclosed '[' in regex pattern")
+
+type family WrapCharClass (neg :: Bool) (res :: (CharMatcher, [Char])) :: (Regex, [Char]) where
+    WrapCharClass 'False '(cm, rest) = '( 'RChar cm, rest)
+    WrapCharClass 'True '(cm, rest) = '( 'RChar ('CMNeg cm), rest)
+
+-- | Match a type-level 'Symbol' against a regex pattern 'Symbol'.
+type family RegexMatch (pat :: Symbol) (str :: Symbol) :: Bool where
+    RegexMatch pat str =
+        RunRegex (CompileRegex (SymbolToChars pat)) (SymbolToChars str)
+
+type family IsNumericType (a :: Type) :: Bool where
+    IsNumericType Int = 'True
+    IsNumericType Int8 = 'True
+    IsNumericType Int16 = 'True
+    IsNumericType Int32 = 'True
+    IsNumericType Int64 = 'True
+    IsNumericType Integer = 'True
+    IsNumericType Word = 'True
+    IsNumericType Word8 = 'True
+    IsNumericType Word16 = 'True
+    IsNumericType Word32 = 'True
+    IsNumericType Word64 = 'True
+    IsNumericType Float = 'True
+    IsNumericType Double = 'True
+    IsNumericType _ = 'False
+
+type family IndexOf (name :: Symbol) (cols :: [(Symbol, Type)]) :: Nat where
+    IndexOf name ('(name, _) ': _) = 0
+    IndexOf name (_ ': rest) = 1 + IndexOf name rest
+    IndexOf name '[] =
+        TypeError
+            ( 'Text "Column '"
+                ':<>: 'Text name
+                ':<>: 'Text "' not found in schema (used in ByNameRange)."
+            )
+
+type family
+    MatchesCriterion
+        (c :: SelectionCriterion)
+        (n :: Symbol)
+        (a :: Type)
+        (i :: Nat)
+        (cols :: [(Symbol, Type)]) ::
+        Bool
+    where
+    MatchesCriterion ('ByName target) n a i cols = n == target
+    MatchesCriterion ('ByIndexRange lo hi) n a i cols = (lo <=? i) && (i <=? hi)
+    MatchesCriterion ('ByNameRange lo hi) n a i cols =
+        (IndexOf lo cols <=? i) && (i <=? IndexOf hi cols)
+    MatchesCriterion ('ByNamePrefix p) n a i cols =
+        IsPrefixOfChars (SymbolToChars p) (SymbolToChars n)
+    MatchesCriterion ('ByNameSuffix s) n a i cols =
+        IsSuffixOfChars (SymbolToChars s) (SymbolToChars n)
+    MatchesCriterion ('ByNameContains sub) n a i cols =
+        IsInfixOfChars (SymbolToChars sub) (SymbolToChars n)
+    MatchesCriterion ('ByNameGlob g) n a i cols =
+        GlobMatch (SymbolToChars g) (SymbolToChars n)
+    MatchesCriterion ('ByNameRegex pat) n a i cols = RegexMatch pat n
+    MatchesCriterion ('ByProperty 'IsNumeric) n a i cols = IsNumericType a
+    MatchesCriterion ('ByProperty ('HasElemType t)) n a i cols = a == t
+
+type family
+    MatchesAny
+        (cs :: [SelectionCriterion])
+        (n :: Symbol)
+        (a :: Type)
+        (i :: Nat)
+        (cols :: [(Symbol, Type)]) ::
+        Bool
+    where
+    MatchesAny '[] n a i cols = 'False
+    MatchesAny (c ': cs) n a i cols =
+        MatchesCriterion c n a i cols || MatchesAny cs n a i cols
+
+-- | Select columns matching any 'SelectionCriterion', keeping column order.
+type family
+    SelectBySchema
+        (criteria :: [SelectionCriterion])
+        (cols :: [(Symbol, Type)]) ::
+        [(Symbol, Type)]
+    where
+    SelectBySchema criteria cols = SelectBySchemaHelper criteria 0 cols cols
+
+type family
+    SelectBySchemaHelper
+        (criteria :: [SelectionCriterion])
+        (i :: Nat)
+        (remaining :: [(Symbol, Type)])
+        (allCols :: [(Symbol, Type)]) ::
+        [(Symbol, Type)]
+    where
+    SelectBySchemaHelper criteria i '[] allCols = '[]
+    SelectBySchemaHelper criteria i ('(n, a) ': rest) allCols =
+        SelectByKeep
+            (MatchesAny criteria n a i allCols)
+            n
+            a
+            (SelectBySchemaHelper criteria (i + 1) rest allCols)
+
+type family
+    SelectByKeep
+        (keep :: Bool)
+        (n :: Symbol)
+        (a :: Type)
+        (rest :: [(Symbol, Type)]) ::
+        [(Symbol, Type)]
+    where
+    SelectByKeep 'True n a rest = '(n, a) ': rest
+    SelectByKeep 'False n a rest = rest
 
 -- | Exclude columns by a list of names.
 type family ExcludeSchema (names :: [Symbol]) (cols :: [(Symbol, Type)]) :: [(Symbol, Type)] where
@@ -309,7 +682,7 @@ type family
     where
     AssertKeyTypesMatch '[] left right = ()
     AssertKeyTypesMatch (k ': ks) left right =
-        ( KeyTypeMatchHelper k (SafeLookup k left) (SafeLookup k right)
+        ( KeyTypeMatchHelper k (Lookup k left) (Lookup k right)
         , AssertKeyTypesMatch ks left right
         )
 
@@ -362,7 +735,7 @@ type family
     where
     AssertAllColumnsHaveType '[] a cols = ()
     AssertAllColumnsHaveType (n ': ns) a cols =
-        ( SafeLookup n cols ~ a
+        ( Lookup n cols ~ a
         , AssertPresent n cols
         , AssertAllColumnsHaveType ns a cols
         )
@@ -552,7 +925,7 @@ type family
         [(Symbol, Type)]
     where
     CollidingColumnsHelper2 'True n a rest right keys =
-        '(n, These a (Lookup n right)) ': CollidingColumns rest right keys
+        '(n, These a (LookupOrError n right)) ': CollidingColumns rest right keys
     CollidingColumnsHelper2 'False n a rest right keys =
         CollidingColumns rest right keys
 
@@ -802,14 +1175,6 @@ type family
         GuessColumnNameGo targetChars candName candDist rest
     GuessColumnNameTie _ targetChars bestName bestDist _ _ rest =
         GuessColumnNameGo targetChars bestName bestDist rest
-
--- | Convert a type-level 'Symbol' into a type-level list of 'Char's.
-type family SymbolToChars (s :: Symbol) :: [Char] where
-    SymbolToChars s = SymbolToCharsGo (UnconsSymbol s)
-
-type family SymbolToCharsGo (m :: Maybe (Char, Symbol)) :: [Char] where
-    SymbolToCharsGo 'Nothing = '[]
-    SymbolToCharsGo ('Just '(c, rest)) = c ': SymbolToChars rest
 
 -- | Type-level minimum of two 'Nat's.
 type family MinNat (a :: Nat) (b :: Nat) :: Nat where

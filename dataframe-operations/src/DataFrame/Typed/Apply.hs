@@ -41,7 +41,7 @@ import DataFrame.Typed.Schema (
     AssertAllColumnsHaveType,
     AssertDisjoint,
     AssertPresent,
-    SafeLookup,
+    Lookup,
     SetColumnType,
     SetColumnTypes,
     Snoc,
@@ -53,7 +53,7 @@ import DataFrame.Typed.Types (TExpr (..), TypedDataFrame (..))
 apply ::
     forall name a b cols.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , Columnable b
     , AssertPresent name cols
@@ -69,7 +69,7 @@ apply f (TDF df) = unsafeFreeze (D.apply f colName df)
 applyInt ::
     forall name b cols.
     ( KnownSymbol name
-    , Int ~ SafeLookup name cols
+    , Int ~ Lookup name cols
     , Columnable b
     , AssertPresent name cols
     ) =>
@@ -82,7 +82,7 @@ applyInt = apply @name
 applyDouble ::
     forall name b cols.
     ( KnownSymbol name
-    , Double ~ SafeLookup name cols
+    , Double ~ Lookup name cols
     , Columnable b
     , AssertPresent name cols
     ) =>
@@ -95,7 +95,7 @@ applyDouble = apply @name
 safeApply ::
     forall name a b cols.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , Columnable b
     , AssertPresent name cols
@@ -125,8 +125,8 @@ applyWhere ::
     forall filterName targetName a b cols.
     ( KnownSymbol filterName
     , KnownSymbol targetName
-    , a ~ SafeLookup filterName cols
-    , b ~ SafeLookup targetName cols
+    , a ~ Lookup filterName cols
+    , b ~ Lookup targetName cols
     , Columnable a
     , Columnable b
     , AssertPresent filterName cols
@@ -145,7 +145,7 @@ applyWhere cond f (TDF df) = TDF (D.applyWhere cond filterName f targetName df)
 applyAtIndex ::
     forall name a cols.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , AssertPresent name cols
     ) =>

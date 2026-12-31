@@ -3,6 +3,7 @@ module DataFrame.Typed.Interop (
     -- * Display and rendering
     display,
     prettyPrint,
+    prettyPrintWidth,
     toMarkdown,
     toMarkdown',
     toCsv,
@@ -20,6 +21,7 @@ import DataFrame.Typed.Core (
     TypedDataFrame,
     fromRecords,
     prettyPrint,
+    prettyPrintWidth,
     thaw,
     toCsv,
     toCsv',

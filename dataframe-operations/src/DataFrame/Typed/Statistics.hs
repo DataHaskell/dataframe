@@ -38,7 +38,7 @@ import DataFrame.Internal.Expression.Operators.Nullable (BaseType)
 import qualified DataFrame.Operations.Core as Core
 import qualified DataFrame.Operations.Statistics as Stats
 import DataFrame.Operations.Transformations (ImputeOp)
-import DataFrame.Typed.Schema (AssertPresent, SafeLookup)
+import DataFrame.Typed.Schema (AssertPresent, Lookup)
 import DataFrame.Typed.Types (TExpr (..), TypedDataFrame (..))
 
 -- | Mean of a column.
@@ -110,8 +110,8 @@ correlation ::
     forall c1 c2 a b cols.
     ( KnownSymbol c1
     , KnownSymbol c2
-    , a ~ SafeLookup c1 cols
-    , b ~ SafeLookup c2 cols
+    , a ~ Lookup c1 cols
+    , b ~ Lookup c2 cols
     , Columnable a
     , Columnable b
     , Real a

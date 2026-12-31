@@ -112,6 +112,11 @@ exprParity =
             "castWithDefault"
             (DTF.castWithDefault @"g" (0 :: Int))
             (F.castWithDefault (0 :: Int) "g")
+        , deriveEq "rowNumber" DTF.rowNumber F.rowNumber
+        , deriveEq
+            "over rowNumber"
+            (DTF.over @'["g"] DTF.rowNumber)
+            (F.over ["g"] F.rowNumber)
         ]
   where
     x = F.int "x"
@@ -291,6 +296,18 @@ newOpsParity =
         , TestCase (assertBool "empty is null" (DT.null DT.empty))
         , TestCase (assertEqual "null" (D.null baseDF) (DT.null tdf))
         , TestCase (assertEqual "toCsv" (D.toCsv baseDF) (DT.toCsv tdf))
+        , TestCase
+            ( assertEqual
+                "prettyPrint"
+                (D.prettyPrint (F.int "x" + F.lit (1 :: Int)))
+                (DT.prettyPrint (DT.col @"x" @S + DT.lit 1))
+            )
+        , TestCase
+            ( assertEqual
+                "prettyPrintWidth"
+                (D.prettyPrintWidth 40 (F.int "x" + F.lit (1 :: Int)))
+                (DT.prettyPrintWidth 40 (DT.col @"x" @S + DT.lit 1))
+            )
         , TestCase
             (assertEqual "toMarkdown" (D.toMarkdown baseDF) (DT.toMarkdown tdf))
         , TestCase

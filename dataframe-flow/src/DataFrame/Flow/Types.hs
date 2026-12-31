@@ -68,7 +68,7 @@ import Numeric (showHex)
 import DataFrame.Internal.Column (Columnable)
 import DataFrame.Typed.Access (columnAsList)
 import DataFrame.Typed.Operations (nRows)
-import DataFrame.Typed.Schema (AssertPresent, KnownSchema (..), SafeLookup)
+import DataFrame.Typed.Schema (AssertPresent, KnownSchema (..), Lookup)
 import DataFrame.Typed.Types (TypedDataFrame)
 
 -- | Structured asset key (namespace + name), matching Dagster's @AssetKey@.
@@ -243,7 +243,7 @@ checkUnique ::
     forall (name :: Symbol) cols a.
     ( KnownSymbol name
     , AssertPresent name cols
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , Ord a
     ) =>
@@ -280,7 +280,7 @@ checkBetween ::
     forall (name :: Symbol) cols a.
     ( KnownSymbol name
     , AssertPresent name cols
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , Ord a
     , Show a
@@ -323,7 +323,7 @@ checkAcceptedValues ::
     forall (name :: Symbol) cols a.
     ( KnownSymbol name
     , AssertPresent name cols
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , Ord a
     , Show a
@@ -360,7 +360,7 @@ checkAllRows ::
     forall (name :: Symbol) cols a.
     ( KnownSymbol name
     , AssertPresent name cols
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     ) =>
     Text -> (a -> Bool) -> AssetCheck (TypedDataFrame cols)

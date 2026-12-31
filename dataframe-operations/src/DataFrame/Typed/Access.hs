@@ -37,7 +37,7 @@ import DataFrame.Typed.Schema (
     AllColumnsReal,
     AssertPresent,
     AssertRealColumn,
-    SafeLookup,
+    Lookup,
  )
 import DataFrame.Typed.Types (TypedDataFrame (..))
 
@@ -45,7 +45,7 @@ import DataFrame.Typed.Types (TypedDataFrame (..))
 columnAsVector ::
     forall name cols a.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , AssertPresent name cols
     ) =>
@@ -59,7 +59,7 @@ columnAsVector (TDF df) =
 columnAsList ::
     forall name cols a.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , AssertPresent name cols
     ) =>
@@ -73,7 +73,7 @@ columnAsList (TDF df) =
 columnAsIntVector ::
     forall name cols a.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , AssertRealColumn "columnAsIntVector" name a
     , Real a
@@ -89,7 +89,7 @@ columnAsIntVector (TDF df) = either throw id (D.columnAsIntVector (Col @a colNam
 columnAsDoubleVector ::
     forall name cols a.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , AssertRealColumn "columnAsDoubleVector" name a
     , Real a
@@ -106,7 +106,7 @@ columnAsDoubleVector (TDF df) =
 columnAsFloatVector ::
     forall name cols a.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , AssertRealColumn "columnAsFloatVector" name a
     , Real a
@@ -123,7 +123,7 @@ columnAsFloatVector (TDF df) =
 columnAsUnboxedVector ::
     forall name cols a.
     ( KnownSymbol name
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , Columnable a
     , VU.Unbox a
     , AssertPresent name cols

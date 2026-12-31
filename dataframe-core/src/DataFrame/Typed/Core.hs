@@ -33,6 +33,7 @@ module DataFrame.Typed.Core (
     DisplayOptions (..),
     defaultDisplayOptions,
     prettyPrint,
+    prettyPrintWidth,
     toMarkdown,
     toMarkdown',
     toCsv,
@@ -48,9 +49,12 @@ module DataFrame.Typed.Core (
 
     -- * Schema type families (for advanced use)
     Lookup,
-    SafeLookup,
+    LookupOrError,
     HasName,
     SubsetSchema,
+    SelectBySchema,
+    SelectionCriterion (..),
+    ColumnPredicate (..),
     ExcludeSchema,
     RenameInSchema,
     RenameManyInSchema,
@@ -120,6 +124,7 @@ import DataFrame.Typed.Schema (
     AssertDisjoint,
     AssertPresent,
     AssertRealColumn,
+    ColumnPredicate (..),
     ExcludeSchema,
     FullOuterJoinSchema,
     GroupKeyColumns,
@@ -130,12 +135,14 @@ import DataFrame.Typed.Schema (
     KnownSchema (..),
     LeftJoinSchema,
     Lookup,
+    LookupOrError,
     RemoveColumn,
     RenameInSchema,
     RenameManyInSchema,
     Reverse,
     RightJoinSchema,
-    SafeLookup,
+    SelectBySchema,
+    SelectionCriterion (..),
     SetColumnType,
     SetColumnTypes,
     StripAllMaybe,
@@ -154,6 +161,10 @@ import DataFrame.Typed.Types (
 -- | Render a typed expression as source-like text.
 prettyPrint :: TExpr cols a -> String
 prettyPrint (TExpr e) = Core.prettyPrint e
+
+-- | Render a typed expression as source-like text with a target width.
+prettyPrintWidth :: Int -> TExpr cols a -> String
+prettyPrintWidth w (TExpr e) = Core.prettyPrintWidth w e
 
 -- | Render the frame as a Markdown table.
 toMarkdown :: TypedDataFrame cols -> T.Text

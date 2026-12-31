@@ -34,6 +34,7 @@ module DataFrame.Typed.Operations (
     deriveMany,
     impute,
     select,
+    selectBy,
     exclude,
     rename,
     renameMany,
@@ -221,7 +222,7 @@ impute ::
     forall name a cols.
     ( KnownSymbol name
     , Columnable a
-    , Maybe a ~ Lookup name cols
+    , Maybe a ~ LookupOrError name cols
     ) =>
     a ->
     TypedDataFrame cols ->
@@ -238,6 +239,15 @@ select ::
     (AllKnownSymbol names, AssertAllPresent names cols) =>
     TypedDataFrame cols -> TypedDataFrame (SubsetSchema names cols)
 select (TDF df) = unsafeFreeze (D.select (symbolVals @names) df)
+
+-- | Select columns by type-level criteria, preserving column order.
+selectBy ::
+    forall (criteria :: [SelectionCriterion]) cols.
+    (AllKnownSymbol (ColumnNames (SelectBySchema criteria cols))) =>
+    TypedDataFrame cols -> TypedDataFrame (SelectBySchema criteria cols)
+selectBy (TDF df) =
+    unsafeFreeze
+        (D.select (symbolVals @(ColumnNames (SelectBySchema criteria cols))) df)
 
 -- | Exclude columns by name.
 exclude ::
@@ -311,7 +321,7 @@ cloneColumn ::
     , AssertPresent old cols
     , AssertAbsent new cols
     ) =>
-    TypedDataFrame cols -> TypedDataFrame ('(new, Lookup old cols) ': cols)
+    TypedDataFrame cols -> TypedDataFrame ('(new, LookupOrError old cols) ': cols)
 cloneColumn (TDF df) = unsafeFreeze (D.cloneColumn oldName newName df)
   where
     oldName = T.pack (symbolVal (Proxy @old))
@@ -333,7 +343,7 @@ replaceColumn ::
     forall name a cols.
     ( KnownSymbol name
     , Columnable a
-    , a ~ SafeLookup name cols
+    , a ~ Lookup name cols
     , AssertPresent name cols
     ) =>
     TExpr cols a -> TypedDataFrame cols -> TypedDataFrame cols
