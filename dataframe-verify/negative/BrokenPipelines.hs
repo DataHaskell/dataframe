@@ -48,7 +48,7 @@ ClinicalTrial where
 uncappedDosing :: TypedDataFrame ClinicalTrial -> TypedDataFrame ClinicalTrial
 uncappedDosing df =
     df
-        & T.replaceColumn @"dose_mg"
+        & T.derive @"dose_mg"
             (T.col @"weight_kg" * T.lit 1.5 / T.col @"creatinine")
 
 -- * Bug 2: Promo discount cap bumped to 20% violates net_price >= unit_cost
@@ -154,7 +154,7 @@ UncheckedLab where
 
 brokenDivByZero :: TypedDataFrame UncheckedLab -> TypedDataFrame UncheckedLab
 brokenDivByZero df =
-    df & T.replaceColumn @"clearance" (T.col @"weight_kg" / T.col @"creatinine")
+    df & T.derive @"clearance" (T.col @"weight_kg" / T.col @"creatinine")
 
 -- * Bug 5: Fixed-width Int8 overflow (x <= 125, x + 10 can reach 135 > 127)
 
@@ -165,7 +165,7 @@ SmallCounter where
 
 brokenInt8Overflow :: TypedDataFrame SmallCounter -> TypedDataFrame SmallCounter
 brokenInt8Overflow df =
-    df & T.replaceColumn @"count" (T.col @"count" + 10)
+    df & T.derive @"count" (T.col @"count" + 10)
 
 -- * Bug 6: Fail-closed rejection of unsafeFreeze producing a refined schema
 
@@ -180,7 +180,7 @@ brokenFilterAfterDiv ::
     TypedDataFrame UncheckedLab -> TypedDataFrame UncheckedLab
 brokenFilterAfterDiv df =
     df
-        & T.replaceColumn @"clearance" (T.col @"weight_kg" / T.col @"creatinine")
+        & T.derive @"clearance" (T.col @"weight_kg" / T.col @"creatinine")
         & T.filter (T.col @"creatinine" .>. 0.0)
 
 -- * Bug 8: Modular call bypass (unsafeFreeze passed to verified fn)
@@ -204,7 +204,7 @@ brokenLocalHelper raw =
 brokenForgetBypass :: TypedDataFrame UncheckedLab -> TypedDataFrame UncheckedLab
 brokenForgetBypass df =
     df
-        & T.replaceColumn @"clearance" (T.col @"weight_kg" / T.col @"creatinine")
+        & T.derive @"clearance" (T.col @"weight_kg" / T.col @"creatinine")
         & forget
 
 -- * Bug 11: Fixed-width Int8 pure-literal overflow (200 wraps to -56)
@@ -212,7 +212,7 @@ brokenForgetBypass df =
 brokenLiteralOverflow ::
     TypedDataFrame SmallCounter -> TypedDataFrame SmallCounter
 brokenLiteralOverflow df =
-    df & T.replaceColumn @"count" 200
+    df & T.derive @"count" 200
 
 -- * Bug 12: Fail-closed rejection of untranslatable partial op (TE.div by 0)
 
@@ -224,7 +224,7 @@ UnconstrainedAge where
 brokenOpaquePartial ::
     TypedDataFrame UnconstrainedAge -> TypedDataFrame UnconstrainedAge
 brokenOpaquePartial df =
-    df & T.replaceColumn @"age" (TE.div (T.col @"age") 0)
+    df & T.derive @"age" (TE.div (T.col @"age") 0)
 
 -- * Bug 13: Target schema predicate itself overflows on Int8 (count + 10 > 0)
 
@@ -355,7 +355,7 @@ SkuRow where
 
 brokenRegexPrefix :: TypedDataFrame SkuRow -> TypedDataFrame SkuRow
 brokenRegexPrefix df =
-    df & T.replaceColumn @"sku" (T.lit ("ORD-1234" :: Txt.Text))
+    df & T.derive @"sku" (T.lit ("ORD-1234" :: Txt.Text))
 
 -- * Bug 20: Unguarded fromJust on Maybe column without prior filterJust
 
@@ -484,7 +484,7 @@ SignedByte where
 brokenInt8DivOverflow ::
     TypedDataFrame SignedByte -> TypedDataFrame SignedByte
 brokenInt8DivOverflow df =
-    df & T.replaceColumn @"x" (TE.div (T.col @"x") (T.col @"y"))
+    df & T.derive @"x" (TE.div (T.col @"x") (T.col @"y"))
 
 -- * Bug 28: Non-injective ifThenElse key caught by 2-row check
 
@@ -499,7 +499,7 @@ brokenBranchKeyCollision ::
     TypedDataFrame UniqueId -> TypedDataFrame UniqueId
 brokenBranchKeyCollision df =
     df
-        & T.replaceColumn @"uid"
+        & T.derive @"uid"
             (T.ifThenElse (T.col @"uid" .>. 100) (T.col @"uid" - 100) (T.col @"uid"))
 
 -- * Bug 29: uniqueNotNull on nullable right key cannot stop fan-out

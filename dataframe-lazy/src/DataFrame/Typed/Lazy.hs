@@ -103,7 +103,6 @@ module DataFrame.Typed.Lazy (
     insertVectorWithDefault,
     cloneColumn,
     dropColumn,
-    replaceColumn,
     apply,
     applyInt,
     applyDouble,
@@ -534,13 +533,13 @@ sortBy ::
     [TSortOrder cols] -> TypedLazyDataFrame cols -> TypedLazyDataFrame cols
 sortBy ords (TLD ldf) = TLD (L.sortBy (map toUntypedSort ords) ldf)
 
--- | Add a computed column.
+-- | Derive or overwrite a computed column.
 derive ::
     forall name a cols.
-    (KnownSymbol name, C.Columnable a, AssertAbsent name cols) =>
+    (KnownSymbol name, C.Columnable a) =>
     TExpr cols a ->
     TypedLazyDataFrame cols ->
-    TypedLazyDataFrame (Snoc cols '(name, a))
+    TypedLazyDataFrame (UpsertColumn name a cols)
 derive (TExpr expr) (TLD ldf) =
     TLD (L.derive (T.pack (symbolVal (Proxy @name))) expr ldf)
 
@@ -741,20 +740,19 @@ shuffle g (TLD ldf) = TLD (L.shuffle g ldf)
 
 deriveMany ::
     forall new cols.
-    (AssertAllAbsent (Reverse new) cols) =>
     (TAgg '[] cols '[] -> TAgg '[] cols new) ->
     TypedLazyDataFrame cols ->
-    TypedLazyDataFrame (Append cols (Reverse new))
+    TypedLazyDataFrame (UpsertColumns (Reverse new) cols)
 deriveMany build (TLD ldf) =
     TLD (L.deriveMany (taggToNamedExprs (build TAggNil)) ldf)
 
 deriveWithExpr ::
     forall name a cols.
-    (KnownSymbol name, C.Columnable a, AssertAbsent name cols) =>
+    (KnownSymbol name, C.Columnable a) =>
     TExpr cols a ->
     TypedLazyDataFrame cols ->
-    ( TExpr (Snoc cols '(name, a)) a
-    , TypedLazyDataFrame (Snoc cols '(name, a))
+    ( TExpr (UpsertColumn name a cols) a
+    , TypedLazyDataFrame (UpsertColumn name a cols)
     )
 deriveWithExpr e tld = (TExpr (E.Col (nameOf @name)), derive @name e tld)
 
@@ -850,16 +848,6 @@ dropColumn ::
     (KnownSymbol name, AssertPresent name cols) =>
     TypedLazyDataFrame cols -> TypedLazyDataFrame (RemoveColumn name cols)
 dropColumn (TLD ldf) = TLD (L.exclude [nameOf @name] ldf)
-
-replaceColumn ::
-    forall name a cols.
-    ( KnownSymbol name
-    , C.Columnable a
-    , a ~ Lookup name cols
-    , AssertPresent name cols
-    ) =>
-    TExpr cols a -> TypedLazyDataFrame cols -> TypedLazyDataFrame cols
-replaceColumn (TExpr e) (TLD ldf) = TLD (L.derive (nameOf @name) e ldf)
 
 apply ::
     forall name a b cols.

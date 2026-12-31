@@ -262,6 +262,14 @@ newOpsParity =
             (D.topBy 1 2 [D.Desc (F.double "y")] baseDF)
             (DT.topBy 1 2 [DT.Desc (DT.col @"y")] tdf)
         , same
+            "derive overwrite same type"
+            (D.derive "x" (F.int "x" * 10) baseDF)
+            (DT.derive @"x" (DT.col @"x" * 10) tdf)
+        , same
+            "derive overwrite type change"
+            (D.derive "x" (F.toDouble (F.int "x")) baseDF)
+            (DT.derive @"x" (DTF.toDouble (DT.col @"x")) tdf)
+        , same
             "deriveMany"
             ( D.deriveMany
                 [ "x2" D..= (F.int "x" * 2)

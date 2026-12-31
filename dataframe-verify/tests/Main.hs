@@ -96,7 +96,7 @@ adjustClinicalDosing df =
                 rawDose
      in df
             & T.filter (T.col @"age" .>=. 21 .&&. T.col @"creatinine" .>=. 0.5)
-            & T.replaceColumn @"dose_mg" cappedDose
+            & T.derive @"dose_mg" cappedDose
             & T.derive @"years_adult" (T.col @"age" - 18)
 
 [schema|
@@ -682,7 +682,7 @@ testCounterexampleReplay = do
                             -- Replay uncapped transform on Z3 counterexample.
                             let brokenOut =
                                     validDF
-                                        & T.replaceColumn @"dose_mg"
+                                        & T.derive @"dose_mg"
                                             (T.col @"weight_kg" * T.lit 1.5 / T.col @"creatinine")
                              in pure (isLeft (validate @ClinicalTrial brokenOut))
                 _ -> pure False
@@ -1154,7 +1154,7 @@ verifiedComposedPipeline ::
     TypedDataFrame AuditedItem -> TypedDataFrame AuditedItem
 verifiedComposedPipeline df =
     df
-        & T.replaceColumn @"net_amt" (T.col @"price" * (1.0 - T.col @"discount"))
+        & T.derive @"net_amt" (T.col @"price" * (1.0 - T.col @"discount"))
 
 -- Input-driven verification (no output [schema| ... |] synonym; checked via
 verifiedInputDriven ::

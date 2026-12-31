@@ -89,10 +89,13 @@ main = do
 clean ::
     ( DT.AssertPresent "Ticket" cols
     , DT.Lookup "Ticket" cols ~ Maybe T.Text
+    , DT.UpsertColumn "Ticket" (Maybe T.Text) cols ~ cols
     , DT.AssertPresent "Name" cols
     , DT.Lookup "Name" cols ~ Maybe T.Text
+    , DT.UpsertColumn "Name" (Maybe T.Text) cols ~ cols
     , DT.AssertPresent "Cabin" cols
     , DT.Lookup "Cabin" cols ~ Maybe T.Text
+    , DT.UpsertColumn "Cabin" (Maybe T.Text) cols ~ cols
     ) =>
     DT.TypedDataFrame cols ->
     DT.TypedDataFrame
@@ -107,9 +110,9 @@ clean ::
         )
 clean tdf =
     tdf
-        |> DT.replaceColumn @"Ticket" (DTF.nullLift (T.filter isAlpha) (DT.col @"Ticket"))
-        |> DT.replaceColumn @"Name" (DTF.nullLift extractTitle (DT.col @"Name"))
-        |> DT.replaceColumn @"Cabin" (DTF.nullLift (T.take 1) (DT.col @"Cabin"))
+        |> DT.derive @"Ticket" (DTF.nullLift (T.filter isAlpha) (DT.col @"Ticket"))
+        |> DT.derive @"Name" (DTF.nullLift extractTitle (DT.col @"Name"))
+        |> DT.derive @"Cabin" (DTF.nullLift (T.take 1) (DT.col @"Cabin"))
         |> DT.renameMany
             @'[ '("Name", "title")
               , '("Cabin", "cabin_prefix")

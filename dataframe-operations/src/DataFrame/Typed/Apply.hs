@@ -44,7 +44,7 @@ import DataFrame.Typed.Schema (
     Lookup,
     SetColumnType,
     SetColumnTypes,
-    Snoc,
+    UpsertColumn,
     symbolVals,
  )
 import DataFrame.Typed.Types (TExpr (..), TypedDataFrame (..))
@@ -157,17 +157,16 @@ applyAtIndex i f (TDF df) = TDF (D.applyAtIndex i f colName df)
   where
     colName = T.pack (symbolVal (Proxy @name))
 
--- | Derive a new column and also return a typed reference to it.
+-- | Derive or overwrite a column and return a typed reference to it.
 deriveWithExpr ::
     forall name a cols.
     ( KnownSymbol name
     , Columnable a
-    , AssertAbsent name cols
     ) =>
     TExpr cols a ->
     TypedDataFrame cols ->
-    ( TExpr (Snoc cols '(name, a)) a
-    , TypedDataFrame (Snoc cols '(name, a))
+    ( TExpr (UpsertColumn name a cols) a
+    , TypedDataFrame (UpsertColumn name a cols)
     )
 deriveWithExpr (TExpr expr) (TDF df) =
     let (e', df') = D.deriveWithExpr colName expr df

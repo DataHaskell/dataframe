@@ -16,7 +16,7 @@ storage, and full query planning.
 3. **Verify every downstream pipeline at compile time** with
    `-fplugin=DataFrame.Verify`: reads the `TExpr` rules directly from GHC Core
    (no custom AST or `ANN` serialization), symbolically executes `filter`,
-   `derive`, `replaceColumn`, `ifThenElse`, `select`, `exclude`, `rename`,
+   `derive`, `ifThenElse`, `select`, `exclude`, `rename`,
    `sortBy`, etc., and discharges invariants + division-by-zero checks via Z3.
 
 ## Running

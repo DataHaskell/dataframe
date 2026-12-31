@@ -62,6 +62,8 @@ module DataFrame.Typed.Core (
     Impute,
     SetColumnType,
     SetColumnTypes,
+    UpsertColumn,
+    UpsertColumns,
     Append,
     Reverse,
     StripAllMaybe,
@@ -148,6 +150,8 @@ import DataFrame.Typed.Schema (
     StripAllMaybe,
     StripMaybeAt,
     SubsetSchema,
+    UpsertColumn,
+    UpsertColumns,
     schemaColumnNames,
  )
 import DataFrame.Typed.Types (

@@ -43,7 +43,6 @@ module DataFrame.Typed.Operations (
     insertVector,
     cloneColumn,
     dropColumn,
-    replaceColumn,
 
     -- * Frequencies
     valueCounts,
@@ -194,27 +193,25 @@ sample g frac (TDF df) = TDF (D.sample g frac df)
 shuffle :: (RandomGen g) => g -> TypedDataFrame cols -> TypedDataFrame cols
 shuffle g (TDF df) = TDF (D.shuffle g df)
 
--- | Derive a new column from a typed expression; its name must be absent.
+-- | Derive or overwrite a column from a typed expression.
 derive ::
     forall name a cols.
     ( KnownSymbol name
     , Columnable a
-    , AssertAbsent name cols
     ) =>
     TExpr cols a ->
     TypedDataFrame cols ->
-    TypedDataFrame (Snoc cols '(name, a))
+    TypedDataFrame (UpsertColumn name a cols)
 derive (TExpr expr) (TDF df) = unsafeFreeze (D.derive colName expr df)
   where
     colName = T.pack (symbolVal (Proxy @name))
 
--- | Add several columns at once; build them with 'DataFrame.Typed.as'.
+-- | Derive or overwrite several columns; build them with 'DataFrame.Typed.as'.
 deriveMany ::
     forall new cols.
-    (AssertAllAbsent (Reverse new) cols) =>
     (TAgg '[] cols '[] -> TAgg '[] cols new) ->
     TypedDataFrame cols ->
-    TypedDataFrame (Append cols (Reverse new))
+    TypedDataFrame (UpsertColumns (Reverse new) cols)
 deriveMany build (TDF df) =
     unsafeFreeze (D.deriveMany (taggToNamedExprs (build TAggNil)) df)
 
@@ -335,19 +332,6 @@ dropColumn ::
     ) =>
     TypedDataFrame cols -> TypedDataFrame (RemoveColumn name cols)
 dropColumn (TDF df) = unsafeFreeze (D.exclude [colName] df)
-  where
-    colName = T.pack (symbolVal (Proxy @name))
-
--- | Replace an existing column with values from a typed expression.
-replaceColumn ::
-    forall name a cols.
-    ( KnownSymbol name
-    , Columnable a
-    , a ~ Lookup name cols
-    , AssertPresent name cols
-    ) =>
-    TExpr cols a -> TypedDataFrame cols -> TypedDataFrame cols
-replaceColumn (TExpr expr) (TDF df) = unsafeFreeze (D.derive colName expr df)
   where
     colName = T.pack (symbolVal (Proxy @name))
 

@@ -109,7 +109,6 @@ module DataFrame.Typed.Base (
     insertVector,
     cloneColumn,
     dropColumn,
-    replaceColumn,
 
     -- * Construction and folds
     empty,
@@ -228,6 +227,8 @@ module DataFrame.Typed.Base (
     Impute,
     SetColumnType,
     SetColumnTypes,
+    UpsertColumn,
+    UpsertColumns,
     Append,
     Reverse,
     StripAllMaybe,
@@ -362,7 +363,6 @@ import DataFrame.Typed.Operations (
     range,
     rename,
     renameMany,
-    replaceColumn,
     sample,
     select,
     selectBy,

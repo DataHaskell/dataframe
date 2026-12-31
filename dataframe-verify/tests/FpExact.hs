@@ -31,5 +31,5 @@ SafeTemp where
 clampTemp :: TypedDataFrame SafeTemp -> TypedDataFrame SafeTemp
 clampTemp df =
     df
-        & T.replaceColumn @"temp_c"
+        & T.derive @"temp_c"
             (T.ifThenElse (T.col @"temp_c" .>. 100.0) 100.0 (T.col @"temp_c"))

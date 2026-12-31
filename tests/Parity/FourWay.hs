@@ -506,9 +506,9 @@ columnOps =
             (DT.impute @"v" 0 nullableT)
             (TL.impute @"v" 0 tln)
         , typedPair
-            "replaceColumn"
-            (DT.replaceColumn @"amount" (DT.col @"amount" * 3) ordersT)
-            (TL.replaceColumn @"amount" (TL.col @"amount" * 3) tlo)
+            "derive (overwrite)"
+            (DT.derive @"amount" (DT.col @"amount" * 3) ordersT)
+            (TL.derive @"amount" (TL.col @"amount" * 3) tlo)
         , untypedPair
             "selectBy"
             (D.selectBy [D.byName "cid", D.byName "amount"] ordersDF)

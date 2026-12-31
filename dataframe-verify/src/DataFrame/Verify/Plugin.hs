@@ -1331,20 +1331,6 @@ execDF cfg schemas topExprs localVars dfEnv exprEnv fnName mSpan expr = case exp
                                                             }
                                                        ]
                                                 )
-                        ("replaceColumn", [valExpr, dfExpr]) ->
-                            execColWrite
-                                cfg
-                                schemas
-                                topExprs
-                                localVars
-                                dfEnv
-                                exprEnv
-                                fnName
-                                mSpan
-                                "updated"
-                                tyArgs
-                                valExpr
-                                dfExpr
                         ("derive", [valExpr, dfExpr]) ->
                             execColWrite
                                 cfg

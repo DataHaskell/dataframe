@@ -22,6 +22,8 @@ module DataFrame.Typed.Schema (
     Impute,
     SetColumnType,
     SetColumnTypes,
+    UpsertColumn,
+    UpsertColumns,
     SubsetSchema,
     SelectBySchema,
     ColumnPredicate (..),
@@ -145,6 +147,24 @@ type family
     where
     SetColumnTypes '[] _ cols = cols
     SetColumnTypes (n ': ns) b cols = SetColumnTypes ns b (SetColumnType n b cols)
+
+-- | Insert a column at the end if absent, or replace its type in place.
+type family
+    UpsertColumn (name :: Symbol) (a :: Type) (cols :: [(Symbol, Type)]) ::
+        [(Symbol, Type)]
+    where
+    UpsertColumn name a '[] = '[ '(name, a)]
+    UpsertColumn name a ('(name, _) ': rest) = '(name, a) ': rest
+    UpsertColumn name a (col ': rest) = col ': UpsertColumn name a rest
+
+-- | Upsert multiple columns in order.
+type family
+    UpsertColumns (new :: [(Symbol, Type)]) (cols :: [(Symbol, Type)]) ::
+        [(Symbol, Type)]
+    where
+    UpsertColumns '[] cols = cols
+    UpsertColumns ('(name, a) ': rest) cols =
+        UpsertColumns rest (UpsertColumn name a cols)
 
 -- | Add type to the end of a list.
 type family Snoc (xs :: [k]) (x :: k) :: [k] where
@@ -638,8 +658,7 @@ type family
         TypeError
             ( 'Text "Column '"
                 ':<>: 'Text name
-                ':<>: 'Text "' already exists in schema. "
-                ':<>: 'Text "Use replaceColumn to overwrite."
+                ':<>: 'Text "' already exists in schema."
             )
 
 -- | Assert that a column name is present in the schema.

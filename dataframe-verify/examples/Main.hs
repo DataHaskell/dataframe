@@ -73,7 +73,7 @@ adjustClinicalDosing df =
             -- Filter strengthens age >= 21 and creatinine >= 0.5
             & T.filter (#age .>=. 21 .&&. #creatinine .>=. 0.5)
             -- Safe div by creatinine; cap ensures dose_mg <= max_dose_mg
-            & T.replaceColumn @"dose_mg" cappedDose
+            & T.derive @"dose_mg" cappedDose
             -- Propagates age >= 21 ==> years_adult >= 3 automatically
             & T.derive @"years_adult" (#age - 18)
 

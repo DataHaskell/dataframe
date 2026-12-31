@@ -7,7 +7,7 @@ description:
     'TypedDataFrame'. Schemas declare per-column and cross-column invariants
     once: 'freeze' checks them at ingestion time, and the GHC plugin
     symbolically executes 'TypedDataFrame' pipelines ('filter', 'derive',
-    'replaceColumn', 'ifThenElse', 'select', 'exclude', etc.) and discharges
+    'ifThenElse', 'select', 'exclude', etc.) and discharges
     the proof obligations with Z3—preserving unboxed storage and full query
     planning.
 license:            MIT
