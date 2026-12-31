@@ -23,6 +23,7 @@ module DataFrame.Internal.Interpreter.Kernels (
     packedContainsLit,
     packedCharCount,
     parSumBy,
+    inIntervalsUnboxed,
 ) where
 
 import Control.Monad.ST (runST)
@@ -43,7 +44,7 @@ import Data.Type.Equality (testEquality, (:~:) (Refl))
 import qualified Data.Vector.Unboxed as VU
 import qualified Data.Vector.Unboxed.Mutable as VUM
 import GHC.Exts (Int (I#), indexWord8ArrayAsWord64#)
-import GHC.Word (Word64 (W64#))
+import GHC.Word (Word64 (W64#), Word8)
 import Type.Reflection (Typeable, typeRep)
 
 import DataFrame.Internal.Column.Physical (
@@ -61,23 +62,18 @@ import DataFrame.Internal.Control.Parallel (
     parGenerateUnboxedInline,
     parThreshold,
  )
-import DataFrame.Internal.Expression.OpId (BinOpId (..))
+import DataFrame.Internal.Expression.Intervals (
+    CmpOp (..),
+    Interval (..),
+    IntervalSet (..),
+    LowerBound (..),
+    UpperBound (..),
+    inInterval,
+ )
+import DataFrame.Internal.Expression.OpId (BinOpId (..), cmpOpOf)
 
 -- | One side of an operation: the same value in every row, or one per row.
 data Operand a = Literal !a | Column !(VU.Vector a)
-
-data CmpOp = CmpLt | CmpLeq | CmpGt | CmpGeq | CmpEq | CmpNeq
-    deriving (Eq, Show)
-
-cmpOpOf :: BinOpId -> Maybe CmpOp
-cmpOpOf op = case op of
-    BLt -> Just CmpLt
-    BLeq -> Just CmpLeq
-    BGt -> Just CmpGt
-    BGeq -> Just CmpGeq
-    BEq -> Just CmpEq
-    BNeq -> Just CmpNeq
-    _ -> Nothing
 
 data ArithOp = ArithAdd | ArithSub | ArithMult
     deriving (Eq, Show)
@@ -382,3 +378,98 @@ parSumBy f v =
         | i >= hi = acc
         | otherwise = go (i + 1) hi (acc + f (VU.unsafeIndex v i))
 {-# INLINE parSumBy #-}
+
+-- | Unboxed parallel membership test over a canonical 'IntervalSet'. When
+inIntervalsUnboxed ::
+    forall a.
+    (VU.Unbox a, Ord a) =>
+    Bool -> IntervalSet a -> VU.Vector a -> VU.Vector Bool
+inIntervalsUnboxed isTotal (IntervalSet ivs) v
+    | n == 0 = VU.empty
+    | otherwise = case ivs of
+        [] -> VU.replicate n False
+        [Interval NegInf PosInf]
+            | isTotal -> VU.replicate n True
+            | otherwise ->
+                parGenerateUnboxedInline n (\i -> let !x = VU.unsafeIndex v i in x == x)
+        [Interval (LoIncl lo) (UpIncl hi)] ->
+            parGenerateUnboxedInline
+                n
+                (\i -> let !x = VU.unsafeIndex v i in x >= lo && x <= hi)
+        [iv] ->
+            parGenerateUnboxedInline n (inInterval iv . VU.unsafeIndex v)
+        [iv1, iv2] ->
+            parGenerateUnboxedInline
+                n
+                (\i -> let !x = VU.unsafeIndex v i in inInterval iv1 x || inInterval iv2 x)
+        _ ->
+            let !(loVals, loKinds, hiVals, hiKinds) = packBounds (VU.unsafeIndex v 0) ivs
+                !lastIdx = VU.length loVals - 1
+             in parGenerateUnboxedInline n $ \i ->
+                    let !x = VU.unsafeIndex v i
+                     in (isTotal || x == x)
+                            && bsearchUnboxed loVals loKinds hiVals hiKinds 0 lastIdx x
+  where
+    !n = VU.length v
+{-# INLINE inIntervalsUnboxed #-}
+
+packBounds ::
+    (VU.Unbox a) =>
+    a ->
+    [Interval a] ->
+    (VU.Vector a, VU.Vector Word8, VU.Vector a, VU.Vector Word8)
+packBounds !dummy ivs =
+    ( VU.fromList [loVal lo | Interval lo _ <- ivs]
+    , VU.fromList [loKind lo | Interval lo _ <- ivs]
+    , VU.fromList [hiVal hi | Interval _ hi <- ivs]
+    , VU.fromList [hiKind hi | Interval _ hi <- ivs]
+    )
+  where
+    loVal NegInf = dummy
+    loVal (LoIncl a) = a
+    loVal (LoExcl a) = a
+    loKind :: LowerBound a -> Word8
+    loKind NegInf = 0
+    loKind (LoIncl _) = 1
+    loKind (LoExcl _) = 2
+    hiVal PosInf = dummy
+    hiVal (UpIncl b) = b
+    hiVal (UpExcl b) = b
+    hiKind :: UpperBound a -> Word8
+    hiKind PosInf = 0
+    hiKind (UpIncl _) = 1
+    hiKind (UpExcl _) = 2
+
+bsearchUnboxed ::
+    (VU.Unbox a, Ord a) =>
+    VU.Vector a ->
+    VU.Vector Word8 ->
+    VU.Vector a ->
+    VU.Vector Word8 ->
+    Int ->
+    Int ->
+    a ->
+    Bool
+bsearchUnboxed !loVals !loKinds !hiVals !hiKinds !lo !hi !x
+    | lo > hi = False
+    | otherwise =
+        let !mid = (lo + hi) `unsafeShiftR` 1
+            !lk = VU.unsafeIndex loKinds mid
+            !okLo =
+                lk == 0
+                    || ( if lk == 1
+                            then x >= VU.unsafeIndex loVals mid
+                            else x > VU.unsafeIndex loVals mid
+                       )
+         in if not okLo
+                then bsearchUnboxed loVals loKinds hiVals hiKinds lo (mid - 1) x
+                else
+                    let !hk = VU.unsafeIndex hiKinds mid
+                        !okHi =
+                            hk == 0
+                                || ( if hk == 1
+                                        then x <= VU.unsafeIndex hiVals mid
+                                        else x < VU.unsafeIndex hiVals mid
+                                   )
+                     in (okHi || bsearchUnboxed loVals loKinds hiVals hiKinds (mid + 1) hi x)
+{-# INLINE bsearchUnboxed #-}

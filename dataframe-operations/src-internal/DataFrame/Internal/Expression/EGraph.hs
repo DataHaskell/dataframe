@@ -128,6 +128,23 @@ import DataFrame.Internal.Expression (
     primName,
     unOpName,
  )
+import DataFrame.Internal.Expression.Intervals (
+    Interval (..),
+    IntervalSet (..),
+    IntervalVal (..),
+    flipCmpOp,
+    fromIntervalVal,
+    intervalValComplement,
+    intervalValFromCmp,
+    intervalValIntersect,
+    intervalValIsEmpty,
+    intervalValIsFull,
+    intervalValIsTotalOrd,
+    intervalValMember,
+    intervalValSingleCmp,
+    intervalValUnion,
+ )
+import DataFrame.Internal.Expression.OpId (binOpOfCmp, cmpOpOf)
 import DataFrame.Internal.Expression.Reflect (
     Dict (..),
     bitsDict,
@@ -289,12 +306,14 @@ allocOpaque b = Lower $ \st ->
         !st' = st{stNextId = oid + 1, stOpaque = IM.insert oid b (stOpaque st)}
      in (oid, st')
 
--- | E-class analysis tracking constant values, nonzero status, and binders.
+-- | E-class analysis tracking constant values, nonzero status, binders, and
 data ExprInfo = ExprInfo
     { eiConst :: !(Maybe (SomeTypeRep, LitVal))
     , eiNonZero :: !Bool
     , eiNonNegative :: !Bool
     , eiFreeVars :: !Int
+    , eiCol :: !(Maybe (SomeTypeRep, T.Text))
+    , eiDomain :: !(Maybe (SomeTypeRep, T.Text, [Interval IntervalVal]))
     }
     deriving (Eq, Show)
 
@@ -306,39 +325,241 @@ instance Analysis ExprInfo ExprF where
             , eiNonZero = eiNonZero a || eiNonZero b
             , eiNonNegative = eiNonNegative a || eiNonNegative b
             , eiFreeVars = min (eiFreeVars a) (eiFreeVars b)
+            , eiCol = eiCol a <|> eiCol b
+            , eiDomain = eiDomain a <|> eiDomain b
             }
     modifyA cl eg0 =
         let cid = find cl eg0
             info = eg0 ^. _class cid . _data
+            clsNodes = eClassNodes (eg0 ^. _class cid)
          in case eiConst info of
-                Nothing -> eg0
                 Just (tr, lv) ->
-                    let litNode = Node (ELit tr lv)
-                        clsNodes = eClassNodes (eg0 ^. _class cid)
-                     in if S.member litNode clsNodes
-                            then eg0
-                            else
-                                let (newC, eg1) = EG.represent (Fix (ELit tr lv)) eg0
-                                    (_, eg2) = EG.merge cid newC eg1
-                                 in eg2
+                    injectFix
+                        (Fix (ELit tr lv))
+                        (== Node (ELit tr lv))
+                        cid
+                        clsNodes
+                        eg0
+                Nothing -> maybe eg0 (injectDomain cid clsNodes eg0) (eiDomain info)
+
+injectDomain ::
+    ClassId ->
+    S.Set (ENode ExprF) ->
+    EGraph ExprInfo ExprF ->
+    (SomeTypeRep, T.Text, [Interval IntervalVal]) ->
+    EGraph ExprInfo ExprF
+injectDomain cid clsNodes eg0 (ctr, cname, ivs)
+    | intervalValIsEmpty ivs =
+        injectFix
+            (Fix (ELit boolTR (LBool False)))
+            (== Node (ELit boolTR (LBool False)))
+            cid
+            clsNodes
+            eg0
+    | intervalValIsTotalOrd ctr && intervalValIsFull ivs =
+        injectFix
+            (Fix (ELit boolTR (LBool True)))
+            (== Node (ELit boolTR (LBool True)))
+            cid
+            clsNodes
+            eg0
+    | Just (cmp, iv) <- intervalValSingleCmp (intervalValIsTotalOrd ctr) ivs
+    , Just lv <- intervalValToLitVal iv =
+        let binOp = binOpOfCmp cmp
+            hasOp (Node (EBinary _ _ _ op _ _)) = op == binOp
+            hasOp _ = False
+         in injectFix
+                ( Fix
+                    ( EBinary
+                        boolTR
+                        ctr
+                        ctr
+                        binOp
+                        (Fix (ECol ctr cname))
+                        (Fix (ELit ctr lv))
+                    )
+                )
+                hasOp
+                cid
+                clsNodes
+                eg0
+    | otherwise =
+        let hasIntervals (Node (EUnary _ _ (UInIntervals rs) _)) = rs == ivs
+            hasIntervals _ = False
+         in injectFix
+                (Fix (EUnary boolTR ctr (UInIntervals ivs) (Fix (ECol ctr cname))))
+                hasIntervals
+                cid
+                clsNodes
+                eg0
+
+injectFix ::
+    Fix ExprF ->
+    (ENode ExprF -> Bool) ->
+    ClassId ->
+    S.Set (ENode ExprF) ->
+    EGraph ExprInfo ExprF ->
+    EGraph ExprInfo ExprF
+injectFix fixExpr already cid clsNodes eg
+    | any already (S.toList clsNodes) = eg
+    | otherwise =
+        let (newC, eg1) = EG.represent fixExpr eg
+            (_, eg2) = EG.merge cid newC eg1
+         in eg2
+
+litValToIntervalVal :: LitVal -> Maybe IntervalVal
+litValToIntervalVal lv = case lv of
+    LInt x -> Just (IVInt x)
+    LInt8 x -> Just (IVInt8 x)
+    LInt16 x -> Just (IVInt16 x)
+    LInt32 x -> Just (IVInt32 x)
+    LInt64 x -> Just (IVInt64 x)
+    LInteger x -> Just (IVInteger x)
+    LWord x -> Just (IVWord x)
+    LWord8 x -> Just (IVWord8 x)
+    LWord16 x -> Just (IVWord16 x)
+    LWord32 x -> Just (IVWord32 x)
+    LWord64 x -> Just (IVWord64 x)
+    LDouble w ->
+        let d = castWord64ToDouble w
+         in if isNaN d
+                then Nothing
+                else Just (IVDouble (castDoubleToWord64 (if d == 0 then 0 else d)))
+    LFloat w ->
+        let f = castWord32ToFloat w
+         in if isNaN f
+                then Nothing
+                else Just (IVFloat (castFloatToWord32 (if f == 0 then 0 else f)))
+    LChar x -> Just (IVChar x)
+    LText x -> Just (IVText x)
+    LBool _ -> Nothing
+    LList _ -> Nothing
+
+intervalValToLitVal :: IntervalVal -> Maybe LitVal
+intervalValToLitVal iv = case iv of
+    IVInt x -> Just (LInt x)
+    IVInt8 x -> Just (LInt8 x)
+    IVInt16 x -> Just (LInt16 x)
+    IVInt32 x -> Just (LInt32 x)
+    IVInt64 x -> Just (LInt64 x)
+    IVInteger x -> Just (LInteger x)
+    IVWord x -> Just (LWord x)
+    IVWord8 x -> Just (LWord8 x)
+    IVWord16 x -> Just (LWord16 x)
+    IVWord32 x -> Just (LWord32 x)
+    IVWord64 x -> Just (LWord64 x)
+    IVDouble w -> Just (LDouble w)
+    IVFloat w -> Just (LFloat w)
+    IVChar x -> Just (LChar x)
+    IVText x -> Just (LText x)
+
+intervalValTypeRep :: IntervalVal -> SomeTypeRep
+intervalValTypeRep iv = case iv of
+    IVInt{} -> intTR
+    IVInt8{} -> SomeTypeRep (typeRep @Int8)
+    IVInt16{} -> SomeTypeRep (typeRep @Int16)
+    IVInt32{} -> SomeTypeRep (typeRep @Int32)
+    IVInt64{} -> SomeTypeRep (typeRep @Int64)
+    IVInteger{} -> SomeTypeRep (typeRep @Integer)
+    IVWord{} -> SomeTypeRep (typeRep @Word)
+    IVWord8{} -> SomeTypeRep (typeRep @Word8)
+    IVWord16{} -> SomeTypeRep (typeRep @Word16)
+    IVWord32{} -> SomeTypeRep (typeRep @Word32)
+    IVWord64{} -> SomeTypeRep (typeRep @Word64)
+    IVDouble{} -> doubleTR
+    IVFloat{} -> SomeTypeRep (typeRep @Float)
+    IVChar{} -> SomeTypeRep (typeRep @Char)
+    IVText{} -> textTR
+
+evalDomainUnary ::
+    SomeTypeRep ->
+    SomeTypeRep ->
+    UnOpId ->
+    ExprInfo ->
+    Maybe (SomeTypeRep, T.Text, [Interval IntervalVal])
+evalDomainUnary trOut trIn op x = case op of
+    UNot | trOut == boolTR && trIn == boolTR -> do
+        (ctr, cname, ivs) <- eiDomain x
+        ivs' <- intervalValComplement ctr ivs
+        pure (ctr, cname, ivs')
+    UInIntervals rs | trOut == boolTR -> do
+        (ctr, cname) <- eiCol x
+        guard (ctr == trIn)
+        pure (ctr, cname, rs)
+    _ -> Nothing
+
+evalDomainBinary ::
+    SomeTypeRep ->
+    SomeTypeRep ->
+    SomeTypeRep ->
+    BinOpId ->
+    ExprInfo ->
+    ExprInfo ->
+    Maybe (SomeTypeRep, T.Text, [Interval IntervalVal])
+evalDomainBinary trOut trL trR op l r
+    | trOut == boolTR && trL == trR
+    , Just cmp <- cmpOpOf op =
+        fromLR cmp <|> fromRL cmp
+    | trOut == boolTR && trL == boolTR && trR == boolTR && op == BAnd =
+        case (eiDomain l, eiDomain r) of
+            (Just (ctr1, n1, d1), Just (ctr2, n2, d2))
+                | ctr1 == ctr2 && n1 == n2 ->
+                    (ctr1,n1,) <$> intervalValIntersect ctr1 d1 d2
+            _ -> case (eiConst l, eiConst r) of
+                (Just (_, LBool True), _) -> eiDomain r
+                (_, Just (_, LBool True)) -> eiDomain l
+                _ -> Nothing
+    | trOut == boolTR && trL == boolTR && trR == boolTR && op == BOr =
+        case (eiDomain l, eiDomain r) of
+            (Just (ctr1, n1, d1), Just (ctr2, n2, d2))
+                | ctr1 == ctr2 && n1 == n2 ->
+                    (ctr1,n1,) <$> intervalValUnion ctr1 d1 d2
+            _ -> case (eiConst l, eiConst r) of
+                (Just (_, LBool False), _) -> eiDomain r
+                (_, Just (_, LBool False)) -> eiDomain l
+                _ -> Nothing
+    | otherwise = Nothing
+  where
+    fromLR cmp = do
+        (ctr, cname) <- eiCol l
+        guard (ctr == trL)
+        (_, rl) <- eiConst r
+        iv <- litValToIntervalVal rl
+        ivs <- intervalValFromCmp ctr cmp iv
+        pure (ctr, cname, ivs)
+    fromRL cmp = do
+        (_, ll) <- eiConst l
+        (ctr, cname) <- eiCol r
+        guard (ctr == trR)
+        iv <- litValToIntervalVal ll
+        ivs <- intervalValFromCmp ctr (flipCmpOp cmp) iv
+        pure (ctr, cname, ivs)
 
 evalExprInfo :: ExprF ExprInfo -> ExprInfo
 evalExprInfo node = case node of
-    ECol{} -> ExprInfo Nothing False False 0
+    ECol tr name -> ExprInfo Nothing False False 0 (Just (tr, name)) Nothing
     ELit tr lv ->
         ExprInfo
             (Just (tr, lv))
             (litIsNonZero lv)
             (litIsNonNegative lv)
             0
-    EVar _ k -> ExprInfo Nothing False False (max 0 k + 1)
-    ELam _ _ b -> ExprInfo Nothing False False (max 0 (eiFreeVars b - 1))
+            Nothing
+            Nothing
+    EVar _ k -> ExprInfo Nothing False False (max 0 k + 1) Nothing Nothing
+    ELam _ _ b -> ExprInfo Nothing False False (max 0 (eiFreeVars b - 1)) Nothing Nothing
     EApp _ _ f x ->
-        ExprInfo Nothing False False (max (eiFreeVars f) (eiFreeVars x))
-    EPrim{} -> ExprInfo Nothing False False 0
+        ExprInfo Nothing False False (max (eiFreeVars f) (eiFreeVars x)) Nothing Nothing
+    EPrim{} -> ExprInfo Nothing False False 0 Nothing Nothing
     EOpaque _ _ xs ->
-        ExprInfo Nothing False False (L.foldl' max 0 (map eiFreeVars xs))
-    EUnary trOut _ op x ->
+        ExprInfo
+            Nothing
+            False
+            False
+            (L.foldl' max 0 (map eiFreeVars xs))
+            Nothing
+            Nothing
+    EUnary trOut trIn op x ->
         let fv = eiFreeVars x
             folded = do
                 (_, lv) <- eiConst x
@@ -348,8 +569,8 @@ evalExprInfo node = case node of
                 op `elem` [UAbs, URelu, UTextLength, UListLength]
                     || maybe False (litIsNonNegative . snd) folded
             nonZero = maybe False (litIsNonZero . snd) folded
-         in ExprInfo folded nonZero nonNeg fv
-    EBinary trOut _ _ op l r ->
+         in ExprInfo folded nonZero nonNeg fv Nothing (evalDomainUnary trOut trIn op x)
+    EBinary trOut trL trR op l r ->
         let fv = max (eiFreeVars l) (eiFreeVars r)
             folded = do
                 (_, ll) <- eiConst l
@@ -358,7 +579,13 @@ evalExprInfo node = case node of
                 pure (trOut, lv')
             nonZero = maybe False (litIsNonZero . snd) folded
             nonNeg = maybe False (litIsNonNegative . snd) folded
-         in ExprInfo folded nonZero nonNeg fv
+         in ExprInfo
+                folded
+                nonZero
+                nonNeg
+                fv
+                Nothing
+                (evalDomainBinary trOut trL trR op l r)
     EIf _ c t e ->
         let fv = max (eiFreeVars c) (max (eiFreeVars t) (eiFreeVars e))
          in case eiConst c of
@@ -370,6 +597,8 @@ evalExprInfo node = case node of
                         (eiNonZero t && eiNonZero e)
                         (eiNonNegative t && eiNonNegative e)
                         fv
+                        Nothing
+                        Nothing
 
 litIsNonZero :: LitVal -> Bool
 litIsNonZero lv = case lv of
@@ -559,6 +788,7 @@ nodeWeight _ node = case node of
     EPrim _ PFilter -> 6
     EPrim _ PFoldl -> 4
     EPrim _ PFoldr -> 4
+    EUnary _ _ (UInIntervals _) _ -> 3
     _ -> 1
 
 lookupWeight :: M.Map T.Text Int -> ExprF a -> Int
@@ -900,6 +1130,7 @@ canReifyUnOp uid trIn trOut = case uid of
     UFormatDateTime _ -> trIn == utcTimeTR && trOut == textTR
     UPositionOf{} -> trIn == textTR && trOut == intTR
     URegexReplace{} -> trIn == textTR && trOut == textTR
+    UInIntervals{} -> trOut == boolTR && hasOrd trIn
     UListSum -> isJust (listElemTR trIn >>= \e -> guard (e == trOut && hasNum e))
     UListMaximumMaybe ->
         isJust
@@ -1054,6 +1285,10 @@ reifyUnOp st trOut trIn uid x = do
         URegexReplace pat repl -> do
             Refl <- testEquality (typeRep @x) (typeRep @T.Text)
             pure (AnyExpr (F.regexReplace pat repl x))
+        UInIntervals rs -> do
+            Dict <- ordDict @x
+            typedRs <- traverse (traverse (fromIntervalVal @x)) rs
+            pure (AnyExpr (F.inIntervals (IntervalSet typedRs) x))
         UListSum -> do
             elemTR <- listElemTR trIn
             ColDict (_ :: TypeRep e) <- lookupCol st elemTR
@@ -1390,6 +1625,10 @@ foldUnOp _ op lv = case (op, lv) of
     (ULog, LDouble w) -> foldFloat1 log w
     (USin, LDouble w) -> foldFloat1 sin w
     (UCos, LDouble w) -> foldFloat1 cos w
+    (UInIntervals rs, lv) -> do
+        iv <- litValToIntervalVal lv
+        b <- intervalValMember (intervalValTypeRep iv) rs iv
+        pure (LBool b)
     _ -> Nothing
   where
     collapseSpacesText =

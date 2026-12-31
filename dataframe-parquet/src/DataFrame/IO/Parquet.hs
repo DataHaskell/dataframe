@@ -179,9 +179,18 @@ import DataFrame.Internal.Expression (
     BinOpId (..),
     BinaryOp (binaryId),
     Expr (..),
+    UnOpId (..),
+    UnaryOp (unaryId),
     builtinOf,
     getColumns,
     normalize,
+ )
+import DataFrame.Internal.Expression.Intervals (
+    IntervalSet (..),
+    fromRange,
+    intersectIntervals,
+    intervalValToInt,
+    isEmptyIntervals,
  )
 import DataFrame.Internal.Interpreter (interpret)
 import qualified DataFrame.Operations.Subset as DS
@@ -843,6 +852,12 @@ rowGroupMayMatch metadata rg = go
                 | Just vInt <- asIntLit @rt @lt v ->
                     maybe True (\t -> decide name (flipped t) vInt) (builtinOf (binaryId op))
             _ -> True
+    go (Unary op (Col name))
+        | Just (UInIntervals rs) <- builtinOf (unaryId op)
+        , Just (lo, hi) <- columnRange name
+        , Just intRs <- traverse (traverse intervalValToInt) rs =
+            not
+                (isEmptyIntervals (intersectIntervals (fromRange lo hi) (IntervalSet intRs)))
     go _ = True
     asIntLit ::
         forall colT litT. (Typeable colT, Typeable litT) => litT -> Maybe Int

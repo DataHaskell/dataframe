@@ -21,9 +21,16 @@ module DataFrame.Internal.Expression.OpId (
     aggName,
     scanName,
     primName,
+    cmpOpOf,
+    binOpOfCmp,
 ) where
 
 import qualified Data.Text as T
+import DataFrame.Internal.Expression.Intervals (
+    CmpOp (..),
+    Interval,
+    IntervalVal,
+ )
 
 -- | Builtin: library op; Named: equal names, equal functions; Anonymous: label.
 data OpRef k
@@ -139,6 +146,8 @@ data UnOpId
       UCast !T.Text
     | -- | Lenient cast to @Either Text target@; parameter is target type tag.
       UCastEither !T.Text
+    | -- | Canonical sorted disjoint interval membership for any supported 'Ord'
+      UInIntervals ![Interval IntervalVal]
     deriving (Eq, Ord, Show)
 
 -- | Which regex match a position refers to; 'Nth' counts from zero.
@@ -308,6 +317,7 @@ unOpName op = case op of
     UUrlDecode -> "urlDecode"
     UCast ty -> "castExpr@" <> ty
     UCastEither ty -> "castExprEither@" <> ty
+    UInIntervals rs -> "inIntervals " <> T.pack (show rs)
 
 -- | Display and wire name of a binary builtin.
 binOpName :: BinOpId -> T.Text
@@ -430,3 +440,22 @@ primName p = case p of
     PZipWith -> "zipWith"
     PSortOn -> "sortOn"
     PSubstring -> "substring"
+
+cmpOpOf :: BinOpId -> Maybe CmpOp
+cmpOpOf op = case op of
+    BLt -> Just CmpLt
+    BLeq -> Just CmpLeq
+    BGt -> Just CmpGt
+    BGeq -> Just CmpGeq
+    BEq -> Just CmpEq
+    BNeq -> Just CmpNeq
+    _ -> Nothing
+
+binOpOfCmp :: CmpOp -> BinOpId
+binOpOfCmp cmp = case cmp of
+    CmpLt -> BLt
+    CmpLeq -> BLeq
+    CmpGt -> BGt
+    CmpGeq -> BGeq
+    CmpEq -> BEq
+    CmpNeq -> BNeq

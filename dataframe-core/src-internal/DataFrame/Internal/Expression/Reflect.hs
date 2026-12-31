@@ -30,6 +30,7 @@ import Data.Foldable (asum)
 import Data.Int (Int16, Int32, Int64, Int8)
 import Data.Kind (Constraint, Type)
 import qualified Data.Text as T
+import Data.Time (Day, UTCTime)
 import Data.Type.Equality (testEquality, (:~:) (Refl))
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word16, Word32, Word64, Word8)
@@ -95,7 +96,13 @@ ordDict =
         ( ints @Ord @a
             ++ [via @Integer @Ord @a]
             ++ floats @Ord @a
-            ++ [via @Bool @Ord @a, via @Char @Ord @a, via @T.Text @Ord @a, via @String @Ord @a]
+            ++ [ via @Bool @Ord @a
+               , via @Char @Ord @a
+               , via @T.Text @Ord @a
+               , via @String @Ord @a
+               , via @Day @Ord @a
+               , via @UTCTime @Ord @a
+               ]
         )
 
 fracDict :: forall a. (Typeable a) => Maybe (Dict (Fractional a))

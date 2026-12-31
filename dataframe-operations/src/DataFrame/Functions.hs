@@ -32,6 +32,12 @@ import DataFrame.Internal.Algorithms.CryptoHash (
 import DataFrame.Internal.Column
 import DataFrame.Internal.Column.Coerce (coerceElemWith, promoteColumnWith)
 import DataFrame.Internal.Expression
+import DataFrame.Internal.Expression.Intervals (
+    IntervalSet (..),
+    isTotalOrdType,
+    mkIntervalMatcher,
+    toIntervalVal,
+ )
 import DataFrame.Internal.Statistics
 import qualified DataFrame.JSON as JSON
 
@@ -240,6 +246,20 @@ not :: Expr Bool -> Expr Bool
 not =
     Unary
         (MkUnaryOp{unaryFn = Prelude.not, unaryId = Builtin UNot, unarySymbol = Just "~"})
+
+-- | Single-pass membership test over a canonical 'IntervalSet' for any 'Ord'
+inIntervals ::
+    forall a. (Columnable a, Ord a) => IntervalSet a -> Expr a -> Expr Bool
+inIntervals iset =
+    Unary
+        ( MkUnaryOp
+            { unaryFn = mkIntervalMatcher (isTotalOrdType @a) iset
+            , unaryId = case traverse (traverse toIntervalVal) (unIntervals iset) of
+                Just ivs -> Builtin (UInIntervals ivs)
+                Nothing -> Anonymous "inIntervals"
+            , unarySymbol = Nothing
+            }
+        )
 
 count :: (Columnable a) => Expr a -> Expr Int
 count = Aggregation (MergeAgg (Builtin ACount) (0 :: Int) (\c _ -> c + 1) (+) id)

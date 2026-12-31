@@ -86,6 +86,7 @@ library
                         DataFrame.Internal.Display.Pretty
                         -- Expressions: syntax, operators, simplification.
                         DataFrame.Internal.Expression
+                        DataFrame.Internal.Expression.Intervals
                         DataFrame.Internal.Expression.Operators
                         DataFrame.Internal.Expression.OpId
                         DataFrame.Internal.Expression.Reflect

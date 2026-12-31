@@ -56,6 +56,25 @@ import DataFrame.Internal.Data.PackedText.Utf8 (
  )
 import DataFrame.Internal.DataFrame
 import DataFrame.Internal.Expression
+import DataFrame.Internal.Expression.Intervals (
+    CmpOp (..),
+    IntervalSet (..),
+    complementIntervals,
+    emptyIntervals,
+    flipCmpOp,
+    fromCmpOp,
+    fromIntervalVal,
+    fullIntervals,
+    intersectIntervals,
+    isEmptyIntervals,
+    isFullIntervals,
+    isTotalOrdType,
+    mkIntervalMatcher,
+    normalizeDiscrete,
+    toIntervalVal,
+    unionIntervals,
+ )
+import DataFrame.Internal.Expression.Reflect (Dict (..), ordDict)
 import qualified DataFrame.Internal.Grouping as G
 import DataFrame.Internal.Grouping.Partition (
     GroupLayout (..),
@@ -455,6 +474,24 @@ builtinUnary (URegexReplace pat repl)
                 | Just p <- asCleanPackedText col ->
                     Just (Flat (packedTextDataToColumn (packedRegexReplace pat repl p)))
             _ -> Nothing
+builtinUnary (UInIntervals rs)
+    | Just Refl <- testEquality (typeRep @a) (typeRep @Bool)
+    , Just Dict <- ordDict @b
+    , Just typedRs <- traverse (traverse (fromIntervalVal @b)) rs =
+        let !iset = IntervalSet typedRs
+            !isTotal = isTotalOrdType @b
+         in Just $ \val ->
+                if isEmptyIntervals iset
+                    then Just (Scalar False)
+                    else
+                        if isTotal && isFullIntervals iset
+                            then Just (Scalar True)
+                            else case (logicalType @b, val) of
+                                (LPrimitive p, Flat col)
+                                    | Just v <- asCleanUnboxed @b col ->
+                                        withPrimUnbox p $
+                                            Just (Flat (fromUnboxedVector (K.inIntervalsUnboxed isTotal iset v)))
+                                _ -> Nothing
 builtinUnary _ = Nothing
 
 applyUnary ::
@@ -751,11 +788,12 @@ inContext expr (Eval m) = Eval (addContext expr . m)
 evalFlat ::
     (Columnable a) =>
     Bool -> DataFrame -> Expr a -> Either DataFrameException (Value a)
-evalFlat isSafe df expr =
-    fst
-        <$> runEval
-            (evalRows (Env df AllRows isSafe) expr)
-            (Sharing (repeatedKeys expr) M.empty M.empty 0)
+evalFlat isSafe df expr0 =
+    let !expr = collapseIntervalPreds expr0
+     in fst
+            <$> runEval
+                (evalRows (Env df AllRows isSafe) expr)
+                (Sharing (repeatedKeys expr) M.empty M.empty 0)
 
 evalRows :: forall a. (Columnable a) => Env -> Expr a -> Eval (Value a)
 evalRows env expr = case expr of
@@ -787,6 +825,128 @@ evalRows env expr = case expr of
             ( restrict (envRows env)
                 <$> evalWith (envSafe env) (FlatCtx (envFrame env)) expr
             )
+
+-- | A collapsed single-column interval predicate on any 'Ord' column.
+data SomeIntervalPred where
+    SomeIntervalPred ::
+        (Columnable c, Ord c) =>
+        !T.Text -> !(IntervalSet c) -> !Bool -> !Int -> SomeIntervalPred
+
+predOps :: SomeIntervalPred -> Int
+predOps (SomeIntervalPred _ _ _ ops) = ops
+
+mkIntervalUnary :: SomeIntervalPred -> Expr Bool
+mkIntervalUnary (SomeIntervalPred colName (dom :: IntervalSet c) isTotal _) =
+    Unary
+        ( MkUnaryOp
+            (mkIntervalMatcher isTotal dom)
+            ( case traverse (traverse toIntervalVal) (unIntervals dom) of
+                Just ivs -> Builtin (UInIntervals ivs)
+                Nothing -> Anonymous "inIntervals"
+            )
+            Nothing
+        )
+        (Col colName :: Expr c)
+
+-- | Single-pass @O(size)@ bottom-up rewrite collapsing maximal single-column
+collapseIntervalPreds :: forall a. (Columnable a) => Expr a -> Expr a
+collapseIntervalPreds expr = finalize (go expr)
+  where
+    finalize :: forall x. (Typeable x) => (Expr x, Maybe SomeIntervalPred) -> Expr x
+    finalize (e, Just p)
+        | predOps p >= 2
+        , Just Refl <- testEquality (typeRep @x) (typeRep @Bool) =
+            mkIntervalUnary p
+    finalize (e, _) = e
+
+    go :: forall x. (Columnable x) => Expr x -> (Expr x, Maybe SomeIntervalPred)
+    go e = case e of
+        If c l r ->
+            (If (finalize (go c)) (finalize (go l)) (finalize (go r)), Nothing)
+        Unary op (inner :: Expr b)
+            | Just Refl <- testEquality (typeRep @x) (typeRep @Bool)
+            , Just UNot <- builtinOf (unaryId op)
+            , Just Refl <- testEquality (typeRep @b) (typeRep @Bool) ->
+                let (i', mP) = go inner
+                 in case mP of
+                        Just (SomeIntervalPred colName dom True ops) ->
+                            ( Unary op i'
+                            , Just
+                                ( SomeIntervalPred
+                                    colName
+                                    (normalizeDiscrete (complementIntervals dom))
+                                    True
+                                    (ops + 1)
+                                )
+                            )
+                        _ -> (Unary op (finalize (i', mP)), Nothing)
+            | Just Refl <- testEquality (typeRep @x) (typeRep @Bool)
+            , Just (UInIntervals rs) <- builtinOf (unaryId op)
+            , ColWith ExactCol colName <- inner
+            , Just Dict <- ordDict @b
+            , Just typedRs <- traverse (traverse (fromIntervalVal @b)) rs ->
+                ( e
+                , Just
+                    (SomeIntervalPred colName (IntervalSet typedRs) (isTotalOrdType @b) 1)
+                )
+            | otherwise -> (Unary op (finalize (go inner)), Nothing)
+        Binary op (l :: Expr c) (r :: Expr b)
+            | Just Refl <- testEquality (typeRep @x) (typeRep @Bool)
+            , Just tag <- builtinOf (binaryId op)
+            , Just cmp <- cmpOpOf tag
+            , Just Refl <- testEquality (typeRep @c) (typeRep @b)
+            , Nothing <- testEquality (typeRep @c) (typeRep @Bool)
+            , Just Dict <- ordDict @c ->
+                let !isTotal = isTotalOrdType @c
+                    mkCmp k c'
+                        | not isTotal && (k /= k || c' == CmpNeq) = Nothing
+                        | otherwise = Just (normalizeDiscrete (fromCmpOp c' k))
+                    mP = case (l, r) of
+                        (ColWith ExactCol colName, Lit k) ->
+                            (\dom -> SomeIntervalPred colName dom isTotal 1) <$> mkCmp k cmp
+                        (Lit k, ColWith ExactCol colName) ->
+                            (\dom -> SomeIntervalPred colName dom isTotal 1)
+                                <$> mkCmp k (flipCmpOp cmp)
+                        _ -> Nothing
+                 in case mP of
+                        Just p -> (e, Just p)
+                        Nothing -> (Binary op (finalize (go l)) (finalize (go r)), Nothing)
+            | Just Refl <- testEquality (typeRep @x) (typeRep @Bool)
+            , Just tag <- builtinOf (binaryId op)
+            , tag == BAnd || tag == BOr
+            , Just Refl <- testEquality (typeRep @c) (typeRep @Bool)
+            , Just Refl <- testEquality (typeRep @b) (typeRep @Bool) ->
+                let (l', mL) = go l
+                    (r', mR) = go r
+                 in case combinePred tag l' mL r' mR of
+                        Just p -> (Binary op l' r', Just p)
+                        Nothing -> (Binary op (finalize (l', mL)) (finalize (r', mR)), Nothing)
+            | otherwise -> (Binary op (finalize (go l)) (finalize (go r)), Nothing)
+        _ -> (e, Nothing)
+
+    combinePred BAnd (Lit True) _ _ (Just p) = Just (bump p)
+    combinePred BAnd _ (Just p) (Lit True) _ = Just (bump p)
+    combinePred BAnd (Lit False) _ _ (Just p) = Just (mkEmpty p)
+    combinePred BAnd _ (Just p) (Lit False) _ = Just (mkEmpty p)
+    combinePred BOr (Lit False) _ _ (Just p) = Just (bump p)
+    combinePred BOr _ (Just p) (Lit False) _ = Just (bump p)
+    combinePred BOr (Lit True) _ _ (Just p) = Just (mkFull p)
+    combinePred BOr _ (Just p) (Lit True) _ = Just (mkFull p)
+    combinePred tag _ (Just (SomeIntervalPred n1 (d1 :: IntervalSet c1) tot1 c1)) _ (Just (SomeIntervalPred n2 (d2 :: IntervalSet c2) _ c2))
+        | n1 == n2 = do
+            Refl <- testEquality (typeRep @c1) (typeRep @c2)
+            let dom' =
+                    normalizeDiscrete $ case tag of
+                        BAnd -> intersectIntervals d1 d2
+                        _ -> unionIntervals d1 d2
+            Just (SomeIntervalPred n1 dom' tot1 (c1 + c2))
+    combinePred _ _ _ _ _ = Nothing
+
+    bump (SomeIntervalPred n d tot c) = SomeIntervalPred n d tot (c + 1)
+    mkEmpty (SomeIntervalPred n d tot c) =
+        SomeIntervalPred n (asTypeOf emptyIntervals d) tot (c + 1)
+    mkFull (SomeIntervalPred n d _ c) =
+        SomeIntervalPred n (asTypeOf fullIntervals d) True (c + 1)
 
 -- | Evaluate an operator node, reusing a result kept for the whole frame.
 evalShared :: forall a. (Columnable a) => Env -> Expr a -> Eval (Value a)
